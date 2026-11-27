@@ -88,6 +88,44 @@ final class ModuleConditionsTests: XCTestCase {
         XCTAssertEqual(seen.value, ["paid for schema signUp"])
     }
 
+    func testEvaluateRunsTheModulesForTheEntryAsAGetterDoesAndAnswersInOneSession() throws {
+        let before = ConcurrencyBox<[String]>([])
+        let after = ConcurrencyBox<[String]>([])
+        let geo = FeaturevisorModule(
+            name: "geo",
+            beforeEvaluation: { options in
+                if options.type == .entry, let entry = options.entry {
+                    let country = options.dependencies.context["country"]?.asString() ?? ""
+                    before.mutate { $0.append("\(entry.type) \(entry.key ?? "") \(country)") }
+                }
+                // A module that adds context, as one reading a request's country would.
+                var updated = options
+                updated.dependencies.context["country"] = .string("nl")
+                return updated
+            },
+            afterEvaluation: { evaluation, options in
+                let parent = options.dependencyOf
+                after.mutate { $0.append("\(evaluation.featureKey ?? "") for \(parent?.type.rawValue ?? "") \(parent?.entry?.type ?? "") \(parent?.entry?.key ?? "")") }
+                return evaluation
+            }
+        )
+        let (api, _) = try setup([geo])
+
+        let result = api.evaluate(PackageEvaluationRequest(type: "schema", key: "signUp", context: ["country": .string("de")])) { scope in
+            [
+                scope.context["country"]?.asString() ?? "",
+                String(scope.matchConditions(.string("dutch"))),
+                String(scope.matchConditions(try! json(#"[{"feature":"paid"}]"#))),
+                String(scope.matchConditions(.string("payingDutch"))),
+            ]
+        }
+
+        XCTAssertEqual(result, ["nl", "true", "true", "true"])
+        XCTAssertEqual(before.value, ["schema signUp de"])
+        // The feature is read once in the evaluation's session, for the entry.
+        XCTAssertEqual(after.value, ["paid for entry schema signUp"])
+    }
+
     func testAConditionThatCannotBeAnsweredReportsEvaluationErrorAndDoesNotMatch() throws {
         // A segment that requires itself cannot be answered.
         let cyclic = #"{"schemaVersion":"4","revision":"2","segments":{"loop":{"hash":"l1","conditions":{"and":["loop",{"feature":"paid"}]}}},"features":{"paid":{"hash":"f1","bucketBy":"userId","traffic":[{"key":"everyone","conditions":"*","percentage":100000}]}},"variables":{}}"#

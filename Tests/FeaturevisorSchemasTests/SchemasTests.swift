@@ -47,6 +47,32 @@ final class SchemasTests: XCTestCase {
         var city: String?
     }
 
+    func testContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags() throws {
+        let schemas = #"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#
+        let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":"nl"}]}},"schemas":"# + schemas + "}"
+        let seen = Box<[String]>([])
+        let geo = FeaturevisorModule(name: "geo", beforeEvaluation: { options in
+            seen.mutate { $0.append("\(options.type.rawValue) \(options.entry?.type ?? "") \(options.entry?.key ?? "")") }
+            var updated = options
+            updated.dependencies.context["country"] = .string("nl")
+            return updated
+        })
+        let f = createFeaturevisor(FeaturevisorOptions(
+            datafile: try DatafileContent.fromJSON(datafile),
+            logLevel: .fatal,
+            modules: [geo]
+        ))
+        let s = Schemas(f)
+        let codes = { (result: ValidationResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
+
+        XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId"])
+        XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada"), "taxId": .string("x")]))), ["refine name"])
+        XCTAssertTrue(s["signUp"].withInput(.object([:])).at("taxId").constraints.required)
+        // One evaluation per validation and per view, each the schema's own.
+        XCTAssertFalse(seen.value.isEmpty)
+        XCTAssertEqual(Set(seen.value), ["entry schema signUp"])
+    }
+
     func testValidatesAnyValueAndEncodableValues() throws {
         let schemas = Schemas(try instance())
         XCTAssertTrue(schemas.validate("signUp", valid).isValid)

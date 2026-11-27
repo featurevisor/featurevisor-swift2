@@ -93,8 +93,9 @@ public final class SchemaHandle: @unchecked Sendable {
     /// A check that answers later reports `refineError` here, so validate with
     /// `await` where the handle has one.
     public func validate(_ value: AnyValue, context: Context? = nil) -> ValidationResult {
-        let run = makeRun(context)
-        guard let located = applyRules(value, run) else { return ValidationResult(value: value, issues: run.issues) }
+        // The rules run in the schema's evaluation, and checks in code after it.
+        let (run, located) = evaluated(context) { run in (run, applyRules(value, run)) }
+        guard let located else { return ValidationResult(value: value, issues: run.issues) }
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: value, issues: run.issues) }
         return runChecks(value, given: context, run: run, located: located, checks: checks, waiting: nil)
@@ -102,8 +103,8 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// Validates a value, waiting for every check in code. Cancelling the task cancels the checks.
     public func validate(_ value: AnyValue, context: Context? = nil) async throws -> ValidationResult {
-        let run = makeRun(context)
-        guard let located = applyRules(value, run) else { return ValidationResult(value: value, issues: run.issues) }
+        let (run, located) = evaluated(context) { run in (run, applyRules(value, run)) }
+        guard let located else { return ValidationResult(value: value, issues: run.issues) }
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: value, issues: run.issues) }
         return try await runChecksAsync(value, given: context, run: run, located: located, checks: checks)
@@ -144,9 +145,10 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// The schema's own rules, without checks in code.
     public func validateRules(_ value: AnyValue, context: Context? = nil) -> ValidationResult {
-        let run = makeRun(context)
-        _ = applyRules(value, run)
-        return ValidationResult(value: value, issues: run.issues)
+        evaluated(context) { run in
+            _ = applyRules(value, run)
+            return ValidationResult(value: value, issues: run.issues)
+        }
     }
 
     /// Whether the handle has checks in code, which can make validation wait for an answer.
@@ -157,15 +159,17 @@ public final class SchemaHandle: @unchecked Sendable {
         (try? JSON.encode(value)) ?? .null
     }
 
-    private func makeRun(_ given: Context?) -> Run {
-        // A view's context, with one given to the call merged over it.
+    /// Runs the body with a run in the schema's package evaluation, so modules see it and
+    /// its conditions read the context they leave. A view's context comes first, with one
+    /// given to the call merged over it.
+    private func evaluated<T>(_ given: Context?, _ body: (Run) -> T) -> T {
         var merged = given
         if let own = view?.context { merged = own.merging(given ?? [:]) { _, new in new } }
-        let f = store.f
-        let context = merged
-        let info = MessageInfo { f.getContext(context) }
-        return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
-                   translate: instanceOptions.translator)
+        return store.evaluate(key, context: merged) { context, match in
+            let info = MessageInfo { context }
+            return body(Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
+                            translate: instanceOptions.translator, match: match))
+        }
     }
 
     /// Where this handle's field sits in its schema, or nil when the datafile lacks it.
@@ -192,7 +196,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let walk = Store.Walk(
             value: Views.place(view.values, steps[view.from...], value),
             from: view.from,
-            adjust: Views.adjuster(store, context: run.sources.info.context, schema: key)
+            adjust: Views.adjuster(run.match)
         )
         guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
         return Located(validate: Engine.compileNode(field.node, store), node: field.node,
@@ -382,9 +386,11 @@ public final class SchemaHandle: @unchecked Sendable {
     /// The schema's own rules on a whole input, untranslated, for knowing which fields have issues.
     private func rootRuleIssues(_ input: AnyValue, _ given: Context?) -> [SchemaIssue] {
         guard let root = store.resolve(key) else { return [] }
-        let run = makeRun(given).untranslated()
-        root.validate(input, run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])))
-        return run.issues
+        return evaluated(given) { base in
+            let run = base.untranslated()
+            root.validate(input, run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])))
+            return run.issues
+        }
     }
 
     private func report(_ run: Run, _ located: Located, _ code: IssueCode, _ check: Check, _ path: [PathKey]) -> [SchemaIssue] {
@@ -395,7 +401,7 @@ public final class SchemaHandle: @unchecked Sendable {
             lookup = Messages.Lookup(mpath: located.lookup.mpath + path.map(\.description), scopes: located.lookup.scopes)
         }
         let params: [String: AnyValue] = check.kind == .refine ? ["refine": .string(check.key)] : ["optionSource": .string(check.key)]
-        let reporting = Run(schema: run.schema, sources: run.sources, translate: run.translate)
+        let reporting = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match)
         Engine.report(reporting, code, params, path: path, lookup: lookup, own: code == .refineError ? nil : check.message)
         return reporting.issues
     }
@@ -445,9 +451,12 @@ public final class SchemaHandle: @unchecked Sendable {
         guard let view else {
             return Store.locate(store, .object(root.node), steps).map { ($0.node, $0.required) }
         }
-        let adjust = Views.adjuster(store, context: store.f.getContext(view.context), schema: key)
-        guard let field = Store.locate(store, .object(root.node), steps, walk: Store.Walk(value: view.values, from: view.from, adjust: adjust)) else { return nil }
-        return (Views.resolveTree(field.node, field.value, adjust, store) ?? field.node, field.required)
+        // A view's mutations match in the schema's evaluation, with the view's context.
+        return store.evaluate(key, context: view.context) { _, match in
+            let adjust = Views.adjuster(match)
+            guard let field = Store.locate(store, .object(root.node), steps, walk: Store.Walk(value: view.values, from: view.from, adjust: adjust)) else { return nil }
+            return (Views.resolveTree(field.node, field.value, adjust, store) ?? field.node, field.required)
+        }
     }
 
     /// What a member derives from the node, kept until the datafile changes.
@@ -563,7 +572,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     private func sourceInfo(_ given: Context?) -> CheckInfo {
-        CheckInfo(input: view?.values, context: makeRun(given).sources.info.context)
+        CheckInfo(input: view?.values, context: evaluated(given) { run in run.sources.info.context })
     }
 
     // MARK: Changes

@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import Featurevisor
 
-/// Runs conformance/sdk-package-conditions.json: matchConditions with readers, as packages call it.
+/// Runs conformance/sdk-package-conditions.json: conditions in a package evaluation, as packages answer them.
 final class PackageConditionsConformanceTests: XCTestCase {
     func testEveryCase() throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-package-conditions.json"))
@@ -21,19 +21,27 @@ final class PackageConditionsConformanceTests: XCTestCase {
                 context: fixture["context"]?.asObject() ?? [:],
                 logLevel: .fatal
             ))
+            if let added = object["module"]?.asObject()?["context"]?.asObject() {
+                // A module whose beforeEvaluation merges this context over every evaluation's.
+                f.addModule(FeaturevisorModule(name: "context", beforeEvaluation: { options in
+                    var merged = options
+                    merged.dependencies.context.merge(added) { _, new in new }
+                    return merged
+                }))
+            }
             let api = ConcurrencyBox<FeaturevisorModuleApi?>(nil)
             f.addModule(FeaturevisorModule(name: "package", setup: { api.value = $0 }))
             let moduleApi = try XCTUnwrap(api.value)
             let conditions = try XCTUnwrap(object["conditions"])
             let context = object["context"]?.asObject() ?? [:]
             // An absent key reads as nothing, which differs from null.
-            let options = object["input"]?.asObject().map { input in
-                MatchConditionsOptions(readers: ["input": { path in input[path] }])
-            }
-            // Twice, so a cached answer is the answer.
+            var readers: [String: ConditionReader] = [:]
+            if let input = object["input"]?.asObject() { readers["input"] = { path in input[path] } }
+            // Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
             for _ in 0..<2 {
-                let matched = options.map { moduleApi.matchConditions(conditions, context: context, options: $0) }
-                    ?? moduleApi.matchConditions(conditions, context: context)
+                let matched = moduleApi.evaluate(PackageEvaluationRequest(type: "schema", key: "subject", context: context)) { scope in
+                    scope.matchConditions(conditions, readers: readers)
+                }
                 XCTAssertEqual(matched, object["expected"] == .bool(true), name)
             }
             withExtendedLifetime(f) {}

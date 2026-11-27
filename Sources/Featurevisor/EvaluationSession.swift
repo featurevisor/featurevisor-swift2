@@ -4,8 +4,8 @@ public struct DependencyOf: Codable, Hashable, Sendable {
     public let type: EvaluationType
     public let featureKey: FeatureKey?
     public let variableKey: VariableKey?
-    /// A package's entry asking, such as type `schema` and key `signUp`. Its
-    /// `type` is `.flag` until a major release can give packages a type of their own.
+    /// A package's entry asking, such as type `schema` and key `signUp`, when
+    /// `type` is `.entry`.
     public let entry: DependencyEntry?
 
     public init(type: EvaluationType, featureKey: FeatureKey? = nil, variableKey: VariableKey? = nil) {
@@ -17,13 +17,17 @@ public struct DependencyOf: Codable, Hashable, Sendable {
 
     /// A package's entry asking, such as `DependencyOf(entry: DependencyEntry(type: "schema", key: "signUp"))`.
     public init(entry: DependencyEntry) {
-        self.type = .flag
+        self.type = .entry
         self.featureKey = nil
         self.variableKey = nil
         self.entry = entry
     }
 
     init(_ options: EvaluateOptions) {
+        if options.type == .entry {
+            self.init(entry: options.entry ?? DependencyEntry(type: "package"))
+            return
+        }
         self.init(
             type: options.type,
             featureKey: options.globalVariable ? nil : options.featureKey,
@@ -214,6 +218,8 @@ final class EvaluationSession: @unchecked Sendable {
         dependencyStorage().recordRequirementFailure(error)
     }
     func throwIfFatal() throws { try storage?.throwIfFatal() }
+    /// Lets a package evaluation's next condition answer after one that failed, as each call fails alone.
+    func clearFatal() { storage?.clearFatal() }
     func segment<T>(_ key: String, evaluate: () throws -> T) throws -> T {
         try dependencyStorage().segment(key, evaluate: evaluate)
     }
@@ -293,6 +299,13 @@ private final class DependencySessionStorage {
 
     func recordRequirementFailure(_ error: RequirementEvaluationError) {
         lock.withLock { requirementFailure = error }
+    }
+
+    func clearFatal() {
+        lock.withLock {
+            cycleDetected = false
+            requirementFailure = nil
+        }
     }
 
     func throwIfFatal() throws {

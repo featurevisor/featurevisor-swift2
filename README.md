@@ -645,7 +645,7 @@ let removeModule = f.addModule(module)
 removeModule?()
 ```
 
-The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `getEntry(section, key)` returns an entry, and `getEntryKeys(section)` lists a section's keys. `matchConditions(_:context:options:)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`. Feature and variable leaves reach modules as dependencies, with `dependencyOf.entry` naming the package's entry. This is how the [schemas](#schemas) product reads its schemas. The API holds the instance weakly, so keep the instance for as long as a module uses it.
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `getEntry(section, key)` returns an entry, and `getEntryKeys(section)` lists a section's keys. `matchConditions(_:context:options:)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`. `evaluate(PackageEvaluationRequest(type:key:context:)) { scope in ... }` evaluates a package's own entry as a getter evaluates a feature: every module's `beforeEvaluation` runs first, with `type` `.entry` and `entry` naming the package's type and key, and the conditions the body answers with `scope.matchConditions(_:readers:)` read the context the modules leave, in one dependency session. Feature and variable leaves reach modules as dependencies, with `dependencyOf.type` `.entry` and `dependencyOf.entry` naming the package's entry. This is how the [schemas](#schemas) product reads its schemas. The API holds the instance weakly, so keep the instance for as long as a module uses it.
 
 ## Child instance
 
@@ -796,7 +796,7 @@ if !result.isValid {
 
 A value can be an `AnyValue`, or anything `Encodable`, such as a request's `Codable` struct, whose optional properties left nil count as absent. `parse` returns the value when it passes and throws a `SchemaValidationError` with the issues when it does not. `flattened` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`.
 
-Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment.
+Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `beforeEvaluation` sees `.entry` with the schema's key, and context it adds reaches every condition, as it does for flags.
 
 ### Handles
 

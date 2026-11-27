@@ -49,6 +49,40 @@ public struct MatchConditionsOptions: Sendable {
     }
 }
 
+/// What `FeaturevisorModuleApi.evaluate` evaluates: a package's own type, such as
+/// `schema`, which modules see in `EvaluateOptions.entry`, the entry's key, and a
+/// context merged over the instance's.
+public struct PackageEvaluationRequest: Sendable {
+    public var type: String
+    public var key: String
+    public var context: Context
+
+    public init(type: String, key: String, context: Context = [:]) {
+        self.type = type
+        self.key = key
+        self.context = context
+    }
+}
+
+/// What a package evaluation's body reads with.
+public struct PackageEvaluationScope: Sendable {
+    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
+    public let context: Context
+    private let match: @Sendable (AnyValue, [String: ConditionReader]) -> Bool
+
+    public init(context: Context, matchConditions: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> Bool) {
+        self.context = context
+        self.match = matchConditions
+    }
+
+    /// Answers conditions with that context, in the evaluation's one dependency
+    /// session, as `FeaturevisorModuleApi.matchConditions` does otherwise. Readers
+    /// answer leaves only the package knows, such as `input`.
+    public func matchConditions(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) -> Bool {
+        match(conditions, readers)
+    }
+}
+
 public struct FeaturevisorModuleApi: Sendable {
     public var getRevision: @Sendable () -> String
     public var reportDiagnostic: @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void
@@ -60,6 +94,7 @@ public struct FeaturevisorModuleApi: Sendable {
     public var getEntryKeys: @Sendable (_ section: String) -> [String]
     private var onDiagnosticHandler: FeaturevisorModuleOnDiagnostic
     private var matchConditionsHandler: @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool
+    private var evaluateHandler: @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void
 
     public init(
         getRevision: @escaping @Sendable () -> String,
@@ -67,7 +102,10 @@ public struct FeaturevisorModuleApi: Sendable {
         reportDiagnostic: @escaping @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void,
         getEntry: @escaping @Sendable (_ section: String, _ key: String) -> AnyValue? = { _, _ in nil },
         getEntryKeys: @escaping @Sendable (_ section: String) -> [String] = { _ in [] },
-        matchConditions: @escaping @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool = { _, _, _ in false }
+        matchConditions: @escaping @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool = { _, _, _ in false },
+        evaluate: @escaping @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void = { request, body in
+            body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
+        }
     ) {
         self.getRevision = getRevision
         self.reportDiagnostic = reportDiagnostic
@@ -75,6 +113,7 @@ public struct FeaturevisorModuleApi: Sendable {
         self.getEntry = getEntry
         self.getEntryKeys = getEntryKeys
         self.matchConditionsHandler = matchConditions
+        self.evaluateHandler = evaluate
     }
 
     @discardableResult
@@ -100,6 +139,20 @@ public struct FeaturevisorModuleApi: Sendable {
         options: MatchConditionsOptions = MatchConditionsOptions()
     ) -> Bool {
         matchConditionsHandler(conditions, context, options)
+    }
+
+    /// Evaluates a package's own entry as a getter evaluates a feature: the
+    /// request's context is merged over the instance's, and every module's
+    /// `beforeEvaluation` runs in registration order with options whose `type` is
+    /// `.entry` and whose `entry` names the request's type and key. The body reads
+    /// with the context that results, and every condition it matches answers in
+    /// this one dependency session, with the entry as the requester of feature and
+    /// variable leaves. The body's result is returned as it is.
+    public func evaluate<T>(_ request: PackageEvaluationRequest, _ body: (PackageEvaluationScope) -> T) -> T {
+        var result: T?
+        evaluateHandler(request) { scope in result = body(scope) }
+        guard let result else { preconditionFailure("A package evaluation runs its body once") }
+        return result
     }
 }
 

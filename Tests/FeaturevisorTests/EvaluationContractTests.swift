@@ -240,6 +240,8 @@ final class EvaluationContractTests: XCTestCase {
                 case .variable:
                     XCTAssertNil(childMode ? child.value?.getVariable("subject", "value") : f.getVariable("subject", "value"))
                     XCTAssertEqual(childMode ? child.value?.getVariable("subject", "value") : f.getVariable("subject", "value"), .int(7))
+                case .entry:
+                    XCTFail("Only a package evaluates an entry")
                 }
             }
         }

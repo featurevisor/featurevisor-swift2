@@ -14,25 +14,32 @@ final class Run {
     var shape = 0
     /// How many references the walk follows at this point, which only a value nested as deep can need.
     var depth = 0
+    /// Answers conditions in the schema's package evaluation, with the context its modules leave.
+    let match: Matcher
 
-    init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?, trial: Bool = false) {
+    init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?,
+         match: @escaping Matcher, trial: Bool = false) {
         self.schema = schema
         self.sources = sources
         self.translate = translate
+        self.match = match
         self.trial = trial
     }
 
     func trialRun() -> Run {
-        let run = Run(schema: schema, sources: sources, translate: translate, trial: true)
+        let run = Run(schema: schema, sources: sources, translate: translate, match: match, trial: true)
         run.shape = shape
         run.depth = depth
         return run
     }
 
     func untranslated() -> Run {
-        Run(schema: schema, sources: sources, translate: nil)
+        Run(schema: schema, sources: sources, translate: nil, match: match)
     }
 }
+
+/// Answers a schema's conditions in its package evaluation, with `input` leaves reading the value at the node.
+typealias Matcher = (_ conditions: AnyValue, _ input: @escaping ConditionReader) -> Bool
 
 /// Where validation is in a value: its path, its message path and the schema messages around it.
 struct Position {
@@ -43,14 +50,13 @@ struct Position {
 /// A compiled schema node.
 typealias Validator = (AnyValue, Run, Position) -> Void
 
-/// Schemas of the current datafile by key, compiled, and the matcher conditions use.
+/// Schemas of the current datafile by key, compiled.
 protocol Resolver: AnyObject {
     func resolve(_ key: String) -> (node: Node, validate: Validator)?
     /// A schema's node, without compiling it, for what reads a node: references, annotations and messages.
     func node(_ key: String) -> Node?
     /// Reports, once, a schema that follows references deeper than any value can need, which fails the value.
     func referenceTooDeep(_ schema: String)
-    func match(_ conditions: AnyValue, context: Context, input: @escaping ConditionReader, schema: String) -> Bool
     /// Reports, once, a pattern ICU cannot compile, which fails every value.
     func unsupportedPattern(_ pattern: String)
     /// Reports, once, mutations the interpreter refuses, whose node then fails every value.
@@ -462,13 +468,13 @@ enum Engine {
     }
 
     /// Which of a node's mutations match the value at it, as an id such as `0,2,`.
-    static func matchingMutations(_ node: Node, _ value: AnyValue, context: Context, _ resolve: Resolver, schema: String) -> String {
+    static func matchingMutations(_ node: Node, _ value: AnyValue, _ match: Matcher) -> String {
         let mutations = JSON.array(node["mutations"]) ?? []
         // `input` reads the value at this node, so a mutation in `address` reads the address's own fields.
         let input: ConditionReader = { path in readInput(value, path) }
         var id = ""
         for (index, mutation) in mutations.enumerated() {
-            if resolve.match(JSON.object(mutation)?["conditions"] ?? .null, context: context, input: input, schema: schema) {
+            if match(JSON.object(mutation)?["conditions"] ?? .null, input) {
                 id += "\(index),"
             }
         }
@@ -500,7 +506,7 @@ enum Engine {
         let mutations = (JSON.array(node["mutations"]) ?? []).map { JSON.object($0) ?? [:] }
         let variants = Variants()
         return { value, run, at in
-            let id = matchingMutations(node, value, context: run.sources.info.context, resolve, schema: run.schema)
+            let id = matchingMutations(node, value, run.match)
             variants.lock.lock()
             var variant = variants.byId[id]
             variants.lock.unlock()
@@ -556,7 +562,7 @@ enum Engine {
             guard run.shape == shape, case .object = value else { return }
             let input: ConditionReader = { path in readInput(value, path) }
             for entry in entries {
-                guard resolve.match(entry["conditions"] ?? .null, context: run.sources.info.context, input: input, schema: run.schema) else { continue }
+                guard run.match(entry["conditions"] ?? .null, input) else { continue }
                 let parts = (JSON.string(entry["path"]) ?? "").split(separator: ".", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty }
                 var scopes = at.lookup.scopes
                 var field: AnyValue? = .object(node)

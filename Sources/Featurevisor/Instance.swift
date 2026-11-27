@@ -300,8 +300,62 @@ public final class Featurevisor: @unchecked Sendable {
             },
             matchConditions: { [weak self] conditions, context, options in
                 self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
+            },
+            evaluate: { [weak self] request, body in
+                guard let self else {
+                    body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
+                    return
+                }
+                self.evaluatePackage(request, module: module, body)
             }
         )
+    }
+
+    /// A package's own entry, evaluated with the module phases a getter runs before evaluating.
+    private func evaluatePackage(
+        _ request: PackageEvaluationRequest,
+        module: FeaturevisorModule,
+        _ body: (PackageEvaluationScope) -> Void
+    ) {
+        let entry = DependencyEntry(type: request.type, key: request.key)
+        let identity = DependencyOf(entry: entry)
+        let options = EvaluateOptions(type: .entry, dependencies: dependencies(request.context), dependencyOf: identity, entry: entry)
+        let session = options.dependencies.session
+        // One session for every condition the package answers in this evaluation.
+        let ownsRoot = session.beginRoot(identity)
+        let stickySource = options.dependencies.stickySource
+        defer {
+            if ownsRoot {
+                session.endRoot()
+                stickySource?.clear()
+            }
+        }
+        let evaluated = beforeModules(options)
+        body(PackageEvaluationScope(context: evaluated.dependencies.context) { [weak self] conditions, readers in
+            do {
+                let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
+                try session.throwIfFatal()
+                return matched
+            } catch {
+                session.clearFatal()
+                self?.reportPackageError(error, type: request.type, key: request.key, module: module)
+                return false
+            }
+        })
+    }
+
+    private func reportPackageError(_ error: Error, type: String, key: String?, module: FeaturevisorModule) {
+        var details: [String: AnyValue] = ["type": .string(type)]
+        if let key { details["key"] = .string(key) }
+        var diagnostic = FeaturevisorDiagnostic(
+            level: .error,
+            code: "evaluation_error",
+            message: "matchConditions failed",
+            originalError: String(describing: error),
+            details: details
+        )
+        if let name = module.name { diagnostic.module = name }
+        reportDiagnostic(diagnostic, sourceModule: module)
     }
 
     /// A package's conditions, answered in one dependency session of their own,
@@ -326,7 +380,7 @@ public final class Featurevisor: @unchecked Sendable {
         do {
             let matched = try packageConditionsAreMatched(
                 conditions,
-                options: EvaluateOptions(type: .flag, dependencies: dependencies, dependencyOf: identity),
+                options: EvaluateOptions(type: .entry, dependencies: dependencies, dependencyOf: identity, entry: identity.entry),
                 readers: options.readers
             )
             try session.throwIfFatal()

@@ -95,9 +95,13 @@ final class Store: Resolver, @unchecked Sendable {
         return first == second
     }
 
-    func match(_ conditions: AnyValue, context: Context, input: @escaping ConditionReader, schema: String) -> Bool {
-        // Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-        api.matchConditions(conditions, context: context, options: MatchConditionsOptions(type: "schema", key: schema, readers: ["input": input]))
+    /// Runs the body in the schema's package evaluation, so modules see it as they see a
+    /// getter, and its conditions read the context they leave. Conditions read through
+    /// the SDK, so a segment means in a schema what it means in a flag.
+    func evaluate<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
+        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+            body(scope.context) { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }
+        }
     }
 
     func unsupportedPattern(_ pattern: String) {

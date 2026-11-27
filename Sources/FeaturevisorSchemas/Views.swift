@@ -6,10 +6,10 @@ enum Views {
     typealias Adjust = (AnyValue?, AnyValue?) -> AnyValue?
 
     /// Applies a node's mutations whose conditions match the value at it and the context.
-    static func adjuster(_ resolve: Resolver, context: Context, schema: String) -> Adjust {
+    static func adjuster(_ match: @escaping Matcher) -> Adjust {
         { node, value in
             guard let map = JSON.object(node), Engine.hasMutations(map) else { return node }
-            let id = Engine.matchingMutations(map, value ?? .null, context: context, resolve, schema: schema)
+            let id = Engine.matchingMutations(map, value ?? .null, match)
             return (try? Engine.mutatedRules(map, id: id)).map { .object($0) } ?? node
         }
     }
