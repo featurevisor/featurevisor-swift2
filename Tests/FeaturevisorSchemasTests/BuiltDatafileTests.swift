@@ -3,25 +3,32 @@ import FeaturevisorSchemas
 import Foundation
 import XCTest
 
-/// A datafile the CLI built, with conditions as JSON text, against what the
-/// JavaScript package answers for it, messages included. Regenerate
-/// built-datafile-expected.json with the JavaScript package when the datafile changes.
+/// conformance/schemas-datafile.json: a datafile the CLI built, with conditions
+/// as JSON text, against what the JavaScript package answers for it, messages
+/// and handle members included.
 final class BuiltDatafileTests: XCTestCase {
-    private func fixture(_ name: String) throws -> Data {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures"))
-        return try Data(contentsOf: url)
+    private func fixture() throws -> [String: AnyValue] {
+        let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/schemas-datafile.json"))
+        return try JSONDecoder().decode([String: AnyValue].self, from: data)
     }
 
     private func instance(_ context: Context) throws -> Featurevisor {
-        createFeaturevisor(FeaturevisorOptions(
-            datafile: try DatafileContent.fromData(fixture("built-datafile")),
+        let datafile = try XCTUnwrap(fixture()["datafile"])
+        return createFeaturevisor(FeaturevisorOptions(
+            datafile: try DatafileContent.fromData(JSONEncoder().encode(datafile)),
             context: context,
             logLevel: .fatal
         ))
     }
 
     private func expected() throws -> [String: AnyValue] {
-        try JSONDecoder().decode([String: AnyValue].self, from: fixture("built-datafile-expected"))
+        try fixture()
+    }
+
+    func testIsTheVersionThisRunnerKnows() throws {
+        let fixture = try fixture()
+        XCTAssertEqual(fixture["kind"], .string("featurevisor.schemas-datafile"))
+        XCTAssertEqual(fixture["schemaVersion"], .int(1))
     }
 
     func testValidatesAsJavaScriptDoes() throws {

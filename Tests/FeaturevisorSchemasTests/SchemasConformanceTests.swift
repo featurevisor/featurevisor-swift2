@@ -24,10 +24,13 @@ final class SchemasConformanceTests: XCTestCase {
                 "variables": .object([:]),
                 "schemas": try XCTUnwrap(object["schemas"]),
             ])
+            let diagnostics = Diagnostics()
             let f = createFeaturevisor(FeaturevisorOptions(
                 datafile: try DatafileContent.fromData(JSONEncoder().encode(datafile)),
                 context: object["context"]?.asObject() ?? [:],
-                logLevel: .fatal
+                // Errors reach onDiagnostic only at their own level or below.
+                logLevel: .error,
+                onDiagnostic: { diagnostic in diagnostics.append(diagnostic.code) }
             ))
             let schemas = Schemas(f)
             let expected = (object["issues"]?.asArray() ?? []).map(canonical).sorted()
@@ -51,7 +54,29 @@ final class SchemasConformanceTests: XCTestCase {
                 }.sorted()
                 XCTAssertEqual(actual, expected, name)
             }
+            // The error diagnostics the case reports, each once, when it gives them.
+            if let wanted = object["diagnostics"]?.asArray() {
+                XCTAssertEqual(diagnostics.codes.sorted(), wanted.compactMap { $0.asString() }.sorted(), name)
+            }
         }
+    }
+}
+
+/// Diagnostic codes, collected from whichever thread reports them.
+final class Diagnostics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [String] = []
+
+    func append(_ code: String) {
+        lock.lock()
+        collected.append(code)
+        lock.unlock()
+    }
+
+    var codes: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return collected
     }
 }
 

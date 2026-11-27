@@ -64,7 +64,9 @@ enum Engine {
     static let maxReferenceDepth = 128
 
     /// Issues after which an object's `issues` could not trust the values they compare.
-    static let shapeCodes: Set<IssueCode> = [.type, .required, .enum, .const, .additionalProperties, .oneOf, .schemaNotFound]
+    /// Issues after which an object's `issues` could not trust the values they compare, `format` among them,
+    /// since the operators that read timestamps and versions cannot compare a value that is neither.
+    static let shapeCodes: Set<IssueCode> = [.type, .required, .enum, .const, .additionalProperties, .oneOf, .schemaNotFound, .format]
 
     static func report(_ run: Run, _ at: Position, _ code: IssueCode, _ params: [String: AnyValue]) {
         report(run, code, params, path: at.path, lookup: at.lookup, own: nil)
@@ -278,7 +280,9 @@ enum Engine {
         for (key, property) in properties ?? [:] { compiled[key] = compileNode(property, resolve) }
         let required = (JSON.array(node["required"]) ?? []).compactMap(JSON.string)
         let additional = node["additionalProperties"]
-        let compiledAdditional = additional.flatMap { $0 == .bool(true) ? nil : compileNode($0, resolve) }
+        let compiledAdditional = additional.flatMap { JSON.object($0) != nil ? compileNode($0, resolve) : nil }
+        // Anything but `true` or a schema, `false` included, takes no key beyond `properties`.
+        let closed = additional != nil && additional != .bool(true) && compiledAdditional == nil
 
         return { value, run, at in
             guard case .object(let object) = value else { return }
@@ -301,7 +305,7 @@ enum Engine {
                     continue
                 } else if let compiledAdditional {
                     compiledAdditional(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + ["*"], scopes: at.lookup.scopes)))
-                } else if properties != nil {
+                } else if properties != nil || closed {
                     // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                     report(run, .additionalProperties, ["key": .string(key)], path: at.path + [.key(key)],
                            lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes), own: nil)

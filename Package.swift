@@ -70,8 +70,7 @@ let package = Package(
         .testTarget(
             name: "FeaturevisorSchemasTests",
             dependencies: ["FeaturevisorSchemas", "Featurevisor"],
-            path: "Tests/FeaturevisorSchemasTests",
-            resources: [.copy("Fixtures")]
+            path: "Tests/FeaturevisorSchemasTests"
         ),
         .testTarget(
             name: "FeaturevisorCLITests",

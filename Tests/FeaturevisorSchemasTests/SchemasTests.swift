@@ -168,8 +168,10 @@ final class SchemasTests: XCTestCase {
         // A whitespace class takes JavaScript's whitespace, the BOM included.
         XCTAssertTrue(schemas.isValid("spaced", .string("a\u{A0}b")))
         XCTAssertTrue(schemas.isValid("spaced", .string("a\u{FEFF}b")))
-        // A brace that starts no quantifier is a brace.
-        XCTAssertTrue(schemas.isValid("braces", .string("a{")))
+        // A brace that starts no quantifier does not compile with the u flag, so it fails every value, as in JavaScript.
+        XCTAssertFalse(schemas.isValid("braces", .string("a{")))
+        // The u flag reads code points, so a dot takes an emoji whole.
+        XCTAssertTrue(schemas.isValid("dots", .string("a\u{1F600}b")))
         // A dot takes U+000B and U+0085, as JavaScript's does, and no line break.
         XCTAssertTrue(schemas.isValid("dots", .string("a\u{0B}b")))
         XCTAssertTrue(schemas.isValid("dots", .string("a\u{85}b")))
@@ -177,7 +179,7 @@ final class SchemasTests: XCTestCase {
         // A pattern ICU cannot compile fails every value, and says so once.
         XCTAssertEqual(schemas.validate("broken", .string("x")).issues.map(\.code), [.pattern])
         _ = schemas.validate("broken", .string("y"))
-        XCTAssertEqual(diagnostics.value.filter { $0 == "schema_pattern_unsupported" }.count, 1)
+        XCTAssertEqual(diagnostics.value.filter { $0 == "schema_pattern_unsupported" }.count, 2)
     }
 
     func testAMissingSchemaOrFieldIsAnIssueReportedOnce() throws {
