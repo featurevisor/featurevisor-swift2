@@ -50,7 +50,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "FeaturevisorCLI",
-            dependencies: ["Featurevisor"],
+            dependencies: ["Featurevisor", "FeaturevisorSchemas"],
             path: "Sources/FeaturevisorCLI"
         ),
         .testTarget(

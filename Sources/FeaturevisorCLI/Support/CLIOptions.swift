@@ -132,8 +132,8 @@ enum CLIParser {
             }
         }
 
-        if !opts.entityType.isEmpty && !["feature", "segment", "variable", "scenario"].contains(opts.entityType) {
-            opts.error = "--entity-type must be feature, segment, variable or scenario"
+        if !opts.entityType.isEmpty && !["feature", "segment", "variable", "scenario", "schema"].contains(opts.entityType) {
+            opts.error = "--entity-type must be feature, segment, variable, scenario or schema"
         }
         if !opts.context.isEmpty {
             let parsed = try? JSONSerialization.jsonObject(with: Data(opts.context.utf8))

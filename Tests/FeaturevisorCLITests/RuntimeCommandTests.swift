@@ -45,6 +45,39 @@ final class RuntimeCommandTests: XCTestCase {
         }
     }
 
+    func testAsksForTestsAgainWithoutSchemaSpecsWhenTheNodeCliPredatesThem() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("swift-schemas-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("npx")
+        try #"""
+        #!/bin/sh
+        case "$*" in
+          *"config --json"*) printf '%s\n' '{}' ;;
+          *"list --tests"*"--with-schemas"*)
+            printf '%s\n' "$*" >> listings
+            printf '%s\n' '{"error":{"code":"invalid_cli_arguments","message":"Unknown arguments: with-schemas, withSchemas","details":{}}}'
+            exit 1 ;;
+          *"list --tests"*)
+            printf '%s\n' "$*" >> listings
+            printf '%s\n' '{"kind":"featurevisor.test-execution","schemaVersion":1,"tests":[]}' ;;
+          *"list --segments"*|*"list --targets"*) printf '%s\n' '[]' ;;
+          *"build"*) printf '%s\n' '{"schemaVersion":"2","revision":"1","segments":{},"features":{},"variables":{}}' ;;
+          *) exit 17 ;;
+        esac
+        """#.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        setenv("PATH", "\(directory.path):\(oldPath)", 1)
+        defer { setenv("PATH", oldPath, 1) }
+        XCTAssertEqual(CLI().run(args: ["test", "--projectDirectoryPath=\(directory.path)", "--json"]), 0)
+        let listings = try String(contentsOf: directory.appendingPathComponent("listings"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(listings.count, 2)
+        XCTAssertTrue(listings[0].contains("--with-schemas"))
+        XCTAssertFalse(listings[1].contains("--with-schemas"))
+    }
+
     func testInflateValidationAndForwarding() throws {
         XCTAssertNil(CLIParser.parse(["benchmark"]).inflate)
         XCTAssertEqual(CLIParser.parse(["benchmark", "--inflate=0"]).inflate, 0)

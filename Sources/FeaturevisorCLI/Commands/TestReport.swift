@@ -150,6 +150,7 @@ extension TestCommand {
             guard let rootConfig else { throw reportError("Configuration output was not an object") }
             let sets = try CLIHelpers.projectSets(options: options, config: rootConfig)
             var exactCaseMatched = false
+            var listsSchemaSpecs = true
             var exactCaseErrors: [Error] = []
             for set in sets {
                 var current = options
@@ -158,7 +159,7 @@ extension TestCommand {
                 current.coverageSink = collector
                 let tests: [[String: Any]]
                 do {
-                    tests = try reportTests(options: current)
+                    tests = try reportTests(options: current, listsSchemaSpecs: &listsSchemaSpecs)
                 } catch {
                     if !options.caseID.isEmpty, sets.count > 1 {
                         exactCaseErrors.append(error)
@@ -203,12 +204,14 @@ extension TestCommand {
         cache: [String: DatafileContent],
         report: SwiftTestReport
     ) throws {
-        let discriminators = ["feature", "segment", "variable", "scenario"].filter { test.keys.contains($0) }
+        let discriminators = ["feature", "segment", "variable", "scenario", "schema"].filter { test.keys.contains($0) }
         guard discriminators.count == 1, let type = discriminators.first, let entityKey = test[type] as? String else {
-            throw reportError("test must contain exactly one of feature, segment, variable, or scenario")
+            throw reportError("test must contain exactly one of feature, segment, variable, scenario, or schema")
         }
         let execution: TestExecutionResult
-        if type == "feature" {
+        if type == "schema" {
+            execution = runSchemaTest(schemaKey: entityKey, test: test, options: options, datafileCache: cache)
+        } else if type == "feature" {
             execution = runFeatureTest(featureKey: entityKey, test: test, options: options, datafileCache: cache)
         } else if type == "variable" {
             execution = runGlobalVariableTest(variableKey: entityKey, test: test, options: options, datafileCache: cache)
@@ -256,14 +259,26 @@ extension TestCommand {
         report.append(spec: spec, type: type, passed: execution.ok, cases: cases)
     }
 
-    private func reportTests(options: CLIOptions) throws -> [[String: Any]] {
-        var args = ["list", "--tests", "--execution-protocol", "--apply-matrix", "--execution-metadata", "--json"]
+    private func reportTests(options: CLIOptions, listsSchemaSpecs: inout Bool) throws -> [[String: Any]] {
+        // Schema specs come too, validated with FeaturevisorSchemas.
+        var args = ["list", "--tests", "--execution-protocol", "--with-schemas", "--apply-matrix", "--execution-metadata", "--json"]
+        if !listsSchemaSpecs { args.removeAll { $0 == "--with-schemas" } }
         if !options.caseID.isEmpty { args.append("--case=\(options.caseID)") }
         if !options.keyPattern.isEmpty { args.append("--keyPattern=\(options.keyPattern)") }
         if !options.assertionPattern.isEmpty { args.append("--assertionPattern=\(options.assertionPattern)") }
         if !options.entityType.isEmpty { args.append("--entityType=\(options.entityType)") }
         if !options.set.isEmpty { args.append("--set=\(options.set)") }
-        return try parseTestExecutionProtocol(try reportJSON(options.projectDirectoryPath, args))
+        do {
+            return try parseTestExecutionProtocol(try reportJSON(options.projectDirectoryPath, args))
+        } catch {
+            // A CLI from before schema specs rejects the option, and has none to list. Only its
+            // output, after the first line naming the command, is read, since that line names the option too.
+            let output = error.localizedDescription.split(separator: "\n", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+            guard listsSchemaSpecs, output.contains("Unknown argument"), output.contains("with-schemas") else { throw error }
+            listsSchemaSpecs = false
+            args.removeAll { $0 == "--with-schemas" }
+            return try parseTestExecutionProtocol(try reportJSON(options.projectDirectoryPath, args))
+        }
     }
 
     private func reportSegments(options: CLIOptions) throws -> [String: Any] {
