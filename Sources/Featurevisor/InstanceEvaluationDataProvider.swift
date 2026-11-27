@@ -186,7 +186,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
             return cached
         }
 
-        let compiled = try NSRegularExpression(pattern: normalizePortableRegex(pattern), options: try regexOptions(flags))
+        let compiled = try NSRegularExpression(pattern: normalizePortableRegex(pattern, flags: flags), options: try regexOptions(flags))
         return lock.withLock {
             if let cached = regexCache[key] {
                 return cached
