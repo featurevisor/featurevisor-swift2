@@ -114,11 +114,12 @@ public final class Featurevisor: @unchecked Sendable {
                 incoming: datafile,
                 replace: replace
             )
-            let details = getParamsForDatafileSetEvent(
+            var details = getParamsForDatafileSetEvent(
                 previousInstanceEvaluationDataProvider: evaluationData,
                 newInstanceEvaluationDataProvider: newInstanceEvaluationDataProvider,
                 replace: replace
             )
+            details["sections"] = getChangedSections(previous: self.datafile, next: storedDatafile)
             self.datafile = storedDatafile
             self.evaluationData = newInstanceEvaluationDataProvider
             stateGeneration &+= 1
@@ -288,8 +289,62 @@ public final class Featurevisor: @unchecked Sendable {
                     moduleDiagnostic.module = name
                 }
                 self?.reportDiagnostic(moduleDiagnostic, sourceModule: module)
+            },
+            getEntry: { [weak self] section, key in
+                guard let self else { return nil }
+                return self.lock.withLock { self.datafile.section(section)?[key] }
+            },
+            getEntryKeys: { [weak self] section in
+                guard let self else { return [] }
+                return self.lock.withLock { self.datafile.section(section).map { Array($0.keys) } ?? [] }
+            },
+            matchConditions: { [weak self] conditions, context, options in
+                self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
             }
         )
+    }
+
+    /// A package's conditions, answered in one dependency session of their own,
+    /// whose feature and variable leaves read as dependencies of the package's entry.
+    private func matchPackageConditions(
+        _ conditions: AnyValue,
+        context: Context,
+        options: MatchConditionsOptions,
+        module: FeaturevisorModule
+    ) -> Bool {
+        let type = options.type ?? module.name ?? "package"
+        let dependencies = dependencies(context)
+        let identity = DependencyOf(entry: DependencyEntry(type: type, key: options.key))
+        let session = dependencies.session
+        let ownsRoot = session.beginRoot(identity)
+        defer {
+            if ownsRoot {
+                session.endRoot()
+                dependencies.stickySource?.clear()
+            }
+        }
+        do {
+            let matched = try packageConditionsAreMatched(
+                conditions,
+                options: EvaluateOptions(type: .flag, dependencies: dependencies, dependencyOf: identity),
+                readers: options.readers
+            )
+            try session.throwIfFatal()
+            return matched
+        } catch {
+            var details: [String: AnyValue] = ["type": .string(type)]
+            if let key = options.key { details["key"] = .string(key) }
+            var diagnostic = FeaturevisorDiagnostic(
+                level: .error,
+                code: "evaluation_error",
+                message: "matchConditions failed",
+                originalError: String(describing: error),
+                details: details
+            )
+            if let name = module.name { diagnostic.module = name }
+            reportDiagnostic(diagnostic, sourceModule: module)
+            return false
+        }
     }
 
     private func clearModuleDiagnosticSubscriptions(_ module: FeaturevisorModule) {
@@ -506,8 +561,56 @@ private func mergeStoredDatafile(existing: DatafileContent, incoming: DatafileCo
         featurevisorVersion: incoming.featurevisorVersion,
         segments: existing.segments.merging(incoming.segments, uniquingKeysWith: { _, new in new }),
         features: existing.features.merging(incoming.features, uniquingKeysWith: { _, new in new }),
-        variables: (existing.variables ?? [:]).merging(incoming.variables ?? [:], uniquingKeysWith: { _, new in new })
+        variables: (existing.variables ?? [:]).merging(incoming.variables ?? [:], uniquingKeysWith: { _, new in new }),
+        sections: mergeSections(existing.sections, incoming.sections)
     )
+}
+
+/// Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+private func mergeSections(_ existing: [String: AnyValue], _ incoming: [String: AnyValue]) -> [String: AnyValue] {
+    if incoming.isEmpty { return existing }
+    var merged = existing
+    for (key, value) in incoming {
+        if case .object(let current)? = merged[key], case .object(let next) = value {
+            merged[key] = .object(current.merging(next, uniquingKeysWith: { _, new in new }))
+        } else {
+            merged[key] = value
+        }
+    }
+    return merged
+}
+
+/// The changed entries of every section in either datafile, by hash: added,
+/// changed or, on replace, removed. The first datafile reports every entry.
+func getChangedSections(previous: DatafileContent, next: DatafileContent) -> AnyValue {
+    var names = Set<String>()
+    for (key, value) in previous.sections { if case .object = value { names.insert(key) } }
+    for (key, value) in next.sections { if case .object = value { names.insert(key) } }
+    var sections: [String: AnyValue] = [:]
+    for name in names {
+        let before = previous.section(name) ?? [:]
+        let after = next.section(name) ?? [:]
+        var keys: [String] = []
+        if before.isEmpty {
+            keys = Array(after.keys)
+        } else {
+            for (key, entry) in before {
+                let previousHash = entryHash(entry)
+                let nextHash = after[key].flatMap(entryHash)
+                if after[key] == nil || previousHash?.isEmpty != false || nextHash?.isEmpty != false || previousHash != nextHash {
+                    keys.append(key)
+                }
+            }
+            for key in after.keys where before[key] == nil { keys.append(key) }
+        }
+        sections[name] = .array(keys.sorted().map { .string($0) })
+    }
+    return .object(sections)
+}
+
+private func entryHash(_ entry: AnyValue) -> String? {
+    if case .object(let fields) = entry, case .string(let hash)? = fields["hash"] { return hash }
+    return nil
 }
 
 public func createFeaturevisor(_ options: FeaturevisorOptions = FeaturevisorOptions()) -> Featurevisor {

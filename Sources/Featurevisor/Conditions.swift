@@ -80,6 +80,13 @@ func normalizePortableRegex(_ pattern: String) -> String {
     return result
 }
 
+/// A portable timestamp, as `before`, `after` and a schema's `format: date-time`
+/// read it, to the millisecond, or nil: years 0001 to 9999, offsets up to 14
+/// hours, and fractions up to nine digits.
+package func getPortableTimestamp(_ value: String) -> Date? {
+    parseISO8601Date(value)
+}
+
 private func parseISO8601Date(_ value: String) -> Date? {
     let pattern = #"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$"#
     guard let regex = try? NSRegularExpression(pattern: pattern),

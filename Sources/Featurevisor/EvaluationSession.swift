@@ -4,11 +4,23 @@ public struct DependencyOf: Codable, Hashable, Sendable {
     public let type: EvaluationType
     public let featureKey: FeatureKey?
     public let variableKey: VariableKey?
+    /// A package's entry asking, such as type `schema` and key `signUp`. Its
+    /// `type` is `.flag` until a major release can give packages a type of their own.
+    public let entry: DependencyEntry?
 
     public init(type: EvaluationType, featureKey: FeatureKey? = nil, variableKey: VariableKey? = nil) {
         self.type = type
         self.featureKey = featureKey
         self.variableKey = variableKey
+        self.entry = nil
+    }
+
+    /// A package's entry asking, such as `DependencyOf(entry: DependencyEntry(type: "schema", key: "signUp"))`.
+    public init(entry: DependencyEntry) {
+        self.type = .flag
+        self.featureKey = nil
+        self.variableKey = nil
+        self.entry = entry
     }
 
     init(_ options: EvaluateOptions) {
@@ -17,6 +29,17 @@ public struct DependencyOf: Codable, Hashable, Sendable {
             featureKey: options.globalVariable ? nil : options.featureKey,
             variableKey: options.variableKey
         )
+    }
+}
+
+/// A package's entry, such as a schema, whose conditions read features and variables.
+public struct DependencyEntry: Codable, Hashable, Sendable {
+    public let type: String
+    public let key: String?
+
+    public init(type: String, key: String? = nil) {
+        self.type = type
+        self.key = key
     }
 }
 

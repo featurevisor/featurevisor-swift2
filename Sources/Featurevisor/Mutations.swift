@@ -192,7 +192,7 @@ private func updateAtPath(
     }
 }
 
-func applyVariableOperations(
+package func applyVariableOperations(
     _ value: VariableValue,
     operations: [VariableMutationOperation]
 ) throws -> VariableValue {

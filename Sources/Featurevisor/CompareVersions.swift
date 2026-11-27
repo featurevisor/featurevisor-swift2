@@ -108,3 +108,8 @@ private func compareIdentifier(_ lhs: String, _ rhs: String, prerelease: Bool = 
     }
     return 0
 }
+
+/// Whether the version operators can compare a value, as a schema's `format: semver` asks.
+package func isValidVersion(_ value: String) -> Bool {
+    (try? compareVersions(value, value)) != nil
+}

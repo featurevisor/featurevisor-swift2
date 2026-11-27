@@ -44,6 +44,10 @@ Use the Featurevisor Swift SDK to evaluate flags, variations and variables in Sw
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -641,6 +645,8 @@ let removeModule = f.addModule(module)
 removeModule?()
 ```
 
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `getEntry(section, key)` returns an entry, and `getEntryKeys(section)` lists a section's keys. `matchConditions(_:context:options:)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`. Feature and variable leaves reach modules as dependencies, with `dependencyOf.entry` naming the package's entry. This is how the [schemas](#schemas) product reads its schemas. The API holds the instance weakly, so keep the instance for as long as a module uses it.
+
 ## Child instance
 
 Spawn child instances with inherited context:
@@ -762,6 +768,93 @@ The base `Featurevisor` product does not compile or link OpenFeature provider co
 Invalid initial JSON leaves the provider in error status, independently of the diagnostic log level. Swift registration completes without throwing. A valid datafile update restores readiness. Direct `featurevisor.setContext` calls emit configuration change events for both owned and supplied instances, without starting a second OpenFeature context reconciliation. Closing the provider detaches these subscriptions and closes only an owned instance.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's request, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. The package exposes them as the `FeaturevisorSchemas` library product:
+
+```swift
+.product(name: "FeaturevisorSchemas", package: "featurevisor-swift2")
+```
+
+Create one `Schemas` instance per Featurevisor instance, and validate by a schema's key:
+
+```swift
+import Featurevisor
+import FeaturevisorSchemas
+
+let schemas = Schemas(f)
+
+let result = schemas.validate("signUp", request)
+
+if !result.isValid {
+    for issue in result.issues {
+        print("\(issue.field): \(issue.message)")
+    }
+}
+```
+
+A value can be an `AnyValue`, or anything `Encodable`, such as a request's `Codable` struct, whose optional properties left nil count as absent. `parse` returns the value when it passes and throws a `SchemaValidationError` with the issues when it does not. `flattened` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`.
+
+Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment.
+
+### Handles
+
+`schemas["signUp"]` returns a schema's handle, and `at(_:)` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for building a form:
+
+```swift
+let signUp = schemas["signUp"]
+
+signUp.fieldKeys                       // ["accountType", "displayName", "taxId"], in the schema's order
+signUp.at("displayName").constraints   // required, minLength and maxLength
+signUp.at("accountType").options       // personal and business, with their titles
+signUp.at("accountType").kind          // .select
+```
+
+`withInput(_:)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account. Fields an `order` annotation leaves out come after it in key order.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```swift
+let schemas = Schemas(f, options: SchemasOptions(
+    messages: [.required: "{title} is required"],
+    translator: { issue, info in translations[issue.code.rawValue] }
+))
+```
+
+A message can also be worded in code with `.custom { params, info in ... }`. A translator returning nil keeps the chosen message.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```swift
+let signUp = schemas.handle("signUp", options: HandleOptions(
+    refinements: [
+        Refinement("passwordsMatch", path: "confirmPassword", reads: ["password"], message: "Passwords must match") { value, info in
+            value == info.read("password")
+        },
+        Refinement("usernameFree", path: "username", asyncCheck: { value, _ in
+            try await users.isFree(value.asString() ?? "")
+        }),
+    ],
+    optionSources: [
+        OptionSource("cities", path: "city", search: { query, _ in
+            try await cities.search(query)
+        }, lookup: { value, _ in
+            cities.find(value.asString() ?? "")
+        }),
+    ]
+))
+
+let result = try await signUp.validate(request)
+```
+
+In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`. A lookup that finds nothing reports `enum`, and a check that throws reports `refineError`. `search(_:)` on the field's handle returns the source's suggestions.
+
+Handles are safe to share between threads and tasks. `close()` on the instance stops its subscriptions and removes its module from the Featurevisor instance.
 
 ## CLI usage
 

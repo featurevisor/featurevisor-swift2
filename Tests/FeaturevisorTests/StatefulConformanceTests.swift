@@ -70,6 +70,8 @@ final class StatefulConformanceTests: XCTestCase {
 
     private static func normalized(_ details: [String: AnyValue]) -> [String: AnyValue] {
         var result = details
+        // `sections` in datafile_set is not yet part of the portable fixtures, as in JavaScript.
+        result.removeValue(forKey: "sections")
         for key in ["features", "variables"] {
             guard case .array(let values)? = result[key] else { continue }
             result[key] = .array(values.sorted {

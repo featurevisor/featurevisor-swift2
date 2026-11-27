@@ -770,7 +770,7 @@ func conditionsAreMatched(_ condition: Condition, options: EvaluateOptions) thro
     catch { throw RequirementEvaluationError(message: error.localizedDescription) }
 }
 
-private func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> Bool {
+func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> Bool {
     switch condition {
     case .all: return true
     case .null: return false
