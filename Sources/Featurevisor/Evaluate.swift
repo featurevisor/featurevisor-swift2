@@ -111,7 +111,7 @@ public struct EvaluateOptions: Sendable {
 func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
     let session = options.dependencies.session
     var updated = options
-    for module in updated.dependencies.modulesManager.getAll() {
+    for module in updated.dependencies.modulesManager.getEvaluationModules() {
         if let before = module.beforeEvaluation {
             let previousData = updated.dependencies.evaluationData
             let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
@@ -154,7 +154,7 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
            let defaultVariable = updated.dependencies.defaultVariableValue {
             evaluation.variableValue = defaultVariable
         }
-        for module in updated.dependencies.modulesManager.getAll() {
+        for module in updated.dependencies.modulesManager.getEvaluationModules() {
             if let after = module.afterEvaluation { evaluation = after(evaluation, updated) }
         }
         return evaluation
@@ -236,7 +236,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
     let modulesManager = options.dependencies.modulesManager
         let rawBucketKey = getBucketKey(featureKey: featureKey, bucketBy: feature.bucketBy, context: context) ?? featureKey
         var bucketKey = rawBucketKey
-        for module in modulesManager.getAll() {
+        for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketKey {
                 bucketKey = transform(ConfigureBucketKeyOptions(
                     featureKey: featureKey,
@@ -248,7 +248,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         }
 
         var bucketValue = getBucketedNumber(bucketKey)
-        for module in modulesManager.getAll() {
+        for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketValue {
                 bucketValue = transform(ConfigureBucketValueOptions(
                     featureKey: featureKey,

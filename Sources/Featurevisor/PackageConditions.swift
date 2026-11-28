@@ -12,9 +12,20 @@ func packageConditionsAreMatched(
     switch conditions {
     case .string(let text):
         if text == "*" { return true }
-        if let parsed = parsedConditions(text) { return try packageConditionsAreMatched(parsed, options: options, readers: readers) }
-        // A bare segment key.
-        return try conditionsAreMatched(.invalidToken(text), options: options)
+        switch parsedConditions(text) {
+        case .parsed(let parsed):
+            return try packageConditionsAreMatched(parsed, options: options, readers: readers)
+        case .failed(let error):
+            // Reported on every call, as JavaScript does, and never kept.
+            options.dependencies.reportDiagnostic(FeaturevisorDiagnostic(
+                level: .error, code: "conditions_parse_error", message: "Error parsing conditions",
+                originalError: String(describing: error), details: ["conditions": .string(text)]
+            ))
+            return false
+        case .notJSON:
+            // A bare segment key.
+            return try conditionsAreMatched(.invalidToken(text), options: options)
+        }
     case .array(let items):
         guard !items.isEmpty else { return false }
         for item in items where try !packageConditionsAreMatched(item, options: options, readers: readers) { return false }
@@ -105,16 +116,24 @@ private func typedCondition(_ value: AnyValue) -> Condition? {
 private let parsedConditionsLock = FeaturevisorLock()
 nonisolated(unsafe) private var parsedConditionsCache: [String: AnyValue] = [:]
 
+private enum ParsedConditions {
+    case parsed(AnyValue)
+    case failed(Error)
+    case notJSON
+}
+
 /// Conditions written as JSON text, as Core writes them by default, parsed once.
 /// Only text that starts like JSON is parsed, so a bare segment key stays a key.
-private func parsedConditions(_ text: String) -> AnyValue? {
+private func parsedConditions(_ text: String) -> ParsedConditions {
     guard let first = text.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }),
-          first == "{" || first == "[" || first == "\"" else { return nil }
-    if let cached = parsedConditionsLock.withLock({ parsedConditionsCache[text] }) { return cached }
-    guard let parsed = try? JSONDecoder().decode(AnyValue.self, from: Data(text.utf8)) else { return nil }
+          first == "{" || first == "[" || first == "\"" else { return .notJSON }
+    if let cached = parsedConditionsLock.withLock({ parsedConditionsCache[text] }) { return .parsed(cached) }
+    let parsed: AnyValue
+    do { parsed = try JSONDecoder().decode(AnyValue.self, from: Data(text.utf8)) }
+    catch { return .failed(error) }
     parsedConditionsLock.withLock {
         if parsedConditionsCache.count >= 1024 { parsedConditionsCache.removeAll() }
         parsedConditionsCache[text] = parsed
     }
-    return parsed
+    return .parsed(parsed)
 }

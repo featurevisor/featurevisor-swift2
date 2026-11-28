@@ -185,10 +185,21 @@ public struct FeaturevisorModule: Sendable {
         self.afterEvaluation = afterEvaluation
         self.close = close
     }
+
+    /// Whether the module has a hook evaluations run. A module without one, such as
+    /// a package's, takes no part in them.
+    var takesPartInEvaluations: Bool {
+        beforeEvaluation != nil || bucketKey != nil || bucketValue != nil || afterEvaluation != nil
+    }
 }
 
 final class ModulesManager: @unchecked Sendable {
-    private var modules: [FeaturevisorModule] = []
+    private var modules: [FeaturevisorModule] = [] {
+        // A module is a value, so its hooks cannot change once added.
+        didSet { evaluationModules = modules.filter(\.takesPartInEvaluations) }
+    }
+    /// The modules with hooks, which evaluations run, so a module without any costs them nothing.
+    private var evaluationModules: [FeaturevisorModule] = []
     private var revision: UInt64 = 0
     private let lock = FeaturevisorLock()
     private var closed = false
@@ -266,6 +277,11 @@ final class ModulesManager: @unchecked Sendable {
 
     public func getAll() -> [FeaturevisorModule] {
         lock.withLock { modules }
+    }
+
+    /// The modules evaluations run: those with an evaluation hook.
+    func getEvaluationModules() -> [FeaturevisorModule] {
+        lock.withLock { evaluationModules }
     }
 
     func getRevision() -> UInt64 { lock.withLock { revision } }

@@ -140,4 +140,24 @@ final class ModuleConditionsTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(api.value).matchConditions(.string("loop"), options: MatchConditionsOptions(type: "schema", key: "signUp")))
         XCTAssertEqual(diagnostics.value, ["evaluation_error"])
     }
+
+    func testJSONTextThatDoesNotParseIsReportedOnEveryCall() throws {
+        let (api, diagnostics) = try setup()
+        XCTAssertFalse(api.matchConditions(.string(#"{"attribute":"#)))
+        XCTAssertFalse(api.matchConditions(.string(#"{"attribute":"#)))
+        XCTAssertEqual(diagnostics.value, ["conditions_parse_error", "conditions_parse_error"])
+    }
+
+    func testAModuleWithoutHooksTakesNoPartInEvaluations() throws {
+        let (_, _) = try setup()
+        let f = try XCTUnwrap(instance)
+        let calls = ConcurrencyBox(0)
+        f.addModule(FeaturevisorModule(name: "observer", afterEvaluation: { evaluation, _ in
+            calls.mutate { $0 += 1 }
+            return evaluation
+        }))
+        XCTAssertTrue(f.isEnabled("paid"))
+        // The schemas module has no hooks, so only the observer runs, once.
+        XCTAssertEqual(calls.value, 1)
+    }
 }
