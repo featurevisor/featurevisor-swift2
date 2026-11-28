@@ -24,9 +24,13 @@ public final class Schemas: @unchecked Sendable {
         self.options = options
     }
 
-    /// A schema's handle, the same one for the same key.
-    public subscript(key: String) -> SchemaHandle {
-        lock.locked {
+    /// A schema's handle, the same one for the same key, or one with a form's
+    /// messages, refinements and option sources.
+    public func get(_ key: String, options handleOptions: HandleOptions? = nil) -> SchemaHandle {
+        if let handleOptions {
+            return SchemaHandle(store: store, instanceOptions: options, schemas: self, key: key, options: handleOptions)
+        }
+        return lock.locked {
             if let handle = handles[key] { return handle }
             let handle = SchemaHandle(store: store, instanceOptions: options, schemas: self, key: key, options: nil)
             handles[key] = handle
@@ -34,32 +38,26 @@ public final class Schemas: @unchecked Sendable {
         }
     }
 
-    /// A schema's handle with a form's messages, refinements and option sources.
-    public func handle(_ key: String, options handleOptions: HandleOptions? = nil) -> SchemaHandle {
-        guard let handleOptions else { return self[key] }
-        return SchemaHandle(store: store, instanceOptions: options, schemas: self, key: key, options: handleOptions)
-    }
-
     public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> ValidationResult {
-        self[key].validate(value, context: context)
+        get(key).validate(value, context: context)
     }
 
     public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> ValidationResult {
-        self[key].validate(value, context: context)
+        get(key).validate(value, context: context)
     }
 
     public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) -> Bool {
-        self[key].isValid(value, context: context)
+        get(key).isValid(value, context: context)
     }
 
     public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> Bool {
-        self[key].isValid(value, context: context)
+        get(key).isValid(value, context: context)
     }
 
     /// The value, or a `SchemaValidationError` with the issues found.
     @discardableResult
     public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> T {
-        try self[key].parse(value, context: context)
+        try get(key).parse(value, context: context)
     }
 
     /// The keys of the schemas the datafile carries.

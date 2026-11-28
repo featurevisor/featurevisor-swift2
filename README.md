@@ -684,27 +684,27 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 ### Get a handle
 
-`s["signUp"]` gives the schema's handle:
+`s.get("signUp")` gives the schema's handle:
 
 ```swift
-let signUp = s["signUp"]
+let signUp = s.get("signUp")
 ```
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                  | What it is                                                           |
-| --------------------------------------- | -------------------------------------------------------------------- |
-| `validate`, `isValid`, `parse`          | As on `s`, without the key                                           |
-| `at(_:)`                                | The handle of one field, such as `at("displayName")`                 |
-| `fields`, `fieldKeys`                   | An object's fields' handles and names, in [order](#read-annotations) |
-| `constraints`, `fieldConstraints`       | HTML validation attributes, [below](#read-constraints-and-choices)   |
-| `options`, `fieldOptions`, `option(_:)` | Its choices, and one of them by value                                |
-| `kind`                                  | What its rules make the field, such as `.select`                     |
-| `annotations`                           | Its [annotations](#read-annotations)                                 |
-| `withInput(_:context:)`                 | The same handle with an [input](#follow-the-values-typed-so-far)     |
-| `reads`                                 | The fields its rules' conditions read                                |
-| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema |
-| `key`, `path`, `name`                   | The schema's key, and the field's path and own name                  |
+| Member                                  | What it is                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------------- |
+| `validate`, `isValid`, `parse`          | As on `s`, without the key                                                       |
+| `at(_:)`                                | The handle of one field, such as `at("displayName")`                             |
+| `fields`                                | An object's fields' handles, in [order](#read-annotations), each with its `name` |
+| `constraints`, `fieldConstraints`       | HTML validation attributes, [below](#read-constraints-and-choices)               |
+| `options`, `fieldOptions`, `option(_:)` | Its choices, and one of them by value                                            |
+| `kind`                                  | What its rules make the field, such as `.select`                                 |
+| `annotations`                           | Its [annotations](#read-annotations)                                             |
+| `withInput(_:context:)`                 | The same handle with an [input](#follow-the-values-typed-so-far)                 |
+| `reads`                                 | The fields its rules' conditions read                                            |
+| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema             |
+| `key`, `path`, `name`                   | The schema's key, and the field's path and own name                              |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -758,7 +758,7 @@ let s = Schemas(f, options: SchemasOptions(
 ))
 ```
 
-`HandleOptions(messages:)` with `s.handle(_:options:)` words one form, by field and code. For each issue, the first of these that words it wins:
+`HandleOptions(messages:)` with `s.get(_:options:)` words one form, by field and code. For each issue, the first of these that words it wins:
 
 1. A check in code's own message, then the form's.
 2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
@@ -772,7 +772,7 @@ let s = Schemas(f, options: SchemasOptions(
 Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refinements:)`, each a `Refinement` with a key, a path and a check:
 
 ```swift
-let signUp = s.handle("signUp", options: HandleOptions(
+let signUp = s.get("signUp", options: HandleOptions(
     refinements: [
         Refinement("nameAvailable", path: "displayName", message: "That display name is taken", asyncCheck: { value, _ in
             try await accounts.isNameAvailable(value.asString() ?? "")
@@ -807,7 +807,7 @@ let cities = OptionSource(
     }
 )
 
-let city = s.handle("signUp", options: HandleOptions(optionSources: [cities]))
+let city = s.get("signUp", options: HandleOptions(optionSources: [cities]))
     .withInput(["country": AnyValue.string("nl")])
     .at("city")
 
@@ -855,7 +855,7 @@ A rule changed in your project reaches the apps and the server at their next dat
 `subscribe` calls back when a new datafile changes the schema, and returns a function that stops it:
 
 ```swift
-let stop = s["signUp"].at("country").subscribe {
+let stop = s.get("signUp").at("country").subscribe {
     Task { @MainActor in model.reloadChoices() }
 }
 ```

@@ -67,7 +67,7 @@ final class SchemasTests: XCTestCase {
 
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId"])
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada"), "taxId": .string("x")]))), ["refine name"])
-        XCTAssertTrue(s["signUp"].withInput(.object([:])).at("taxId").constraints.required)
+        XCTAssertTrue(s.get("signUp").withInput(.object([:])).at("taxId").constraints.required)
         // One evaluation per validation and per view, each the schema's own.
         XCTAssertFalse(seen.value.isEmpty)
         XCTAssertEqual(Set(seen.value), ["entry schema signUp"])
@@ -105,7 +105,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(schemas.validate("signUp", password).issues.map(\.message).sorted(), ["At least 8", "Username is needed"])
 
         let form = HandleOptions(messages: ["password": [.minLength: "Use {minLength} characters or more"]])
-        XCTAssertEqual(schemas.handle("signUp", options: form).validate(password).issues.map(\.message).sorted(),
+        XCTAssertEqual(schemas.get("signUp", options: form).validate(password).issues.map(\.message).sorted(),
                        ["Use 8 characters or more", "Username is needed"])
 
         let translated = Schemas(try instance(), options: SchemasOptions(translator: { issue, _ in issue.code == .required ? "Vereist" : nil }))
@@ -122,8 +122,7 @@ final class SchemasTests: XCTestCase {
         })
         struct Down: Error {}
         let broken = Refinement("broken", path: "city") { _, _ in throw Down() }
-        let signUp = Schemas(try instance()).handle("signUp", options: HandleOptions(refinements: [match, taken, broken]))
-        XCTAssertTrue(signUp.hasChecks)
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [match, taken, broken]))
 
         let passing = try await signUp.validate(valid)
         XCTAssertTrue(passing.isValid)
@@ -137,12 +136,11 @@ final class SchemasTests: XCTestCase {
         // A rule's issue at the field, or in a field a check reads, holds the check back.
         let held = try await signUp.validate(.object(["username": .string("ab"), "password": .string("short"), "confirm": .string("other")]))
         XCTAssertEqual(held.issues.map(\.code), [.minLength, .minLength])
-        XCTAssertTrue(signUp.validateRules(.object(["username": .string("taken"), "password": .string("long enough")])).isValid)
     }
 
     func testValidatingWithoutWaitingCannotPassACheckThatAnswersLater() throws {
         let taken = Refinement("usernameFree", path: "username", asyncCheck: { _, _ in true })
-        let signUp = Schemas(try instance()).handle("signUp", options: HandleOptions(refinements: [taken]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [taken]))
         // Outside an async context, `validate` answers at once.
         XCTAssertEqual(signUp.validate(valid).issues.map(\.code), [.refineError])
     }
@@ -155,7 +153,7 @@ final class SchemasTests: XCTestCase {
         }, lookup: { value, _ in
             value.asString().flatMap { cities[$0] }.map { .object(["title": .string($0)]) }
         })
-        let signUp = Schemas(try instance()).handle("signUp", options: HandleOptions(optionSources: [source]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(optionSources: [source]))
         let city = signUp.at("city")
 
         XCTAssertTrue(city.canSearch)
@@ -178,7 +176,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(result.issues.first?.message, #"Value at "city" is not one of its choices."#)
 
         let asyncSource = OptionSource("cities", path: "city", asyncLookup: { _, _ in .bool(false) })
-        let async = Schemas(try instance()).handle("signUp", options: HandleOptions(optionSources: [asyncSource]))
+        let async = Schemas(try instance()).get("signUp", options: HandleOptions(optionSources: [asyncSource]))
         let awaited = try await async.validate(value)
         XCTAssertEqual(awaited.issues.map(\.code), [.enum])
     }
@@ -215,7 +213,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(missing.issues.first?.message, #"Schema "nothing" was not found."#)
         _ = schemas.validate("nothing", .object([:]))
         XCTAssertEqual(diagnostics.value.filter { $0 == "schema_not_found" }.count, 1)
-        XCTAssertEqual(schemas["signUp"].at("address.city").validate(.string("x")).issues.first?.params,
+        XCTAssertEqual(schemas.get("signUp").at("address.city").validate(.string("x")).issues.first?.params,
                        ["schema": .string("signUp"), "field": .string("address.city")])
         XCTAssertEqual(schemas.keys, ["braces", "broken", "dots", "signUp", "spaced"])
         XCTAssertTrue(schemas.has("signUp"))
@@ -225,8 +223,8 @@ final class SchemasTests: XCTestCase {
     func testHandlesReadTheCurrentDatafileAndTellWhenTheirSchemaChanges() throws {
         let f = try instance()
         let schemas = Schemas(f)
-        let signUp = schemas["signUp"]
-        XCTAssertTrue(signUp === schemas["signUp"])
+        let signUp = schemas.get("signUp")
+        XCTAssertTrue(signUp === schemas.get("signUp"))
         XCTAssertTrue(signUp.at("username") === signUp.at("username"))
         let changes = Box(0)
         let stop = signUp.subscribe { changes.mutate { $0 += 1 } }
@@ -271,7 +269,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testValidatesFromManyTasksAtOnce() async throws {
-        let signUp = Schemas(try instance())["signUp"]
+        let signUp = Schemas(try instance()).get("signUp")
         let valid = self.valid
         let results = await withTaskGroup(of: Bool.self) { group -> [Bool] in
             for index in 0..<400 {

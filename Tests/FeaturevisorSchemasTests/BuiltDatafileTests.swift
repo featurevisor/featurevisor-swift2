@@ -60,7 +60,7 @@ final class BuiltDatafileTests: XCTestCase {
     func testDescribesFieldsAsJavaScriptDoes() throws {
         let members = try XCTUnwrap(expected()["members"]?.asObject())
         let schemas = Schemas(try instance([:]))
-        let signUp = schemas["signUp"]
+        let signUp = schemas.get("signUp")
         let business = signUp.withInput(.object(["accountType": .string("business")]))
         let handles: [String: SchemaHandle] = [
             "signUp": signUp,
@@ -69,16 +69,16 @@ final class BuiltDatafileTests: XCTestCase {
             "taxId": signUp.at("taxId"),
             "businessTaxId": business.at("taxId"),
             "business": business,
-            "checkout": schemas["checkout"],
-            "register": schemas["register"],
+            "checkout": schemas.get("checkout"),
+            "register": schemas.get("register"),
         ]
         for (name, handle) in handles {
             let wanted = try XCTUnwrap(members[name]?.asObject())
             XCTAssertEqual(handle.path, wanted["path"]?.asString(), name)
             let keys = (wanted["fieldKeys"]?.asArray() ?? []).compactMap { $0.asString() }
             // Swift's dictionaries keep no key order, so only an `order` annotation orders fields.
-            if handle.annotations["order"] != nil { XCTAssertEqual(handle.fieldKeys, keys, "\(name) fieldKeys") }
-            else { XCTAssertEqual(handle.fieldKeys.sorted(), keys.sorted(), "\(name) fieldKeys") }
+            if handle.annotations["order"] != nil { XCTAssertEqual(handle.fields.map(\.name), keys, "\(name) fieldKeys") }
+            else { XCTAssertEqual(handle.fields.map(\.name).sorted(), keys.sorted(), "\(name) fieldKeys") }
             XCTAssertEqual(handle.kind?.rawValue, wanted["kind"]?.asString(), "\(name) kind")
             XCTAssertEqual(handle.reads, (wanted["reads"]?.asArray() ?? []).compactMap { $0.asString() }, "\(name) reads")
             XCTAssertEqual(canonical(.object(handle.annotations)), canonical(wanted["annotations"] ?? .object([:])), "\(name) annotations")

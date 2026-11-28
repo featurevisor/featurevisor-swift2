@@ -8,7 +8,7 @@ import Foundation
 /// between threads and tasks.
 ///
 /// ```swift
-/// let signUp = schemas["signUp"]
+/// let signUp = schemas.get("signUp")
 /// let result = signUp.validate(request)
 /// let email = signUp.at("email").constraints
 /// ```
@@ -142,17 +142,6 @@ public final class SchemaHandle: @unchecked Sendable {
         if !result.isValid { throw SchemaValidationError(schema: key, issues: result.issues) }
         return value
     }
-
-    /// The schema's own rules, without checks in code.
-    public func validateRules(_ value: AnyValue, context: Context? = nil) -> ValidationResult {
-        evaluated(context) { run in
-            _ = applyRules(value, run)
-            return ValidationResult(value: value, issues: run.issues)
-        }
-    }
-
-    /// Whether the handle has checks in code, which can make validation wait for an answer.
-    public var hasChecks: Bool { !checks().isEmpty }
 
     private func encoded<T: Encodable>(_ value: T) -> AnyValue {
         // A value JSON cannot hold fails as a value of no type, as JavaScript names a class instance.
@@ -416,7 +405,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// The handle for one of an object's fields by its key, the same handle `at`
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
-    public func child(_ key: String) -> SchemaHandle {
+    func child(_ key: String) -> SchemaHandle {
         if let first = key.first, !".[]*".contains(first), !first.isNumber, !key.contains(where: { ".[]".contains($0) }) {
             return at(key)
         }
@@ -489,7 +478,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     /// The keys of an object's fields, in its `order`.
-    public var fieldKeys: [String] {
+    var fieldKeys: [String] {
         derive("fieldKeys", otherwise: []) { node, _ in Derived.fieldKeys(node, store) }
     }
 
