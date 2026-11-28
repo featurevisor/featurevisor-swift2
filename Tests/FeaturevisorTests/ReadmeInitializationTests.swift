@@ -7,7 +7,7 @@ final class ReadmeInitializationTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
-        let section = try XCTUnwrap(readme.range(of: "## Initialization\n"))
+        let section = try XCTUnwrap(readme.range(of: "## Create an instance\n"))
         let fence = try XCTUnwrap(readme.range(of: "```swift\n", range: section.upperBound..<readme.endIndex))
         let end = try XCTUnwrap(readme.range(of: "\n```", range: fence.upperBound..<readme.endIndex))
         let snippet = String(readme[fence.upperBound..<end.lowerBound])
@@ -146,7 +146,7 @@ final class ReadmeInitializationTests: XCTestCase {
         override func stopLoading() {}
 
         override func startLoading() {
-            guard request.url?.absoluteString == "https://cdn.yoursite.com/featurevisor-all.json" else {
+            guard request.url?.absoluteString == "https://cdn.example.com/featurevisor-all.json" else {
                 client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
                 return
             }
