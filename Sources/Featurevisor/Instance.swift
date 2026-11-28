@@ -411,26 +411,39 @@ public final class Featurevisor: @unchecked Sendable {
     }
 
     public func setContext(_ context: Context, replace: Bool = false) {
-        let newContext = lock.withLock { () -> Context? in
+        // Only a listener or a debug diagnostic receiver reads the changed keys, so only then
+        // are they worked out.
+        let wantsKeys = emitter.hasListeners(.contextSet) || receivesDiagnostic(.debug)
+        let update = lock.withLock { () -> (Context, Context)? in
             guard !closed else { return nil }
+            let previous = self.context
             self.context = replace ? context : self.context.merging(context, uniquingKeysWith: { _, new in new })
             stateGeneration &+= 1
-            return self.context
+            return (previous, self.context)
         }
-        guard let newContext else { return }
-        emitter.trigger(.contextSet, payload: EventPayload([
+        guard let (previousContext, newContext) = update else { return }
+        var details: [String: AnyValue] = [
             "context": .object(newContext),
             "replaced": .bool(replace),
-        ]))
+        ]
+        if wantsKeys {
+            let keys = getChangedContextKeys(previous: previousContext, next: newContext, incoming: replace ? nil : context)
+            details["keys"] = .array(keys.map { .string($0) })
+        }
+        emitter.trigger(.contextSet, payload: EventPayload(details))
         reportDiagnostic(FeaturevisorDiagnostic(
             level: .debug,
             code: "context_set",
             message: replace ? "Context replaced" : "Context updated",
-            details: [
-                "context": .object(newContext),
-                "replaced": .bool(replace),
-            ]
+            details: details
         ))
+    }
+
+    /// Whether a diagnostic of the level reaches anyone: a module's handler, onDiagnostic or the console.
+    private func receivesDiagnostic(_ level: LogLevel) -> Bool {
+        let snapshot = lock.withLock { (moduleDiagnosticSubscriptions, logLevel) }
+        return shouldLogDiagnostic(currentLevel: snapshot.1, diagnosticLevel: level)
+            || snapshot.0.contains { shouldLogDiagnostic(currentLevel: $0.logLevel, diagnosticLevel: level) }
     }
 
     public func getContext(_ context: Context? = nil) -> Context {

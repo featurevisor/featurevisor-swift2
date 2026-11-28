@@ -70,8 +70,10 @@ final class StatefulConformanceTests: XCTestCase {
 
     private static func normalized(_ details: [String: AnyValue]) -> [String: AnyValue] {
         var result = details
-        // `sections` in datafile_set is not yet part of the portable fixtures, as in JavaScript.
+        // The historical stateful cases predate `segments` and `sections` in datafile_set,
+        // which sdk-events.json and sdk-sections.json pin instead.
         result.removeValue(forKey: "sections")
+        result.removeValue(forKey: "segments")
         for key in ["features", "variables"] {
             guard case .array(let values)? = result[key] else { continue }
             result[key] = .array(values.sorted {

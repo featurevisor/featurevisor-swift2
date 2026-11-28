@@ -22,7 +22,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
   - [Refresh on an interval](#refresh-on-an-interval)
 - [Child instances](#child-instances)
 - [Events](#events)
-  - [`datafile_set`](#datafile-set)
+  - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
   - [`sticky_features_set`](#sticky_features_set)
   - [`sticky_variables_set`](#sticky_variables_set)
@@ -399,18 +399,51 @@ Emitted for every accepted datafile:
 
 ```swift
 let unsubscribe = f.on(.datafileSet) { payload in
-    // payload.params["revision"], ["previousRevision"], ["replaced"],
-    // ["features"] and ["variables"]: evaluate them again
+    // payload.params["revision"], ["previousRevision"], ["revisionChanged"], ["replaced"],
+    // ["features"], ["variables"] and ["segments"]
+    // evaluate the listed features and variables again
 }
 
 unsubscribe()
 ```
 
-`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-Emitted by `setContext` as `.contextSet`, with the new `context` and `replaced`.
+Emitted by `setContext` as `.contextSet`:
+
+```swift
+f.on(.contextSet) { payload in
+    // payload.params["context"] is the new instance context
+    // payload.params["keys"] lists the top level keys whose values changed
+}
+```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `["userId": "user-4", "country": "nl"]`:
+
+```swift
+f.setContext([
+    "country": .string("de"),
+])
+// keys: ["country"]
+
+f.setContext([
+    "country": .string("de"),
+    "plan": .string("paid"),
+])
+// keys: ["plan"]
+
+f.setContext([
+    "userId": .string("user-4"),
+    "country": .string("de"),
+], replace: true)
+// keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Objects and arrays compare item by item, and numbers by value, so `.int(30)` and `.double(30)` are the same. `keys` is sorted.
 
 ### `sticky_features_set`
 

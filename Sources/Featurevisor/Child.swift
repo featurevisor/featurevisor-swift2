@@ -25,15 +25,22 @@ public final class FeaturevisorChildInstance: @unchecked Sendable {
     }
 
     public func setContext(_ context: Context, replace: Bool = false) {
-        let updatedContext = lock.withLock {
+        let (previousContext, updatedContext) = lock.withLock { () -> (Context, Context) in
+            let previous = self.context
             self.context = replace ? context : self.context.merging(context, uniquingKeysWith: { _, new in new })
             stateGeneration &+= 1
-            return self.context
+            return (previous, self.context)
         }
-        emitter.trigger(.contextSet, payload: EventPayload([
+        var details: [String: AnyValue] = [
             "context": .object(updatedContext),
             "replaced": .bool(replace),
-        ]))
+        ]
+        // Only a listener reads the changed keys, so only then are they worked out.
+        if emitter.hasListeners(.contextSet) {
+            let keys = getChangedContextKeys(previous: previousContext, next: updatedContext, incoming: replace ? nil : context)
+            details["keys"] = .array(keys.map { .string($0) })
+        }
+        emitter.trigger(.contextSet, payload: EventPayload(details))
     }
 
     public func setStickyFeatures(_ sticky: StickyFeatures, replace: Bool = false) {
