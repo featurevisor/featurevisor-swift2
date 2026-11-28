@@ -17,7 +17,9 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private var regexCache: [String: NSRegularExpression] = [:]
     private let lock = FeaturevisorLock()
 
-    init(datafile: DatafileContent, reportDiagnostic: @escaping FeaturevisorDiagnosticHandler, previous: InstanceEvaluationDataProvider? = nil, incoming: DatafileContent? = nil, replace: Bool = false) {
+    /// `derivesDependencyIndex` false skips what deriving a dependency index from `previous`
+    /// needs, for an update whose `datafile_set` details nobody reads.
+    init(datafile: DatafileContent, reportDiagnostic: @escaping FeaturevisorDiagnosticHandler, previous: InstanceEvaluationDataProvider? = nil, incoming: DatafileContent? = nil, replace: Bool = false, derivesDependencyIndex: Bool = true) {
         self.schemaVersion = datafile.schemaVersion
         self.revision = datafile.revision
         self.segments = datafile.segments
@@ -39,6 +41,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
                 }
             }
             // Equal incoming definitions may retain edges, but never normalization or diagnostics.
+            guard derivesDependencyIndex else { return }
             retainedEdgeKeys = retainedKeys
             for (key, value) in incoming.features where previous.features[key] == value {
                 retainedEdgeKeys[0].insert(key)

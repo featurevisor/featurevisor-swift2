@@ -104,32 +104,44 @@ public final class Featurevisor: @unchecked Sendable {
     public func setDatafile(_ datafile: DatafileContent, replace: Bool = false) -> Bool {
         guard !lock.withLock({ closed }) else { return false }
         let (datafile, normalizationErrors) = normalizeLegacyDatafile(datafile)
-        let result = lock.withLock { () -> [String: AnyValue]? in
-            guard !closed else { return nil }
+        // Only a datafile_set listener or an info diagnostic receiver reads the details, so only
+        // then are they and the dependency closure worked out. Without them the new provider
+        // keeps no index nor what deriving one needs, and the next update that is read builds
+        // it again from the datafile it has.
+        let wantsDetails = emitter.hasListeners(.datafileSet) || receivesDiagnostic(.info)
+        var details: [String: AnyValue]?
+        let accepted = lock.withLock { () -> Bool in
+            guard !closed else { return false }
             let storedDatafile = replace ? datafile : mergeStoredDatafile(existing: self.datafile, incoming: datafile)
             let newInstanceEvaluationDataProvider = InstanceEvaluationDataProvider(
                 datafile: storedDatafile,
                 reportDiagnostic: { [weak self] diagnostic in self?.reportDiagnostic(diagnostic) },
                 previous: evaluationData,
                 incoming: datafile,
-                replace: replace
+                replace: replace,
+                derivesDependencyIndex: wantsDetails
             )
-            var details = getParamsForDatafileSetEvent(
-                previousInstanceEvaluationDataProvider: evaluationData,
-                newInstanceEvaluationDataProvider: newInstanceEvaluationDataProvider,
-                replace: replace
-            )
-            details["sections"] = getChangedSections(previous: self.datafile, next: storedDatafile)
+            if wantsDetails {
+                var params = getParamsForDatafileSetEvent(
+                    previousInstanceEvaluationDataProvider: evaluationData,
+                    newInstanceEvaluationDataProvider: newInstanceEvaluationDataProvider,
+                    replace: replace
+                )
+                params["sections"] = getChangedSections(previous: self.datafile, next: storedDatafile)
+                details = params
+            }
             self.datafile = storedDatafile
             self.evaluationData = newInstanceEvaluationDataProvider
             stateGeneration &+= 1
-            return details
+            return true
         }
-        guard let details = result else { return false }
+        guard accepted else { return false }
         for diagnostic in normalizationErrors { reportDiagnostic(diagnostic) }
 
-        reportDiagnostic(FeaturevisorDiagnostic(level: .info, code: "datafile_set", message: "Datafile set", details: details))
-        emitter.trigger(.datafileSet, payload: EventPayload(details))
+        if let details {
+            reportDiagnostic(FeaturevisorDiagnostic(level: .info, code: "datafile_set", message: "Datafile set", details: details))
+            emitter.trigger(.datafileSet, payload: EventPayload(details))
+        }
         return true
     }
 
