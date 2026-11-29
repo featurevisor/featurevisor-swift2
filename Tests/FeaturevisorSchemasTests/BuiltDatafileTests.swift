@@ -68,6 +68,8 @@ final class BuiltDatafileTests: XCTestCase {
             "displayName": signUp.at("displayName"),
             "taxId": signUp.at("taxId"),
             "businessTaxId": business.at("taxId"),
+            "newsletter": signUp.at("newsletter"),
+            "businessNewsletter": business.at("newsletter"),
             "business": business,
             "checkout": schemas.get("checkout"),
             "register": schemas.get("register"),
