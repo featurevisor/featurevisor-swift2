@@ -573,6 +573,8 @@ let audit = FeaturevisorModule(
 
 `beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. A module without evaluation closures, such as a package's, costs evaluations nothing.
 
+`beforeEvaluation` also runs when a [schema](#schemas) validates, with type `.entry` and `entry` naming the schema, its `type` `schema` and its `key`, instead of a `featureKey`, so context it adds reaches the schema's conditions too. `afterEvaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
 ### Dependency evaluations
