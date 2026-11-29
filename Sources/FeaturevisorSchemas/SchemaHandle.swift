@@ -384,7 +384,7 @@ public final class SchemaHandle: @unchecked Sendable {
         }
         let params: [String: AnyValue] = check.kind == .refine ? ["refine": .string(check.key)] : ["optionSource": .string(check.key)]
         let reporting = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match)
-        Engine.report(reporting, code, params, path: path, lookup: lookup, own: code == .refineError ? nil : check.message)
+        Engine.report(reporting, Position(path: path, lookup: lookup), code, params, own: code == .refineError ? nil : check.message)
         return reporting.issues
     }
 
@@ -399,9 +399,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
     func child(_ key: String) -> SchemaHandle {
-        if let first = key.first, !".[]*".contains(first), !first.isNumber, !key.contains(where: { ".[]".contains($0) }) {
-            return at(key)
-        }
+        if Paths.readsAsKey(key) { return at(key) }
         return handle("\u{0}" + key) { [.key(key)] }
     }
 

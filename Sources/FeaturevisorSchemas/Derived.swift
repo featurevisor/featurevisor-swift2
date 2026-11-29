@@ -66,20 +66,26 @@ enum Derived {
         return constraints
     }
 
-    /// An object's fields' constraints by dot path, nested objects included and lists left to their rows' handles.
-    static func fieldConstraints(_ node: AnyValue?, _ resolve: Resolver) -> [String: FieldConstraints] {
-        var result: [String: FieldConstraints] = [:]
+    /// What `read` makes of each field of an object by dot path, nested objects included and lists left to
+    /// their rows' handles. A field it makes nothing of is left out.
+    private static func byPath<T>(_ node: AnyValue?, _ resolve: Resolver, _ read: (AnyValue, Bool) -> T?) -> [String: T] {
+        var result: [String: T] = [:]
         func collect(_ node: Node, _ prefix: String, _ depth: Int) {
             guard depth < 64, let properties = JSON.object(node["properties"]) else { return }
             let required = JSON.array(node["required"]) ?? []
             for (key, property) in properties {
                 let path = prefix + key
-                result[path] = constraints(property, required: required.contains(.string(key)), resolve)
+                if let found = read(property, required.contains(.string(key))) { result[path] = found }
                 if let child = Engine.resolveNode(property, resolve), isObjectNode(child) { collect(child, path + ".", depth + 1) }
             }
         }
         if let resolved = Engine.resolveNode(node, resolve), isObjectNode(resolved) { collect(resolved, "", 0) }
         return result
+    }
+
+    /// An object's fields' constraints by dot path.
+    static func fieldConstraints(_ node: AnyValue?, _ resolve: Resolver) -> [String: FieldConstraints] {
+        byPath(node, resolve) { property, required in constraints(property, required: required, resolve) }
     }
 
     /// A node's choices in the order its rules list them, each as its value with what the schema says about it.
@@ -118,17 +124,7 @@ enum Derived {
 
     /// An object's fields' choices by dot path, only for fields that list some.
     static func fieldOptions(_ node: AnyValue?, _ resolve: Resolver) -> [String: [SchemaOption]] {
-        var result: [String: [SchemaOption]] = [:]
-        func collect(_ node: Node, _ prefix: String, _ depth: Int) {
-            guard depth < 64, let properties = JSON.object(node["properties"]) else { return }
-            for (key, property) in properties {
-                let path = prefix + key
-                if let found = choices(property, resolve) { result[path] = found }
-                if let child = Engine.resolveNode(property, resolve), isObjectNode(child) { collect(child, path + ".", depth + 1) }
-            }
-        }
-        if let resolved = Engine.resolveNode(node, resolve), isObjectNode(resolved) { collect(resolved, "", 0) }
-        return result
+        byPath(node, resolve) { property, _ in choices(property, resolve) }
     }
 
     /// The keys of an object's fields, the ones its `order` lists first, then the

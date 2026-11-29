@@ -221,6 +221,17 @@ final class SchemasTests: XCTestCase {
         XCTAssertFalse(schemas.has("nothing"))
     }
 
+    func testAFieldKeyThatStartsWithADigitButIsNoIndexGivesTheHandleAtGives() throws {
+        let schemas = Schemas(try instance(#"{"account": {"hash": "a1", "type": "object", "properties": {"2fa": {"type": "boolean"}, "2": {"type": "string"}, "name": {"type": "string"}}}}"#))
+        let account = schemas.get("account")
+        XCTAssertEqual(account.fields.map(\.name), ["2", "2fa", "name"])
+        XCTAssertTrue(account.fields[1] === account.at("2fa"))
+        XCTAssertTrue(account.fields[2] === account.at("name"))
+        // A key that a path would read as an index keeps its own handle.
+        XCTAssertFalse(account.fields[0] === account.at("2"))
+        XCTAssertEqual(account.fields[0].path, "2")
+    }
+
     func testHandlesReadTheCurrentDatafileAndTellWhenTheirSchemaChanges() throws {
         let f = try instance()
         let schemas = Schemas(f)

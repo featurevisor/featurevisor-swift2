@@ -42,10 +42,10 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
   - [Get a handle](#get-a-handle)
   - [Read constraints and choices](#read-constraints-and-choices)
   - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
-  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
@@ -643,9 +643,9 @@ struct SignUp: Codable {
     var country: String?
 }
 
-let signUp = SignUp(email: "user-1@example.com", displayName: "A", country: "nl")
+let value = SignUp(email: "user-1@example.com", displayName: "A", country: "nl")
 
-let result = s.validate("signUp", signUp)
+let result = s.validate("signUp", value)
 
 if !result.isValid {
     // show result.issues beside the form's fields
@@ -694,19 +694,19 @@ let signUp = s.get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                  | What it is                                                                       |
-| --------------------------------------- | -------------------------------------------------------------------------------- |
-| `validate`, `isValid`, `parse`          | As on `s`, without the key                                                       |
-| `at(_:)`                                | The handle of one field, such as `at("displayName")`                             |
-| `fields`                                | An object's fields' handles, in [order](#read-annotations), each with its `name` |
-| `constraints`, `fieldConstraints`       | HTML validation attributes, [below](#read-constraints-and-choices)               |
-| `options`, `fieldOptions`, `option(_:)` | Its choices, and one of them by value                                            |
-| `kind`                                  | What its rules make the field, such as `.select`                                 |
-| `annotations`                           | Its [annotations](#read-annotations)                                             |
-| `withInput(_:context:)`                 | The same handle with an [input](#follow-the-values-typed-so-far)                 |
-| `reads`                                 | The fields its rules' conditions read                                            |
-| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema             |
-| `key`, `path`, `name`                   | The schema's key, and the field's path and own name                              |
+| Member                                  | What it is                                                                                                        |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `validate`, `isValid`, `parse`          | As on `s`, without the key                                                                                        |
+| `at(_:)`                                | The handle of one field, such as `at("displayName")`                                                              |
+| `fields`                                | An object's fields' handles, in [order](#read-annotations), each with its `name`                                  |
+| `constraints`, `fieldConstraints`       | HTML validation attributes, `fieldConstraints` by field path on an object, [below](#read-constraints-and-choices) |
+| `options`, `fieldOptions`, `option(_:)` | Its choices, `fieldOptions` by field path on an object, and one choice by value                                   |
+| `kind`                                  | What its rules make the field, such as `.select`                                                                  |
+| `annotations`                           | Its [annotations](#read-annotations)                                                                              |
+| `withInput(_:context:)`                 | The same handle with an [input](#follow-the-values-typed-so-far)                                                  |
+| `reads`                                 | The fields its rules' conditions read                                                                             |
+| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                              |
+| `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                               |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -750,6 +750,22 @@ signUp.fields.map(\.path)
 
 `default` is the value a form starts a field with, and a handle from `withInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```swift
+let values: [String: AnyValue] = [
+    "accountType": .string("business"),
+    "country": .string("nl"),
+]
+
+signUp.at("taxId").constraints.required                    // false
+signUp.withInput(values).at("taxId").constraints.required  // true
+```
+
+Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
 ### Choose the messages
 
 `SchemasOptions` words every schema's issues, per code, as a template or with `.custom { params, info in ... }`:
@@ -767,11 +783,11 @@ let s = Schemas(f, options: SchemasOptions(
 3. The application's, from `SchemasOptions`.
 4. The default, in English.
 
-`translator` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. Keep the text in your translation system, such as a string catalog, and let schemas and messages hold keys, such as `errors.required`, which `translator` turns into text.
+`translator` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, the messages hold keys, such as `errors.required`, and `translator` turns each into text.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refinements:)`, each a `Refinement` with a key, a path and a check:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refinements:)`, each a `Refinement` with a key and a check, and the `path` it checks, a `message` and `reads` as it needs them:
 
 ```swift
 let signUp = s.get("signUp", options: HandleOptions(
@@ -787,9 +803,9 @@ let result = try await signUp.validate(request)
 
 - A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your server.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, and validation fails closed.
 - Checks run in order. `check:` answers at once, and `asyncCheck:` answers later, such as one asking a server. In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`.
-- `reads: ["country"]` names fields a check reads, so it waits for them to pass.
 
 ### Options from your application
 
@@ -820,22 +836,6 @@ let suggestions = try await city.search("am")
 - `search` returns values, or objects with a `value`. A handle's `search` passes it the values given to `withInput`, so the cities follow the country. `canSearch` says whether a field has one.
 - `lookup` returns what the source says about a value, an object with its fields when found, or `nil` when there is none. A handle's `lookup(_:)` returns the schema's own choice first, then the source's. Pass `asyncLookup:` for one that answers later.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
-
-### Follow the values typed so far
-
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
-
-```swift
-let values: [String: AnyValue] = [
-    "accountType": .string("business"),
-    "country": .string("nl"),
-]
-
-signUp.at("taxId").constraints.required                    // false
-signUp.withInput(values).at("taxId").constraints.required  // true
-```
-
-Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
 
 ### Validate on the server
 

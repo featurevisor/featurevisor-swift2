@@ -26,15 +26,24 @@ enum Paths {
         return Int(text)
     }
 
+    /// Whether `parse` reads a key as that one key, so `2fa` does and `2`, `*` and `a.b` do not.
+    static func readsAsKey(_ key: String) -> Bool {
+        !key.isEmpty && key != "*" && index(Substring(key)) == nil && !key.contains(where: { ".[]".contains($0) })
+    }
+
     /// A number after a dot or in brackets is an index, so `items.0` and `items[0]` are the same.
     static func parse(_ path: String) -> [Step] {
         var steps: [Step] = []
         var key = ""
+        // A step's text is `*`, an index or a key, read before a bracket's quotes go, so `["0"]` is the key `0`.
+        func push(_ text: Substring, name: String) {
+            if text == "*" { steps.append(.values) }
+            else if let index = index(text) { steps.append(.index(index)) }
+            else { steps.append(.key(name)) }
+        }
         func flush() {
             guard !key.isEmpty else { return }
-            if key == "*" { steps.append(.values) }
-            else if let index = index(Substring(key)) { steps.append(.index(index)) }
-            else { steps.append(.key(key)) }
+            push(Substring(key), name: key)
             key = ""
         }
         var characters = Substring(path)
@@ -48,13 +57,11 @@ enum Paths {
                 let end = rest.firstIndex(of: "]")
                 let inside = end.map { rest[..<$0] } ?? rest
                 if inside.isEmpty { steps.append(.items) }
-                else if inside == "*" { steps.append(.values) }
-                else if let index = index(inside) { steps.append(.index(index)) }
                 else {
                     var unquoted = String(inside)
                     if unquoted.first == "\"" || unquoted.first == "'" { unquoted.removeFirst() }
                     if unquoted.last == "\"" || unquoted.last == "'" { unquoted.removeLast() }
-                    steps.append(.key(unquoted))
+                    push(inside, name: unquoted)
                 }
                 characters = end.map { rest[rest.index(after: $0)...] } ?? Substring()
             } else {
@@ -69,6 +76,11 @@ enum Paths {
     /// A handle's path, such as `items[].name`.
     static func format(_ steps: [Step]) -> String {
         steps.map(\.part).joined(separator: ".").replacingOccurrences(of: ".[]", with: "[]")
+    }
+
+    /// A concrete path as a field name with dots, such as `items.0.name`.
+    static func format(_ path: [PathKey]) -> String {
+        path.map(\.description).joined(separator: ".")
     }
 
     /// The message path of a field: keys, `[]` for items and `*` for an open object's values.

@@ -73,19 +73,17 @@ enum Engine {
     /// since the operators that read timestamps and versions cannot compare a value that is neither.
     static let shapeCodes: Set<IssueCode> = [.type, .required, .enum, .const, .additionalProperties, .oneOf, .schemaNotFound, .format]
 
-    static func report(_ run: Run, _ at: Position, _ code: IssueCode, _ params: [String: AnyValue]) {
-        report(run, code, params, path: at.path, lookup: at.lookup, own: nil)
-    }
-
-    static func report(_ run: Run, _ code: IssueCode, _ params: [String: AnyValue], path: [PathKey], lookup: Messages.Lookup, own: String?) {
+    /// Reports an issue at one position: its path, and the messages and title around it.
+    /// A check's own message, when it has one, comes before every other wording.
+    static func report(_ run: Run, _ at: Position, _ code: IssueCode, _ params: [String: AnyValue], own: String? = nil) {
         run.failed = true
-        if shapeCodes.contains(code) { run.shapes.append(path) }
+        if shapeCodes.contains(code) { run.shapes.append(at.path) }
         if run.trial { return }
         var params = params
         // The field's title, so a message can say `{title} is required`.
-        if let title = lookup.title { params["title"] = .string(title) }
-        let message = Messages.choose(code, params, path, lookup, run.sources, own: own)
-        var issue = SchemaIssue(message: message, path: path, code: code, params: params, schema: run.schema, mutation: nil)
+        if let title = at.lookup.title { params["title"] = .string(title) }
+        let message = Messages.choose(code, params, at.path, at.lookup, run.sources, own: own)
+        var issue = SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil)
         if let translate = run.translate, let translated = translate(issue, run.sources.info) {
             issue = issue.with(message: translated)
         }
@@ -150,6 +148,18 @@ enum Engine {
         return nil
     }
 
+    /// The branch that takes each kind of value, or nil unless every branch can say what it takes and no kind repeats.
+    private static func kindSelection(_ branchNodes: [AnyValue], _ resolve: Resolver) -> [String: Int]? {
+        var select: [String: Int] = [:]
+        for (index, branch) in branchNodes.enumerated() {
+            guard let kinds = resolveNode(branch, resolve).flatMap(branchKinds) else { return nil }
+            for kind in kinds {
+                if select.updateValue(index, forKey: kind) != nil { return nil }
+            }
+        }
+        return select
+    }
+
     /// Whether a node is a `oneOf` whose every branch is a `const`, a list of choices like an `enum`.
     static func isConstList(_ node: Node, _ resolve: Resolver) -> Bool {
         guard let branches = JSON.array(node["oneOf"]), !branches.isEmpty else { return false }
@@ -172,20 +182,11 @@ enum Engine {
         let branchNodes = JSON.array(node["oneOf"]) ?? []
         let branches = branchNodes.map { compileNode($0, resolve) }
         return { value, run, at in
-            // The kinds each branch takes, read again each time, since a branch's reference can resolve to another schema.
-            let kinds = branchNodes.map { resolveNode($0, resolve).flatMap(branchKinds) }
-            var disjoint = kinds.allSatisfy { $0 != nil }
-            if disjoint {
-                for (index, set) in kinds.enumerated() {
-                    for (other, otherSet) in kinds.enumerated() where other != index && !set!.isDisjoint(with: otherSet!) {
-                        disjoint = false
-                    }
-                }
-            }
-            if disjoint {
+            // The branch that takes each kind of value, when no two branches take the same kind. Read again
+            // each time, since a branch's reference can resolve to another schema, and values have no identity to keep it by.
+            if let select = kindSelection(branchNodes, resolve) {
                 // The value's type selects a branch, whose own issues are the ones reported.
-                let kind = JSON.kind(value)
-                if let selected = kinds.firstIndex(where: { $0!.contains(kind) }) {
+                if let selected = select[JSON.kind(value)] {
                     branches[selected](value, run, at)
                 } else {
                     report(run, at, .oneOf, ["matches": .int(0)])
@@ -297,8 +298,9 @@ enum Engine {
                     let mpath = at.lookup.mpath + [key]
                     var scopes = at.lookup.scopes
                     ownScopes(properties[key], base: mpath.count, resolve, into: &scopes)
-                    report(run, .required, ["key": .string(key)], path: at.path + [.key(key)],
-                           lookup: Messages.Lookup(mpath: mpath, scopes: scopes, title: title(properties[key], resolve)), own: nil)
+                    report(run, Position(path: at.path + [.key(key)],
+                                         lookup: Messages.Lookup(mpath: mpath, scopes: scopes, title: title(properties[key], resolve))),
+                           .required, ["key": .string(key)])
                 }
             }
             // Keys in a stable order, since Swift's dictionaries have none.
@@ -312,12 +314,12 @@ enum Engine {
                     compiledAdditional(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + ["*"], scopes: at.lookup.scopes)))
                 } else if properties != nil || closed {
                     // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-                    report(run, .additionalProperties, ["key": .string(key)], path: at.path + [.key(key)],
-                           lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes), own: nil)
+                    report(run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes)),
+                           .additionalProperties, ["key": .string(key)])
                 } else if !JSON.isPrimitive(child) {
                     // Without `properties` or `additionalProperties`, an object is flat.
-                    report(run, .type, ["type": .string("primitive"), "received": .string(JSON.kind(child))], path: at.path + [.key(key)],
-                           lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes), own: nil)
+                    report(run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes)),
+                           .type, ["type": .string("primitive"), "received": .string(JSON.kind(child))])
                 }
             }
         }
@@ -401,6 +403,11 @@ enum Engine {
         }
     }
 
+    /// The reader of `input` leaves for a value: each path read inside it.
+    static func inputReader(_ value: AnyValue) -> ConditionReader {
+        { path in readInput(value, path) }
+    }
+
     /// The value at a dot path inside a value, through own keys only, for `input` leaves, or nil.
     static func readInput(_ value: AnyValue, _ path: String) -> AnyValue? {
         var current: AnyValue = value
@@ -470,7 +477,7 @@ enum Engine {
     static func matchingMutations(_ node: Node, _ value: AnyValue, _ match: Matcher) -> String {
         let mutations = JSON.array(node["mutations"]) ?? []
         // `input` reads the value at this node, so a mutation in `address` reads the address's own fields.
-        let input: ConditionReader = { path in readInput(value, path) }
+        let input = inputReader(value)
         var id = ""
         for (index, mutation) in mutations.enumerated() {
             if match(JSON.object(mutation)?["conditions"] ?? .null, input) {
@@ -480,11 +487,16 @@ enum Engine {
         return id
     }
 
+    /// The positions of the mutations an id such as `0,2,` names.
+    static func matchedOf(_ id: String) -> [Int] {
+        id.split(separator: ",").compactMap { Int($0) }
+    }
+
     /// A node's rules with the mutations an id names applied in order, without `mutations`.
     static func mutatedRules(_ node: Node, id: String) throws -> Node {
         let mutations = JSON.array(node["mutations"]) ?? []
         var rules: AnyValue = .object(node.filter { $0.key != "mutations" })
-        for index in id.split(separator: ",").compactMap({ Int($0) }) {
+        for index in matchedOf(id) {
             let data = try JSONEncoder().encode(JSON.object(mutations[index])?["operations"] ?? .array([]))
             let operations = try JSONDecoder().decode([VariableMutationOperation].self, from: data)
             rules = try applyVariableOperations(rules, operations: operations)
@@ -510,7 +522,7 @@ enum Engine {
             var variant = variants.byId[id]
             variants.lock.unlock()
             if variant == nil {
-                let matched = id.split(separator: ",").compactMap { Int($0) }
+                let matched = matchedOf(id)
                 do {
                     let rules = try mutatedRules(node, id: id)
                     variant = (compileNode(.object(rules), resolve), rules, matched)
@@ -532,16 +544,21 @@ enum Engine {
                 let issue = run.issues[position]
                 // A mutation inside the node applies last, so its claim stands.
                 if issue.mutation != nil { continue }
-                let (rule, whole) = rule(of: rules, Array(issue.path.dropFirst(at.path.count)), issue.code)
+                // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
+                let sets: ([AnyValue]) -> Bool
+                if issue.code == .refine {
+                    sets = { $0.contains(.string("issues")) }
+                } else {
+                    let (rule, whole) = rule(of: rules, Array(issue.path.dropFirst(at.path.count)), issue.code)
+                    sets = { reaches($0, rule, whole: whole) }
+                }
                 for index in matched.reversed() {
                     let mutation = mutations[index]
                     let operations = JSON.array(mutation["operations"]) ?? []
-                    // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
-                    let sets = operations.contains { operation in
-                        guard let path = JSON.array(JSON.object(operation)?["path"]) else { return false }
-                        return issue.code == .refine ? path.contains(.string("issues")) : reaches(path, rule, whole: whole)
+                    let changes = operations.contains { operation in
+                        JSON.array(JSON.object(operation)?["path"]).map(sets) ?? false
                     }
-                    if sets, let key = JSON.string(mutation["key"]) {
+                    if changes, let key = JSON.string(mutation["key"]) {
                         run.issues[position] = issue.with(mutation: key)
                         break
                     }
@@ -562,11 +579,12 @@ enum Engine {
     /// does, or at or inside a field its conditions read.
     private static func compileIssues(_ node: Node, _ rules: @escaping Validator, _ resolve: Resolver) -> Validator {
         let entries = (JSON.array(node["issues"]) ?? []).compactMap(JSON.object)
+        // Each entry's own path, split once, then the paths its conditions read.
         let waits: [[[String]]] = entries.map { entry in
             let path = JSON.string(entry["path"]) ?? ""
             var own: [[String]] = [path.isEmpty ? [] : path.split(separator: ".", omittingEmptySubsequences: false).map(String.init)]
             Views.inputs(entry["conditions"]) { read in
-                if let read = JSON.string(read) { own.append(read.split(separator: ".", omittingEmptySubsequences: false).map(String.init)) }
+                own.append(read.split(separator: ".", omittingEmptySubsequences: false).map(String.init))
             }
             return own
         }
@@ -575,16 +593,16 @@ enum Engine {
             rules(value, run, at)
             guard case .object = value else { return }
             let found = run.shapes[before...].map { $0.dropFirst(min(at.path.count, $0.count)) }
-            let input: ConditionReader = { path in readInput(value, path) }
+            let input = inputReader(value)
             for (index, entry) in entries.enumerated() {
                 if found.contains(where: { path in waits[index].contains { atOrInside(path, $0) } }) { continue }
                 guard run.match(entry["conditions"] ?? .null, input) else { continue }
-                let parts = (JSON.string(entry["path"]) ?? "").split(separator: ".", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty }
+                let parts = waits[index][0].filter { !$0.isEmpty }
                 var scopes = at.lookup.scopes
                 var field: AnyValue? = .object(node)
-                for (index, part) in parts.enumerated() {
+                for (depth, part) in parts.enumerated() {
                     field = JSON.object(resolveNode(field, resolve)?["properties"])?[part]
-                    ownScopes(field, base: at.lookup.mpath.count + index + 1, resolve, into: &scopes)
+                    ownScopes(field, base: at.lookup.mpath.count + depth + 1, resolve, into: &scopes)
                 }
                 let lookup = Messages.Lookup(
                     mpath: at.lookup.mpath + parts,
@@ -592,7 +610,7 @@ enum Engine {
                     title: parts.isEmpty ? at.lookup.title : title(field, resolve),
                     own: JSON.string(entry["message"])
                 )
-                report(run, .refine, ["refine": entry["key"] ?? .null], path: at.path + parts.map { .key($0) }, lookup: lookup, own: nil)
+                report(run, Position(path: at.path + parts.map { .key($0) }, lookup: lookup), .refine, ["refine": entry["key"] ?? .null])
             }
         }
     }

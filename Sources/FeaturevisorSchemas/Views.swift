@@ -70,7 +70,7 @@ enum Views {
     }
 
     /// Calls back with the input paths conditions read, in `input` and `valueFrom`, through every group.
-    static func inputs(_ conditions: AnyValue?, _ found: (AnyValue?) -> Void) {
+    static func inputs(_ conditions: AnyValue?, _ found: (String) -> Void) {
         var conditions = conditions
         // Datafiles can carry conditions as JSON text, as features' are.
         if case .string(let text)? = conditions {
@@ -84,8 +84,8 @@ enum Views {
             return
         }
         guard let map = JSON.object(conditions) else { return }
-        found(map["input"])
-        if let from = JSON.object(map["valueFrom"]) { found(from["input"]) }
+        if let path = JSON.string(map["input"]) { found(path) }
+        if let path = JSON.string(JSON.object(map["valueFrom"])?["input"]) { found(path) }
         for group in ["and", "or", "not"] { inputs(map[group], found) }
     }
 
@@ -100,7 +100,6 @@ enum Views {
             for list in ["mutations", "issues"] {
                 for entry in JSON.array(current[list]) ?? [] {
                     inputs(JSON.object(entry)?["conditions"]) { path in
-                        guard let path = JSON.string(path) else { return }
                         let joined = join(at, path)
                         if !reads.contains(joined) { reads.append(joined) }
                     }

@@ -105,7 +105,7 @@ enum Messages {
     }
 
     private static func subject(_ path: [PathKey]) -> String {
-        path.isEmpty ? "Value" : "Value at \(JSON.quote(path.map(\.description).joined(separator: ".")))"
+        path.isEmpty ? "Value" : "Value at \(JSON.quote(Paths.format(path)))"
     }
 
     private static func text(_ value: AnyValue?) -> String {

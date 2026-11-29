@@ -157,6 +157,9 @@ final class Store: Resolver, @unchecked Sendable {
         var required: Bool
     }
 
+    /// The node of an array's items when it has no `items`, which holds strings only. One value, as in JavaScript.
+    private static let stringItems = AnyValue.object(["type": .string("string")])
+
     /// How a view walks: its values, from which step they apply, and what applies a node's matching mutations.
     struct Walk {
         var value: AnyValue?
@@ -219,13 +222,13 @@ final class Store: Resolver, @unchecked Sendable {
             case .index(let at):
                 required = false
                 guard JSON.string(current["type"]) == "array" else { return nil }
-                node = current["items"] ?? .object(["type": .string("string")])
+                node = current["items"] ?? stringItems
                 mpath.append("[]")
                 if inView { value = JSON.array(value).flatMap { at < $0.count ? $0[at] : nil } }
             case .items:
                 required = false
                 guard JSON.string(current["type"]) == "array" else { return nil }
-                node = current["items"] ?? .object(["type": .string("string")])
+                node = current["items"] ?? stringItems
                 mpath.append("[]")
                 if inView { value = nil }
             }
