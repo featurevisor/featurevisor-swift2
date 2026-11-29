@@ -136,13 +136,6 @@ public final class SchemaHandle: @unchecked Sendable {
         return value
     }
 
-    @discardableResult
-    public func parse<T: Encodable>(_ value: T, context: Context? = nil) async throws -> T {
-        let result = try await validate(encoded(value), context: context)
-        if !result.isValid { throw SchemaValidationError(schema: key, issues: result.issues) }
-        return value
-    }
-
     private func encoded<T: Encodable>(_ value: T) -> AnyValue {
         // A value JSON cannot hold fails as a value of no type, as JavaScript names a class instance.
         (try? JSON.encode(value)) ?? .null
