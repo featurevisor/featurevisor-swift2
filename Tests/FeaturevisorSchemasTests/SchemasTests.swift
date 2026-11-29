@@ -65,7 +65,8 @@ final class SchemasTests: XCTestCase {
         let s = Schemas(f)
         let codes = { (result: ValidationResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
 
-        XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId"])
+        // The entry about the name reads no field, so a missing VAT number does not hold it back.
+        XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId", "refine name"])
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada"), "taxId": .string("x")]))), ["refine name"])
         XCTAssertTrue(s.get("signUp").withInput(.object([:])).at("taxId").constraints.required)
         // One evaluation per validation and per view, each the schema's own.

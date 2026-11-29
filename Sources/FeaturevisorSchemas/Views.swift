@@ -70,7 +70,7 @@ enum Views {
     }
 
     /// Calls back with the input paths conditions read, in `input` and `valueFrom`, through every group.
-    private static func inputs(_ conditions: AnyValue?, _ found: (AnyValue?) -> Void) {
+    static func inputs(_ conditions: AnyValue?, _ found: (AnyValue?) -> Void) {
         var conditions = conditions
         // Datafiles can carry conditions as JSON text, as features' are.
         if case .string(let text)? = conditions {

@@ -10,8 +10,8 @@ final class Run {
     /// Counting `oneOf` branches only notes whether a branch failed, without wording anything.
     let trial: Bool
     var failed = false
-    /// How many issues of shape were found, which hold back the `issues` of every object around them.
-    var shape = 0
+    /// The paths of the issues of shape found so far, which hold back the `issues` entries that read them.
+    var shapes: [[PathKey]] = []
     /// How many references the walk follows at this point, which only a value nested as deep can need.
     var depth = 0
     /// Answers conditions in the schema's package evaluation, with the context its modules leave.
@@ -28,7 +28,6 @@ final class Run {
 
     func trialRun() -> Run {
         let run = Run(schema: schema, sources: sources, translate: translate, match: match, trial: true)
-        run.shape = shape
         run.depth = depth
         return run
     }
@@ -80,7 +79,7 @@ enum Engine {
 
     static func report(_ run: Run, _ code: IssueCode, _ params: [String: AnyValue], path: [PathKey], lookup: Messages.Lookup, own: String?) {
         run.failed = true
-        if shapeCodes.contains(code) { run.shape += 1 }
+        if shapeCodes.contains(code) { run.shapes.append(path) }
         if run.trial { return }
         var params = params
         // The field's title, so a message can say `{title} is required`.
@@ -551,17 +550,34 @@ enum Engine {
         }
     }
 
-    /// An object's `issues`: after its own rules, unless an issue of shape sits
-    /// anywhere inside it, each entry whose conditions match reports its issue at
-    /// its path, with that field's title and the messages around it.
+    /// Whether `inner`, a path relative to an object, is `outer` or a path inside it.
+    private static func atOrInside(_ inner: ArraySlice<PathKey>, _ outer: [String]) -> Bool {
+        inner.count >= outer.count && zip(inner, outer).allSatisfy { $0.description == $1 }
+    }
+
+    /// An object's `issues`: after its own rules, each entry whose conditions match
+    /// reports its issue at its path, with that field's title and the messages
+    /// around it. An entry waits while an issue of shape sits at or inside its
+    /// path, or anywhere in the object for an entry without one, as a check in code
+    /// does, or at or inside a field its conditions read.
     private static func compileIssues(_ node: Node, _ rules: @escaping Validator, _ resolve: Resolver) -> Validator {
         let entries = (JSON.array(node["issues"]) ?? []).compactMap(JSON.object)
+        let waits: [[[String]]] = entries.map { entry in
+            let path = JSON.string(entry["path"]) ?? ""
+            var own: [[String]] = [path.isEmpty ? [] : path.split(separator: ".", omittingEmptySubsequences: false).map(String.init)]
+            Views.inputs(entry["conditions"]) { read in
+                if let read = JSON.string(read) { own.append(read.split(separator: ".", omittingEmptySubsequences: false).map(String.init)) }
+            }
+            return own
+        }
         return { value, run, at in
-            let shape = run.shape
+            let before = run.shapes.count
             rules(value, run, at)
-            guard run.shape == shape, case .object = value else { return }
+            guard case .object = value else { return }
+            let found = run.shapes[before...].map { $0.dropFirst(min(at.path.count, $0.count)) }
             let input: ConditionReader = { path in readInput(value, path) }
-            for entry in entries {
+            for (index, entry) in entries.enumerated() {
+                if found.contains(where: { path in waits[index].contains { atOrInside(path, $0) } }) { continue }
                 guard run.match(entry["conditions"] ?? .null, input) else { continue }
                 let parts = (JSON.string(entry["path"]) ?? "").split(separator: ".", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty }
                 var scopes = at.lookup.scopes

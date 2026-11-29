@@ -73,14 +73,14 @@ final class BuiltDatafileTests: XCTestCase {
             "business": business,
             "checkout": schemas.get("checkout"),
             "register": schemas.get("register"),
+            "profile": schemas.get("profile"),
         ]
         for (name, handle) in handles {
             let wanted = try XCTUnwrap(members[name]?.asObject())
             XCTAssertEqual(handle.path, wanted["path"]?.asString(), name)
             let keys = (wanted["fieldKeys"]?.asArray() ?? []).compactMap { $0.asString() }
-            // Swift's dictionaries keep no key order, so only an `order` annotation orders fields.
-            if handle.annotations["order"] != nil { XCTAssertEqual(handle.fields.map(\.name), keys, "\(name) fieldKeys") }
-            else { XCTAssertEqual(handle.fields.map(\.name).sorted(), keys.sorted(), "\(name) fieldKeys") }
+            // Fields an order leaves out come in name order by code point, in every SDK.
+            XCTAssertEqual(handle.fields.map(\.name), keys, "\(name) fieldKeys")
             XCTAssertEqual(handle.kind?.rawValue, wanted["kind"]?.asString(), "\(name) kind")
             XCTAssertEqual(handle.reads, (wanted["reads"]?.asArray() ?? []).compactMap { $0.asString() }, "\(name) reads")
             XCTAssertEqual(canonical(.object(handle.annotations)), canonical(wanted["annotations"] ?? .object([:])), "\(name) annotations")

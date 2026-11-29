@@ -139,7 +139,9 @@ enum Derived {
         for key in JSON.array(Engine.annotations(node, resolve)?["order"]) ?? [] {
             if let key = JSON.string(key), properties[key] != nil, !ordered.contains(key) { ordered.append(key) }
         }
-        for key in properties.keys.sorted() where !ordered.contains(key) { ordered.append(key) }
+        // The rest in name order by code point, as every SDK orders them, without Swift's normalizing comparison.
+        let rest = properties.keys.sorted { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
+        for key in rest where !ordered.contains(key) { ordered.append(key) }
         return ordered
     }
 

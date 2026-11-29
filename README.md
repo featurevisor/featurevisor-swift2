@@ -613,6 +613,8 @@ Feature and variable leaves reach modules as dependencies, with `dependencyOf.ty
 
 Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
 
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
 ### Create a schemas instance
 
 They are the `FeaturevisorSchemas` library product of the same package:
@@ -746,7 +748,7 @@ signUp.fields.map(\.path)
 // ["displayName", "email", "country"]
 ```
 
-`default` is the value a form starts a field with, and a handle from `withInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in key order. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+`default` is the value a form starts a field with, and a handle from `withInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
 ### Choose the messages
 
