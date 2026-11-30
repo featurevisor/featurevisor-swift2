@@ -81,12 +81,12 @@ final class BuiltDatafileTests: XCTestCase {
             let keys = (wanted["fieldKeys"]?.asArray() ?? []).compactMap { $0.asString() }
             // Fields an order leaves out come in name order by code point, in every SDK.
             XCTAssertEqual(handle.fields.map(\.name), keys, "\(name) fieldKeys")
-            XCTAssertEqual(handle.kind?.rawValue, wanted["kind"]?.asString(), "\(name) kind")
+            XCTAssertEqual(handle.renderAs?.rawValue, wanted["renderAs"]?.asString(), "\(name) renderAs")
             XCTAssertEqual(handle.reads, (wanted["reads"]?.asArray() ?? []).compactMap { $0.asString() }, "\(name) reads")
             XCTAssertEqual(canonical(.object(handle.annotations)), canonical(wanted["annotations"] ?? .object([:])), "\(name) annotations")
             let constraints: AnyValue
             let options: AnyValue
-            if handle.kind == .object {
+            if handle.renderAs == .object {
                 constraints = .object(handle.fieldConstraints.mapValues(Self.constraints))
                 options = .object(handle.fieldOptions.mapValues { .array($0.map { .object($0.fields) }) })
             } else {

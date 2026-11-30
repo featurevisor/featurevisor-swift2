@@ -1,7 +1,7 @@
 import Featurevisor
 import Foundation
 
-/// What a handle derives from its node: constraints, choices, kind, field order and annotations.
+/// What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 enum Derived {
     /// The branch a nullable field's rules come from: a `oneOf` whose other branches only allow `null`.
     static func nonNullBranch(_ node: Node, _ resolve: Resolver) -> Node? {
@@ -163,13 +163,13 @@ enum Derived {
         Engine.annotations(node, resolve) ?? [:]
     }
 
-    /// What a node's rules make a field, or nil for a `oneOf` of shapes. `seen` holds the schemas on the
+    /// What a node's rules say a field renders as, or nil for a `oneOf` of shapes. `seen` holds the schemas on the
     /// way, so a schema that comes back to itself, such as a list of such lists, stops.
-    static func kind(_ node: AnyValue?, _ resolve: Resolver, top: String? = nil) -> FieldKind? {
-        kind(node, resolve, seen: top.map { [$0] } ?? [])
+    static func renderAs(_ node: AnyValue?, _ resolve: Resolver, top: String? = nil) -> RenderAs? {
+        renderAs(node, resolve, seen: top.map { [$0] } ?? [])
     }
 
-    private static func kind(_ node: AnyValue?, _ resolve: Resolver, seen: [String]) -> FieldKind? {
+    private static func renderAs(_ node: AnyValue?, _ resolve: Resolver, seen: [String]) -> RenderAs? {
         guard let target = Engine.target(node, resolve) else { return nil }
         let resolved = target.node
         if let schema = target.schema, seen.contains(schema) { return nil }
@@ -179,7 +179,7 @@ enum Derived {
         }
         if JSON.array(resolved["oneOf"]) != nil {
             // A nullable field is what its other branch is.
-            return nonNullBranch(resolved, resolve).flatMap { kind(.object($0), resolve, seen: seen) }
+            return nonNullBranch(resolved, resolve).flatMap { renderAs(.object($0), resolve, seen: seen) }
         }
         switch JSON.string(resolved["type"]) {
         case "string":
@@ -188,7 +188,7 @@ enum Derived {
             case "semver": return .version
             default: return .text
             }
-        case "array": return kind(resolved["items"], resolve, seen: seen) == .select ? .multiselect : .list
+        case "array": return renderAs(resolved["items"], resolve, seen: seen) == .select ? .multiselect : .list
         case "integer", "number": return .number
         case "boolean": return .boolean
         default: return isObjectNode(resolved) ? .object : nil

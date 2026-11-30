@@ -356,7 +356,7 @@ final class SchemasTests: XCTestCase {
     func testHugeIndexInAViewAllocatesNothing() throws {
         let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}"#)
         let handle = Schemas(f).get("o").field("items.999999999").withInput(.object([:]))
-        XCTAssertEqual(handle.kind, .text)
+        XCTAssertEqual(handle.renderAs, .text)
         XCTAssertEqual(Schemas(f).get("o").field("items.99999999999999999999").path, "items.9223372036854775807")
     }
 
@@ -408,8 +408,8 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(constraints["billing.zip"]?.minLength, 5)
         XCTAssertEqual(constraints["shipping.zip"]?.minLength, 5)
         XCTAssertNil(constraints["shipping.next.zip"])
-        XCTAssertEqual(Schemas(f).get("tree").kind, .list)
-        XCTAssertEqual(FieldKind(rawValue: "future").rawValue, "future")
+        XCTAssertEqual(Schemas(f).get("tree").renderAs, .list)
+        XCTAssertEqual(RenderAs(rawValue: "future").rawValue, "future")
     }
 
     func testPatternCacheStaysBounded() throws {

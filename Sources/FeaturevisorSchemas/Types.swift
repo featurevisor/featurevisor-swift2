@@ -351,20 +351,20 @@ public struct SchemaOption: Equatable, Sendable {
     }
 }
 
-/// What a field's rules make it, for choosing an input. A struct with static members, as `IssueCode` is,
-/// so a kind a later release adds is not a breaking change for a `switch`.
-public struct FieldKind: RawRepresentable, Hashable, Sendable {
+/// What a field's rules say it renders as, for choosing an input. A struct with static members, as `IssueCode` is,
+/// so a value a later release adds is not a breaking change for a `switch`.
+public struct RenderAs: RawRepresentable, Hashable, Sendable {
     public let rawValue: String
 
     public init(rawValue: String) { self.rawValue = rawValue }
 
-    public static let text = FieldKind(rawValue: "text")
-    public static let dateTime = FieldKind(rawValue: "date-time")
-    public static let version = FieldKind(rawValue: "version")
-    public static let number = FieldKind(rawValue: "number")
-    public static let boolean = FieldKind(rawValue: "boolean")
-    public static let select = FieldKind(rawValue: "select")
-    public static let multiselect = FieldKind(rawValue: "multiselect")
-    public static let object = FieldKind(rawValue: "object")
-    public static let list = FieldKind(rawValue: "list")
+    public static let text = RenderAs(rawValue: "text")
+    public static let dateTime = RenderAs(rawValue: "date-time")
+    public static let version = RenderAs(rawValue: "version")
+    public static let number = RenderAs(rawValue: "number")
+    public static let boolean = RenderAs(rawValue: "boolean")
+    public static let select = RenderAs(rawValue: "select")
+    public static let multiselect = RenderAs(rawValue: "multiselect")
+    public static let object = RenderAs(rawValue: "object")
+    public static let list = RenderAs(rawValue: "list")
 }

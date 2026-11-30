@@ -520,9 +520,9 @@ public final class SchemaHandle: @unchecked Sendable {
         options.first { JSON.same($0.value, value) }
     }
 
-    /// What the rules make the field, for choosing an input, or nil for a `oneOf` of shapes.
-    public var kind: FieldKind? {
-        derive("kind", otherwise: nil) { node, _ in Derived.kind(node, store, top: top) }
+    /// What the rules say the field renders as, for choosing an input, or nil for a `oneOf` of shapes.
+    public var renderAs: RenderAs? {
+        derive("renderAs", otherwise: nil) { node, _ in Derived.renderAs(node, store, top: top) }
     }
 
     // MARK: Option sources
