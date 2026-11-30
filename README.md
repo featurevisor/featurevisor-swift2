@@ -699,7 +699,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | Member                                  | What it is                                                                                                        |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `validate`, `isValid`, `parse`          | As on `s`, without the key                                                                                        |
-| `at(_:)`                                | The handle of one field, such as `at("displayName")`                                                              |
+| `field(_:)`                             | The handle of one field, such as `field("displayName")`                                                           |
 | `fields`                                | An object's fields' handles, in [order](#read-annotations), each with its `name`                                  |
 | `constraints`, `fieldConstraints`       | HTML validation attributes, `fieldConstraints` by field path on an object, [below](#read-constraints-and-choices) |
 | `options`, `fieldOptions`, `option(_:)` | Its choices, `fieldOptions` by field path on an object, and one choice by value                                   |
@@ -710,14 +710,14 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                              |
 | `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                               |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. A field's handle always validates the value it is given, and JSON `null` is a value. Swift has no "no value" for it, so the rule that a field with no value reads as absent, as in JavaScript, has nothing to apply to here. Validate the whole object to have a missing field reported as `required`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. A field's handle always validates the value it is given, and JSON `null` is a value. Swift has no "no value" for it, so the rule that a field with no value reads as absent, as in JavaScript, has nothing to apply to here. Validate the whole object to have a missing field reported as `required`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
 
 ### Read constraints and choices
 
 `constraints` are named after HTML attributes:
 
 ```swift
-let constraints = signUp.at("displayName").constraints
+let constraints = signUp.field("displayName").constraints
 // required: true, minLength: 2, maxLength: 40
 ```
 
@@ -730,7 +730,7 @@ let constraints = signUp.at("displayName").constraints
 `options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(_:)` finds one, for showing a value saved earlier:
 
 ```swift
-let country = signUp.at("country")
+let country = signUp.field("country")
 
 country.options                          // nl, de and be
 country.option(.string("nl"))?.title     // "Netherlands"
@@ -762,8 +762,8 @@ let values: [String: AnyValue] = [
     "country": .string("nl"),
 ]
 
-signUp.at("taxId").constraints.required                    // false
-signUp.withInput(values).at("taxId").constraints.required  // true
+signUp.field("taxId").constraints.required                    // false
+signUp.withInput(values).field("taxId").constraints.required  // true
 ```
 
 Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
@@ -829,7 +829,7 @@ let cities = OptionSource(
 
 let city = s.get("signUp", options: HandleOptions(optionSources: [cities]))
     .withInput(["country": AnyValue.string("nl")])
-    .at("city")
+    .field("city")
 
 let suggestions = try await city.search("am")
 // Amsterdam and Amersfoort
@@ -859,7 +859,7 @@ A rule changed in your project reaches the apps and the server at their next dat
 `subscribe` calls back when a new datafile changes the schema, and returns a function that stops it:
 
 ```swift
-let stop = s.get("signUp").at("country").subscribe {
+let stop = s.get("signUp").field("country").subscribe {
     Task { @MainActor in model.reloadChoices() }
 }
 ```

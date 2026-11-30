@@ -10,7 +10,7 @@ import Foundation
 /// ```swift
 /// let signUp = schemas.get("signUp")
 /// let result = signUp.validate(request)
-/// let email = signUp.at("email").constraints
+/// let email = signUp.field("email").constraints
 /// ```
 public final class SchemaHandle: @unchecked Sendable {
     private enum CheckKind { case refine, lookup }
@@ -403,15 +403,15 @@ public final class SchemaHandle: @unchecked Sendable {
     // MARK: Fields
 
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
-    public func at(_ path: String) -> SchemaHandle {
+    public func field(_ path: String) -> SchemaHandle {
         handle(path) { Paths.parse(path) }
     }
 
-    /// The handle for one of an object's fields by its key, the same handle `at`
+    /// The handle for one of an object's fields by its key, the same handle `field`
     /// gives when the key reads as itself, and its own for a key such as `a.b`,
     /// `*` or `2024`, which a path would read otherwise.
     func child(_ key: String) -> SchemaHandle {
-        if Paths.readsAsKey(key) { return at(key) }
+        if Paths.readsAsKey(key) { return field(key) }
         return handle("\u{0}" + key) { [.key(key)] }
     }
 

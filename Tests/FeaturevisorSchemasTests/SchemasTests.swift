@@ -68,7 +68,7 @@ final class SchemasTests: XCTestCase {
         // The entry about the name reads no field, so a missing VAT number does not hold it back.
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId", "refine name"])
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada"), "taxId": .string("x")]))), ["refine name"])
-        XCTAssertTrue(s.get("signUp").withInput(.object([:])).at("taxId").constraints.required)
+        XCTAssertTrue(s.get("signUp").withInput(.object([:])).field("taxId").constraints.required)
         // One evaluation per validation and per view, each the schema's own.
         XCTAssertFalse(seen.value.isEmpty)
         XCTAssertEqual(Set(seen.value), ["entry schema signUp"])
@@ -155,10 +155,10 @@ final class SchemasTests: XCTestCase {
             value.asString().flatMap { cities[$0] }.map { .object(["title": .string($0)]) }
         })
         let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(optionSources: [source]))
-        let city = signUp.at("city")
+        let city = signUp.field("city")
 
         XCTAssertTrue(city.canSearch)
-        XCTAssertFalse(signUp.at("username").canSearch)
+        XCTAssertFalse(signUp.field("username").canSearch)
         let suggestions = try await city.search("ut")
         XCTAssertEqual(suggestions.map(\.value), [.string("utrecht")])
         XCTAssertEqual(suggestions.first?.title, "Utrecht")
@@ -167,7 +167,7 @@ final class SchemasTests: XCTestCase {
         let missing = try await city.lookup(.string("amstelveen"))
         XCTAssertNil(missing)
         // The schema's own choices come first.
-        let dutch = try await signUp.at("country").lookup(.string("nl"))
+        let dutch = try await signUp.field("country").lookup(.string("nl"))
         XCTAssertEqual(dutch?.value, .string("nl"))
 
         let value: AnyValue = .object(["username": .string("ada"), "password": .string("long enough"), "city": .string("amstelveen")])
@@ -214,7 +214,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(missing.issues.first?.message, #"Schema "nothing" was not found."#)
         _ = schemas.validate("nothing", .object([:]))
         XCTAssertEqual(diagnostics.value.filter { $0 == "schema_not_found" }.count, 1)
-        XCTAssertEqual(schemas.get("signUp").at("address.city").validate(.string("x")).issues.first?.params,
+        XCTAssertEqual(schemas.get("signUp").field("address.city").validate(.string("x")).issues.first?.params,
                        ["schema": .string("signUp"), "field": .string("address.city")])
         XCTAssertEqual(schemas.keys, ["braces", "broken", "dots", "signUp", "spaced"])
         XCTAssertTrue(schemas.has("signUp"))
@@ -225,10 +225,10 @@ final class SchemasTests: XCTestCase {
         let schemas = Schemas(try instance(#"{"account": {"hash": "a1", "type": "object", "properties": {"2fa": {"type": "boolean"}, "2": {"type": "string"}, "name": {"type": "string"}}}}"#))
         let account = schemas.get("account")
         XCTAssertEqual(account.fields.map(\.name), ["2", "2fa", "name"])
-        XCTAssertTrue(account.fields[1] === account.at("2fa"))
-        XCTAssertTrue(account.fields[2] === account.at("name"))
+        XCTAssertTrue(account.fields[1] === account.field("2fa"))
+        XCTAssertTrue(account.fields[2] === account.field("name"))
         // A key that a path would read as an index keeps its own handle.
-        XCTAssertFalse(account.fields[0] === account.at("2"))
+        XCTAssertFalse(account.fields[0] === account.field("2"))
         XCTAssertEqual(account.fields[0].path, "2")
     }
 
@@ -237,17 +237,17 @@ final class SchemasTests: XCTestCase {
         let schemas = Schemas(f)
         let signUp = schemas.get("signUp")
         XCTAssertTrue(signUp === schemas.get("signUp"))
-        XCTAssertTrue(signUp.at("username") === signUp.at("username"))
+        XCTAssertTrue(signUp.field("username") === signUp.field("username"))
         let changes = Box(0)
         let stop = signUp.subscribe { changes.mutate { $0 += 1 } }
-        XCTAssertEqual(signUp.at("username").constraints.minLength, 3)
+        XCTAssertEqual(signUp.field("username").constraints.minLength, 3)
 
         // A datafile that leaves the schema alone changes nothing.
         f.setDatafile(json: Self.datafile("2", "{}"))
         XCTAssertEqual(changes.value, 0)
         f.setDatafile(json: Self.datafile("3", #"{"signUp":{"hash":"s2","type":"object","properties":{"username":{"type":"string","minLength":5}}}}"#))
         XCTAssertEqual(changes.value, 1)
-        XCTAssertEqual(signUp.at("username").constraints.minLength, 5)
+        XCTAssertEqual(signUp.field("username").constraints.minLength, 5)
         XCTAssertEqual(signUp.validate(.object(["username": .string("ada")])).issues.map(\.code), [.minLength])
         stop()
         f.setDatafile(json: Self.datafile("4", #"{"signUp":{"hash":"s3","type":"object"}}"#))
@@ -323,7 +323,7 @@ final class SchemasTests: XCTestCase {
 
     func testHugeLengthsDoNotAbort() throws {
         let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string","minLength":1e30,"maxLength":-1e30}}}}"#)
-        let constraints = Schemas(f).get("o").at("a").constraints
+        let constraints = Schemas(f).get("o").field("a").constraints
         XCTAssertEqual(constraints.minLength, Int.max)
         XCTAssertEqual(constraints.maxLength, Int.min)
         XCTAssertFalse(Schemas(f).isValid("o", .object(["a": .string("x")])))
@@ -345,7 +345,7 @@ final class SchemasTests: XCTestCase {
     func testViewFollowsContext() throws {
         let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
         let (f, _) = try make(schema)
-        let view = Schemas(f).get("o").withInput(.object([:])).at("tax")
+        let view = Schemas(f).get("o").withInput(.object([:])).field("tax")
         XCTAssertFalse(view.constraints.required)
         f.setContext(["country": .string("nl")])
         XCTAssertTrue(view.constraints.required)
@@ -355,9 +355,9 @@ final class SchemasTests: XCTestCase {
 
     func testHugeIndexInAViewAllocatesNothing() throws {
         let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}"#)
-        let handle = Schemas(f).get("o").at("items.999999999").withInput(.object([:]))
+        let handle = Schemas(f).get("o").field("items.999999999").withInput(.object([:]))
         XCTAssertEqual(handle.kind, .text)
-        XCTAssertEqual(Schemas(f).get("o").at("items.99999999999999999999").path, "items.9223372036854775807")
+        XCTAssertEqual(Schemas(f).get("o").field("items.99999999999999999999").path, "items.9223372036854775807")
     }
 
     func testCheckErrorsReportOncePerRevision() throws {
@@ -382,7 +382,7 @@ final class SchemasTests: XCTestCase {
     func testMissingFieldIsNotAMissingSchema() throws {
         let (f, seen) = try make(#"{"o":{"hash":"1","type":"object","properties":{}}}"#)
         let s = Schemas(f)
-        let result = s.get("o").at("nope").validate(.string("x"))
+        let result = s.get("o").field("nope").validate(.string("x"))
         XCTAssertEqual(result.issues.map(\.code), [.schemaNotFound])
         XCTAssertEqual(result.issues[0].params["field"], .string("nope"))
         XCTAssertTrue(seen.value.filter { $0.code == "schema_not_found" }.isEmpty)

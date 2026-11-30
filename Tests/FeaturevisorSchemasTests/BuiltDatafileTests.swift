@@ -64,12 +64,12 @@ final class BuiltDatafileTests: XCTestCase {
         let business = signUp.withInput(.object(["accountType": .string("business")]))
         let handles: [String: SchemaHandle] = [
             "signUp": signUp,
-            "accountType": signUp.at("accountType"),
-            "displayName": signUp.at("displayName"),
-            "taxId": signUp.at("taxId"),
-            "businessTaxId": business.at("taxId"),
-            "newsletter": signUp.at("newsletter"),
-            "businessNewsletter": business.at("newsletter"),
+            "accountType": signUp.field("accountType"),
+            "displayName": signUp.field("displayName"),
+            "taxId": signUp.field("taxId"),
+            "businessTaxId": business.field("taxId"),
+            "newsletter": signUp.field("newsletter"),
+            "businessNewsletter": business.field("newsletter"),
             "business": business,
             "checkout": schemas.get("checkout"),
             "register": schemas.get("register"),
