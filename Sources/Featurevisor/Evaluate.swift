@@ -90,8 +90,12 @@ public struct EvaluateOptions: Sendable {
     public var dependencies: EvaluateDependencies
     public var dependencyOf: DependencyOf?
     public var dependencyPurpose: String?
+    /// The package's entry, such as type `schema` and key `signUp`, when `type` is
+    /// `.entry`, so a module's `beforeEvaluation` knows what is evaluated.
+    public var entry: DependencyEntry?
 
-    init(type: EvaluationType, featureKey: FeatureKey = "", variableKey: VariableKey? = nil, globalVariable: Bool = false, dependencies: EvaluateDependencies, dependencyOf: DependencyOf? = nil) {
+    init(type: EvaluationType, featureKey: FeatureKey = "", variableKey: VariableKey? = nil, globalVariable: Bool = false, dependencies: EvaluateDependencies, dependencyOf: DependencyOf? = nil, entry: DependencyEntry? = nil) {
+        self.entry = entry
         self.type = type
         self.featureKey = featureKey
         self.variableKey = variableKey
@@ -99,6 +103,31 @@ public struct EvaluateOptions: Sendable {
         self.dependencies = dependencies
         self.dependencyOf = dependencyOf
     }
+}
+
+/// Runs every module's `beforeEvaluation` in registration order, as a getter and a
+/// package evaluation do, keeping the session, the requester and what each module's
+/// options would otherwise lose.
+func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
+    let session = options.dependencies.session
+    var updated = options
+    for module in updated.dependencies.modulesManager.getEvaluationModules() {
+        if let before = module.beforeEvaluation {
+            let previousData = updated.dependencies.evaluationData
+            let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
+            let previousVariablesToken = updated.dependencies.stickyVariablesToken
+            updated = before(updated)
+            updated.dependencies.session = session
+            updated.dependencyOf = options.dependencyOf
+            updated.dependencyPurpose = options.dependencyPurpose
+            updated.entry = options.entry
+            if previousData !== updated.dependencies.evaluationData { updated.dependencies.inheritedEvaluationData = false }
+            if updated.dependencies.stickyFeaturesToken != previousFeaturesToken { updated.dependencies.inheritedStickyFeatures = false }
+            if updated.dependencies.stickyVariablesToken != previousVariablesToken { updated.dependencies.inheritedStickyVariables = false }
+        }
+    }
+    if updated.globalVariable || updated.dependencyOf != nil { updated.dependencies.refreshSticky() }
+    return updated
 }
 
 func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
@@ -111,22 +140,7 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
         }
     }
     do {
-        var updated = options
-        for module in updated.dependencies.modulesManager.getAll() {
-            if let before = module.beforeEvaluation {
-                let previousData = updated.dependencies.evaluationData
-                let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
-                let previousVariablesToken = updated.dependencies.stickyVariablesToken
-                updated = before(updated)
-                updated.dependencies.session = session
-                updated.dependencyOf = options.dependencyOf
-                updated.dependencyPurpose = options.dependencyPurpose
-                if previousData !== updated.dependencies.evaluationData { updated.dependencies.inheritedEvaluationData = false }
-                if updated.dependencies.stickyFeaturesToken != previousFeaturesToken { updated.dependencies.inheritedStickyFeatures = false }
-                if updated.dependencies.stickyVariablesToken != previousVariablesToken { updated.dependencies.inheritedStickyVariables = false }
-            }
-        }
-        if updated.globalVariable || updated.dependencyOf != nil { updated.dependencies.refreshSticky() }
+        let updated = beforeModules(options)
         session.updateCurrent(DependencyOf(updated))
 
         var evaluation = try evaluate(updated)
@@ -140,7 +154,7 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
            let defaultVariable = updated.dependencies.defaultVariableValue {
             evaluation.variableValue = defaultVariable
         }
-        for module in updated.dependencies.modulesManager.getAll() {
+        for module in updated.dependencies.modulesManager.getEvaluationModules() {
             if let after = module.afterEvaluation { evaluation = after(evaluation, updated) }
         }
         return evaluation
@@ -222,7 +236,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
     let modulesManager = options.dependencies.modulesManager
         let rawBucketKey = getBucketKey(featureKey: featureKey, bucketBy: feature.bucketBy, context: context) ?? featureKey
         var bucketKey = rawBucketKey
-        for module in modulesManager.getAll() {
+        for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketKey {
                 bucketKey = transform(ConfigureBucketKeyOptions(
                     featureKey: featureKey,
@@ -234,7 +248,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         }
 
         var bucketValue = getBucketedNumber(bucketKey)
-        for module in modulesManager.getAll() {
+        for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketValue {
                 bucketValue = transform(ConfigureBucketValueOptions(
                     featureKey: featureKey,
@@ -679,6 +693,9 @@ private func dependencyOperand(_ requested: EvaluateOptions, options: EvaluateOp
                 return .variable(.null)
             }
             return .variable(value)
+        case .entry:
+            // Only a package evaluates its own entry, never as a dependency.
+            return .flag(false)
         }
     }
 }
@@ -770,7 +787,7 @@ func conditionsAreMatched(_ condition: Condition, options: EvaluateOptions) thro
     catch { throw RequirementEvaluationError(message: error.localizedDescription) }
 }
 
-private func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> Bool {
+func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> Bool {
     switch condition {
     case .all: return true
     case .null: return false

@@ -1,0 +1,101 @@
+import Featurevisor
+import FeaturevisorSchemas
+import Foundation
+import XCTest
+
+/// Runs conformance/schemas-validation.json, the cases every schemas package passes.
+final class SchemasConformanceTests: XCTestCase {
+    func testEveryCase() throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/schemas-validation.json"))
+        let fixture = try JSONDecoder().decode([String: AnyValue].self, from: data)
+        XCTAssertEqual(fixture["kind"], .string("featurevisor.schemas-validation"))
+        XCTAssertEqual(fixture["schemaVersion"], .int(2))
+        let cases = try XCTUnwrap(fixture["cases"]?.asArray())
+        XCTAssertFalse(cases.isEmpty)
+
+        for testCase in cases {
+            let object = try XCTUnwrap(testCase.asObject())
+            let name = object["name"]?.asString() ?? ""
+            let datafile: AnyValue = .object([
+                "schemaVersion": .string("4"),
+                "revision": .string("1"),
+                "segments": object["segments"] ?? .object([:]),
+                "features": .object([:]),
+                "variables": .object([:]),
+                "schemas": try XCTUnwrap(object["schemas"]),
+            ])
+            let diagnostics = Diagnostics()
+            let f = createFeaturevisor(FeaturevisorOptions(
+                datafile: try DatafileContent.fromData(JSONEncoder().encode(datafile)),
+                context: object["context"]?.asObject() ?? [:],
+                // Errors reach onDiagnostic only at their own level or below.
+                logLevel: .error,
+                onDiagnostic: { diagnostic in diagnostics.append(diagnostic.code) }
+            ))
+            let schemas = Schemas(f)
+            let expected = (object["issues"]?.asArray() ?? []).map(canonical).sorted()
+
+            // Twice, so a compiled schema answers as a fresh one does.
+            for _ in 0..<2 {
+                let result = schemas.validate(object["schema"]?.asString() ?? "", object["value"] ?? .null)
+                let actual = result.issues.map { issue -> String in
+                    var portable: [String: AnyValue] = [
+                        "code": .string(issue.code.rawValue),
+                        "path": .array(issue.path.map { part in
+                            switch part {
+                            case .key(let key): return .string(key)
+                            case .index(let index): return .int(index)
+                            }
+                        }),
+                        "params": .object(issue.params),
+                    ]
+                    if let mutation = issue.mutation { portable["mutation"] = .string(mutation) }
+                    return canonical(.object(portable))
+                }.sorted()
+                XCTAssertEqual(actual, expected, name)
+            }
+            // The error diagnostics the case reports, each once, when it gives them.
+            if let wanted = object["diagnostics"]?.asArray() {
+                XCTAssertEqual(diagnostics.codes.sorted(), wanted.compactMap { $0.asString() }.sorted(), name)
+            }
+        }
+    }
+}
+
+/// Diagnostic codes, collected from whichever thread reports them.
+final class Diagnostics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [String] = []
+
+    func append(_ code: String) {
+        lock.lock()
+        collected.append(code)
+        lock.unlock()
+    }
+
+    var codes: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return collected
+    }
+}
+
+/// JSON text with keys sorted and numbers by value, so values compare by what they mean.
+func canonical(_ value: AnyValue) -> String {
+    switch value {
+    case .object(let object):
+        return "{" + object.keys.sorted().map { "\"\($0)\":" + canonical(object[$0]!) }.joined(separator: ",") + "}"
+    case .array(let items):
+        return "[" + items.map(canonical).joined(separator: ",") + "]"
+    case .int(let int):
+        return String(Double(int))
+    case .double(let double):
+        return String(double)
+    case .string(let string):
+        return "\"" + string.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    case .bool(let bool):
+        return bool ? "true" : "false"
+    case .null:
+        return "null"
+    }
+}

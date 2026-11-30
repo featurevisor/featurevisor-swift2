@@ -1,0 +1,326 @@
+import Featurevisor
+import Foundation
+
+/// What a `Schemas` instance reads through its Featurevisor instance: the
+/// module API, and schemas compiled by the entry the datafile holds, so a
+/// datafile that changes one compiles it again and references resolve at call time.
+final class Store: Resolver, @unchecked Sendable {
+    static let section = "schemas"
+    private static let name = "@featurevisor/schemas"
+
+    let f: Featurevisor
+    let api: FeaturevisorModuleApi
+    private let removeModule: FeaturevisorUnsubscribe?
+    private let lock = NSLock()
+    private var compiled: [String: (entry: AnyValue, validate: Validator)] = [:]
+    /// What was reported for the datafile of `revision`, dropped when the revision changes.
+    private var reported = Set<String>()
+    private var revision: String?
+    private var closed = false
+    /// Subscriptions to datafile changes, kept here so a handle's `subscribe` outlives the `Schemas` that made it.
+    private var listeners: [UUID: FeaturevisorUnsubscribe] = [:]
+    /// A number that changes when the instance's context or sticky values do, counted from the first view.
+    private var contextChanges = 0
+    private var watching: [FeaturevisorUnsubscribe]?
+
+    /// Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
+    nonisolated(unsafe) private static var named: [ObjectIdentifier: Int] = [:]
+    private static let namedLock = NSLock()
+    private let holdsName: Bool
+
+    init(_ f: Featurevisor) {
+        self.f = f
+        let captured = Captured()
+        let identifier = ObjectIdentifier(f)
+        let takesName = Store.namedLock.locked { () -> Bool in
+            if Store.named[identifier] != nil { return false }
+            Store.named[identifier] = 1
+            return true
+        }
+        // A module without evaluation hooks costs evaluations nothing.
+        var remove = f.addModule(FeaturevisorModule(name: takesName ? Store.name : nil, setup: { captured.api = $0 }))
+        var holds = takesName
+        if remove == nil && takesName {
+            // A module of the same name was added by hand.
+            Store.namedLock.locked { _ = Store.named.removeValue(forKey: identifier) }
+            holds = false
+            remove = f.addModule(FeaturevisorModule(setup: { captured.api = $0 }))
+        }
+        self.holdsName = holds
+        self.removeModule = remove
+        self.api = captured.api ?? FeaturevisorModuleApi(getRevision: { "unknown" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
+    }
+
+    private final class Captured: @unchecked Sendable {
+        var api: FeaturevisorModuleApi?
+    }
+
+    /// Stops every subscription and removes the module from the instance. Safe to call again.
+    /// Dropping the last reference to the store does the same, so `close()` is for stopping early.
+    func close() {
+        let (stops, first) = lock.locked { () -> ([FeaturevisorUnsubscribe], Bool) in
+            let stops = Array(listeners.values) + (watching ?? [])
+            listeners.removeAll()
+            watching = nil
+            defer { closed = true }
+            return (stops, !closed)
+        }
+        for stop in stops { stop() }
+        guard first else { return }
+        removeModule?()
+        if holdsName {
+            let identifier = ObjectIdentifier(f)
+            Store.namedLock.locked { _ = Store.named.removeValue(forKey: identifier) }
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Calls back on every datafile the Featurevisor instance accepts, until the returned function
+    /// or `close()` stops it. It belongs to the store, which a handle holds, so it works for as long as the handle lives.
+    func listen(_ callback: @escaping @Sendable () -> Void) -> FeaturevisorUnsubscribe {
+        let id = UUID()
+        let stop = f.on(.datafileSet) { _ in callback() }
+        lock.locked { listeners[id] = stop }
+        return { [weak self] in
+            let stop = self?.lock.locked { self?.listeners.removeValue(forKey: id) } ?? nil
+            stop?()
+        }
+    }
+
+    /// A number that changes when the instance's context or sticky values do, which a view's conditions read.
+    /// It counts from its first call, which starts the listening, so an instance without a view never has
+    /// the SDK work out what changed.
+    func contextVersion() -> Int {
+        let start = lock.locked { () -> Bool in
+            if watching != nil || closed { return false }
+            watching = []
+            return true
+        }
+        if start {
+            let stops = [EventName.contextSet, .stickyFeaturesSet, .stickyVariablesSet].map { event in
+                f.on(event) { [weak self] _ in self?.lock.locked { self?.contextChanges += 1 } }
+            }
+            let stale = lock.locked { () -> Bool in
+                if closed { return true }
+                watching = stops
+                return false
+            }
+            if stale { for stop in stops { stop() } }
+        }
+        return lock.locked { contextChanges }
+    }
+
+    /// The entry as the datafile holds it, or nil.
+    func entry(_ key: String) -> Node? {
+        JSON.object(api.getEntry(Store.section, key))
+    }
+
+    func keys() -> [String] {
+        JSON.sorted(api.getEntryKeys(Store.section))
+    }
+
+    /// What changes when the schema does, through the schemas it references too, since its hash covers them.
+    func version(_ key: String) -> AnyValue? {
+        guard let node = entry(key) else { return nil }
+        return node["hash"] ?? .object(node)
+    }
+
+    func node(_ key: String) -> Node? {
+        entry(key)
+    }
+
+    /// The schema's node and validator, compiled once per entry. Compiling reads only the nodes
+    /// of the schemas it references, so a schema that references itself compiles.
+    func resolve(_ key: String) -> (node: Node, validate: Validator)? {
+        guard let node = entry(key) else { return nil }
+        let entry = AnyValue.object(node)
+        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry) {
+            return (node, cached.validate)
+        }
+        let validate = Engine.compileNode(entry, self)
+        lock.locked { compiled[key] = (entry, validate) }
+        return (node, validate)
+    }
+
+    /// Whether a datafile still holds the entry a schema compiled from: by its hash, which Core writes, or else by value.
+    private static func sameEntry(_ first: AnyValue, _ second: AnyValue) -> Bool {
+        if case .string(let hash)? = JSON.object(first)?["hash"], case .string(let other)? = JSON.object(second)?["hash"] {
+            return hash == other
+        }
+        return first == second
+    }
+
+    /// Runs the body in the schema's package evaluation, so modules see it as they see a
+    /// getter, and its conditions read the context they leave. Conditions read through
+    /// the SDK, so a segment means in a schema what it means in a flag.
+    func evaluate<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
+        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+            body(scope.context) { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }
+        }
+    }
+
+    /// Reports a diagnostic once per `id` for the datafile it concerns: what was reported is
+    /// forgotten when the revision changes, since a new datafile may fail again, or no longer.
+    private func once(_ id: String, _ diagnostic: @autoclosure () -> FeaturevisorDiagnostic) {
+        let current = api.getRevision()
+        let first = lock.locked { () -> Bool in
+            if current != revision {
+                revision = current
+                reported.removeAll()
+            }
+            return reported.insert(id).inserted
+        }
+        if first { api.reportDiagnostic(diagnostic()) }
+    }
+
+    func unsupportedPattern(_ pattern: String) {
+        once("pattern " + pattern, FeaturevisorDiagnostic(
+            level: .error,
+            code: "schema_pattern_unsupported",
+            message: "Pattern \(JSON.quote(pattern)) does not compile in Swift, so it fails every value.",
+            details: ["pattern": .string(pattern)]
+        ))
+    }
+
+    func mutationFailed(_ schema: String, _ error: Error) {
+        once("mutation " + schema, FeaturevisorDiagnostic(
+            level: .error,
+            code: "schema_mutation_error",
+            message: "A mutation of schema \(JSON.quote(schema)) cannot be applied, so the rules it changes fail every value.",
+            originalError: String(describing: error),
+            details: ["schemaKey": .string(schema)]
+        ))
+    }
+
+    func referenceTooDeep(_ schema: String) {
+        once("depth " + schema, FeaturevisorDiagnostic(
+            level: .error,
+            code: "schema_reference_depth",
+            message: "Schema \(JSON.quote(schema)) fails the value closed, since the value is nested more than \(Engine.maxReferenceDepth) references deep.",
+            details: ["schemaKey": .string(schema)]
+        ))
+    }
+
+    /// Reports, once per schema and check, a check in code or an option source's lookup that threw, which fails the value closed.
+    func checkFailed(_ schema: String, check: String, path: String, _ error: Error) {
+        once("check " + schema + "\u{0}" + check, FeaturevisorDiagnostic(
+            level: .error,
+            code: "schema_check_error",
+            message: "Check \(JSON.quote(check)) of schema \(JSON.quote(schema)) threw or rejected, so the value it checks fails closed.",
+            originalError: String(describing: error),
+            details: ["schemaKey": .string(schema), "check": .string(check), "path": .string(path)]
+        ))
+    }
+
+    /// Reports `schema_not_found` once per key and datafile.
+    func reportMissing(_ key: String) {
+        once("missing " + key, FeaturevisorDiagnostic(
+            level: .warn,
+            code: "schema_not_found",
+            message: "Schema \"\(key)\" is not in the datafile. Check that a target delivers it.",
+            details: ["schemaKey": .string(key)]
+        ))
+    }
+
+    /// A field inside a schema: its node, and the message path and messages around it.
+    struct Location {
+        var node: AnyValue
+        var mpath: [String]
+        /// Schema messages of the nodes on the way, not the field's own, which validating it adds.
+        var scopes: [Messages.Scope]
+        /// The field's value in a view's values.
+        var value: AnyValue?
+        /// Whether the object the field sits in requires it, after that object's mutations in a view.
+        var required: Bool
+    }
+
+    /// The node of an array's items when it has no `items`, which holds strings only. One value, as in JavaScript.
+    private static let stringItems = AnyValue.object(["type": .string("string")])
+
+    /// How a view walks: its values, from which step they apply, and what applies a node's matching mutations.
+    struct Walk {
+        var value: AnyValue?
+        var from: Int
+        var adjust: (AnyValue?, AnyValue?) -> AnyValue?
+    }
+
+    /// Follows a path from a node, through references, `properties`, array items
+    /// and the values an open object allows. It stops at `oneOf`, and gives nil
+    /// for a path the schema does not describe. In a view, each node on the way,
+    /// and each schema it references, has its matching mutations applied for the
+    /// value there.
+    static func locate(_ resolve: Resolver, _ root: AnyValue, _ steps: [Paths.Step], mpath start: [String] = [],
+                       scopes startScopes: [Messages.Scope] = [], walk: Walk? = nil) -> Location? {
+        var node: AnyValue = root
+        var value = walk?.value
+        var required = false
+        var mpath = start
+        var scopes = startScopes
+
+        for (index, step) in steps.enumerated() {
+            let adjust = walk.flatMap { index >= $0.from ? $0.adjust : nil }
+            // The node's messages, then those of each schema it references, at the same depth.
+            var seen = Set<String>()
+            var resolved: AnyValue? = adjust.map { $0(node, value) } ?? node
+            var current: Node
+            while true {
+                guard let map = JSON.object(resolved) else { return nil }
+                current = map
+                if let messages = JSON.object(map["messages"]) { scopes.append(Messages.Scope(messages: messages, base: mpath.count)) }
+                guard let key = JSON.string(map["schema"]) else { break }
+                guard seen.insert(key).inserted else { return nil }
+                let target: AnyValue? = resolve.node(key).map { .object($0) }
+                resolved = adjust.map { $0(target, value) } ?? target
+            }
+            if JSON.array(current["oneOf"]) != nil { return nil }
+            let inView = walk.map { index >= $0.from } ?? false
+
+            switch step {
+            case .key(let key):
+                // A key `required` lists is required whatever `properties` holds.
+                required = JSON.lists(current["required"], key)
+                if let property = JSON.object(current["properties"])?[key] {
+                    node = property
+                    mpath.append(key)
+                } else if let additional = current["additionalProperties"], JSON.object(additional) != nil {
+                    node = additional
+                    mpath.append("*")
+                } else {
+                    return nil
+                }
+                if inView { value = JSON.object(value)?[key] }
+            case .values:
+                required = false
+                guard let additional = current["additionalProperties"], JSON.object(additional) != nil else { return nil }
+                node = additional
+                mpath.append("*")
+                // `*` names no one value.
+                if inView { value = nil }
+            case .index(let at):
+                required = false
+                guard JSON.string(current["type"]) == "array" else { return nil }
+                node = current["items"] ?? stringItems
+                mpath.append("[]")
+                if inView { value = JSON.array(value).flatMap { at < $0.count ? $0[at] : nil } }
+            case .items:
+                required = false
+                guard JSON.string(current["type"]) == "array" else { return nil }
+                node = current["items"] ?? stringItems
+                mpath.append("[]")
+                if inView { value = nil }
+            }
+        }
+        return Location(node: node, mpath: mpath, scopes: scopes, value: value, required: required)
+    }
+}
+
+extension NSLock {
+    func locked<T>(_ body: () throws -> T) rethrows -> T {
+        lock()
+        defer { unlock() }
+        return try body()
+    }
+}

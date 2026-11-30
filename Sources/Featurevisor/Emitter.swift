@@ -51,6 +51,11 @@ final class Emitter: @unchecked Sendable {
         }
     }
 
+    /// Whether an event has a listener, so details only listeners read can be skipped otherwise.
+    func hasListeners(_ eventName: EventName) -> Bool {
+        lock.withLock { !closed && listeners[eventName]?.isEmpty == false }
+    }
+
     public func clearAll() {
         lock.withLock {
             closed = true

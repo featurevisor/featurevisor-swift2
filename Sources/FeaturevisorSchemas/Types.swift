@@ -1,0 +1,370 @@
+import Featurevisor
+import Foundation
+
+/// One step of an issue's path: an object key, or an array index.
+public enum PathKey: Hashable, Sendable, CustomStringConvertible {
+    case key(String)
+    case index(Int)
+
+    public var description: String {
+        switch self {
+        case .key(let key): return key
+        case .index(let index): return String(index)
+        }
+    }
+}
+
+/// What went wrong, such as `.required`, `.minLength` or `.refine`.
+public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStringLiteral, CustomStringConvertible {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init(stringLiteral value: String) { self.rawValue = value }
+    public var description: String { rawValue }
+
+    public static let type: IssueCode = "type"
+    public static let const: IssueCode = "const"
+    public static let `enum`: IssueCode = "enum"
+    public static let minimum: IssueCode = "minimum"
+    public static let maximum: IssueCode = "maximum"
+    public static let minLength: IssueCode = "minLength"
+    public static let maxLength: IssueCode = "maxLength"
+    public static let pattern: IssueCode = "pattern"
+    public static let format: IssueCode = "format"
+    public static let minItems: IssueCode = "minItems"
+    public static let maxItems: IssueCode = "maxItems"
+    public static let uniqueItems: IssueCode = "uniqueItems"
+    public static let required: IssueCode = "required"
+    public static let additionalProperties: IssueCode = "additionalProperties"
+    public static let oneOf: IssueCode = "oneOf"
+    public static let refine: IssueCode = "refine"
+    public static let refineError: IssueCode = "refineError"
+    public static let schemaNotFound: IssueCode = "schemaNotFound"
+}
+
+/// One problem with a value, with what an application needs to word it.
+public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
+    /// The message, from the form's, the schema's or the application's messages, or the default.
+    public let message: String
+    /// Where the issue is in the value. Empty for the value itself.
+    public let path: [PathKey]
+    public let code: IssueCode
+    /// What a message can name, such as `minLength` and `length`, and the field's `title`.
+    public let params: [String: AnyValue]
+    /// The key of the schema validated, such as `signUp`.
+    public let schema: String
+    /// The key of the mutation that set or changed the rule, or nil when none did.
+    public let mutation: String?
+
+    /// The path as a field name with dots, such as `items.0.name`.
+    public var field: String { path.map(\.description).joined(separator: ".") }
+
+    public var description: String { (path.isEmpty ? "" : "\(field): ") + "\(message) (\(code))" }
+
+    func with(message: String? = nil, mutation: String? = nil) -> SchemaIssue {
+        SchemaIssue(message: message ?? self.message, path: path, code: code, params: params, schema: schema,
+                    mutation: mutation ?? self.mutation)
+    }
+}
+
+/// What validating a value found: the value when it passes, or its issues.
+public struct ValidationResult: Sendable {
+    /// The value as it was given, whether or not it passed.
+    public let value: AnyValue
+    /// The issues found, empty when the value passes.
+    public let issues: [SchemaIssue]
+
+    public var isValid: Bool { issues.isEmpty }
+
+    /// The issues by field, for showing them next to inputs or in an error response.
+    public var flattened: FlattenedIssues { FlattenedIssues(issues) }
+}
+
+/// Issues' messages grouped by field, in the shape of Zod's `flattenError`.
+public struct FlattenedIssues: Equatable, Sendable {
+    /// Messages about the value as a whole.
+    public let formErrors: [String]
+    /// Messages by field name with dots, such as `displayName` or `items.0.name`.
+    public let fieldErrors: [String: [String]]
+
+    init(_ issues: [SchemaIssue]) {
+        var form: [String] = []
+        var fields: [String: [String]] = [:]
+        for issue in issues {
+            if issue.path.isEmpty { form.append(issue.message) }
+            else { fields[issue.field, default: []].append(issue.message) }
+        }
+        formErrors = form
+        fieldErrors = fields
+    }
+}
+
+/// Thrown by `parse` when a value fails, with the issues found.
+public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
+    /// The key of the schema validated, such as `signUp`.
+    public let schema: String
+    public let issues: [SchemaIssue]
+
+    public var flattened: FlattenedIssues { FlattenedIssues(issues) }
+
+    public var description: String {
+        let count = issues.count == 1 ? "1 issue" : "\(issues.count) issues"
+        return "\(schema): \(count). \(issues.first?.message ?? "")".trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// What a message function and a translator get besides the issue: the context validation uses.
+public final class MessageInfo: @unchecked Sendable {
+    private let lock = NSLock()
+    private let make: @Sendable () -> Context
+    private var merged: Context?
+
+    init(_ make: @escaping @Sendable () -> Context) {
+        self.make = make
+    }
+
+    /// The instance's context, with any given to the validation merged over it, merged only when read.
+    public var context: Context {
+        lock.lock()
+        defer { lock.unlock() }
+        if let merged { return merged }
+        let context = make()
+        merged = context
+        return context
+    }
+}
+
+/// A message: a template such as `"Use at least {minLength} characters"`, or one worded in code.
+public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
+    case template(String)
+    case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String)
+
+    public init(stringLiteral value: String) { self = .template(value) }
+}
+
+/// Options for every schema of a `Schemas` instance.
+public struct SchemasOptions: Sendable {
+    /// A message per issue code, used where neither a form nor a schema words the issue.
+    public var messages: [IssueCode: SchemaMessage]
+    /// The last step for every issue, such as translating its message. Returning nil keeps it.
+    public var translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)?
+
+    public init(
+        messages: [IssueCode: SchemaMessage] = [:],
+        translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)? = nil
+    ) {
+        self.messages = messages
+        self.translator = translator
+    }
+}
+
+/// What a check in code gets besides the value at its path.
+public struct CheckInfo: Sendable {
+    /// The whole value being validated. For a search or a lookup outside
+    /// validation, the values `withInput` gave, or nil without them.
+    public let input: AnyValue?
+    /// The context validation uses: the instance's, with any given to the call merged over it.
+    public let context: Context
+
+    /// The value at a path in the input, such as `password` or `items.0.name`, or nil.
+    public func read(_ path: String) -> AnyValue? {
+        var current = input
+        for step in Paths.parse(path) {
+            switch (step, current) {
+            case (.key(let key), .object(let object)?): current = object[key]
+            case (.index(let index), .array(let array)?) where index < array.count: current = array[index]
+            default: return nil
+            }
+        }
+        return current
+    }
+}
+
+/// A check in code that rules cannot express, such as whether a username is taken.
+///
+/// It gets the value at its path and passes with `true`. It runs after the
+/// rules, and only where they found no issue at or inside its path, nor in a
+/// field it reads.
+///
+/// ```swift
+/// Refinement("passwordsMatch", path: "confirm", reads: ["password"], message: "Passwords must match") { value, info in
+///     value == info.read("password")
+/// }
+/// ```
+public struct Refinement: Sendable {
+    enum Check: Sendable {
+        case sync(@Sendable (AnyValue, CheckInfo) throws -> Bool)
+        case async(@Sendable (AnyValue, CheckInfo) async throws -> Bool)
+    }
+
+    public let key: String
+    /// Its path, such as `confirm`, `items[].name` or `labels.*`. Empty for the whole value.
+    public let path: String
+    /// The fields besides its own it reads, so their issues hold it back.
+    public let reads: [String]
+    /// Its message, a template that schema messages for its key can replace.
+    public let message: String?
+    let check: Check
+
+    /// A check that answers at once. One that throws reports `refineError`.
+    public init(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        check: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) throws -> Bool
+    ) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.check = .sync(check)
+    }
+
+    /// A check that answers later, such as one asking a server. Only the asynchronous `validate` waits for it.
+    public init(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        asyncCheck: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) async throws -> Bool
+    ) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.check = .async(asyncCheck)
+    }
+}
+
+/// Choices for a field that come from the application, such as cities from a service.
+///
+/// `search` suggests them as a person types, and `lookup` checks a value when
+/// validating, which fails with `enum` when it finds nothing.
+public struct OptionSource: Sendable {
+    enum Lookup: Sendable {
+        case sync(@Sendable (AnyValue, CheckInfo) throws -> AnyValue?)
+        case async(@Sendable (AnyValue, CheckInfo) async throws -> AnyValue?)
+    }
+
+    public let key: String
+    /// The field it serves, such as `city`, or `tags[]` for a list's items.
+    public let path: String
+    /// The fields besides its own it reads, such as a country for cities.
+    public let reads: [String]
+    /// The message when a lookup finds nothing.
+    public let message: String?
+    let search: (@Sendable (String, CheckInfo) async throws -> [AnyValue])?
+    let lookup: Lookup?
+
+    /// A source whose `lookup` answers at once with the choice for a value: nil,
+    /// `.null` or `false` for none, and an object for what it says about the
+    /// choice, such as its `title`. `search` returns values, or objects with a `value`.
+    public init(
+        _ key: String,
+        path: String,
+        reads: [String] = [],
+        message: String? = nil,
+        search: (@Sendable (_ query: String, _ info: CheckInfo) async throws -> [AnyValue])? = nil,
+        lookup: (@Sendable (_ value: AnyValue, _ info: CheckInfo) throws -> AnyValue?)? = nil
+    ) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.search = search
+        self.lookup = lookup.map { .sync($0) }
+    }
+
+    /// A source whose lookup answers later, such as one asking a server.
+    public init(
+        _ key: String,
+        path: String,
+        reads: [String] = [],
+        message: String? = nil,
+        search: (@Sendable (_ query: String, _ info: CheckInfo) async throws -> [AnyValue])? = nil,
+        asyncLookup: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) async throws -> AnyValue?
+    ) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.search = search
+        self.lookup = .async(asyncLookup)
+    }
+}
+
+/// What a form brings to a schema's handle: its own messages by field, refinements, and option sources.
+public struct HandleOptions: Sendable {
+    /// Messages by field path, then issue code, such as `["password": ["minLength": "Use 8 characters or more"]]`.
+    /// An empty path is the value itself, `items[].name` every item's name, and `labels.*` every value of an open object.
+    public var messages: [String: [IssueCode: SchemaMessage]]
+    public var refinements: [Refinement]
+    public var optionSources: [OptionSource]
+
+    public init(
+        messages: [String: [IssueCode: SchemaMessage]] = [:],
+        refinements: [Refinement] = [],
+        optionSources: [OptionSource] = []
+    ) {
+        self.messages = messages
+        self.refinements = refinements
+        self.optionSources = optionSources
+    }
+}
+
+/// The HTML validation attributes a field's rules imply, such as `required` and `maxlength`. Nil when the rules do not set one.
+public struct FieldConstraints: Equatable, Sendable {
+    /// Whether an input left empty fails the rules.
+    public var required = false
+    public var minLength: Int?
+    public var maxLength: Int?
+    public var min: Double?
+    public var max: Double?
+    /// 1 for an integer.
+    public var step: Double?
+    /// Whether the field is a list, as a multiple select is.
+    public var multiple = false
+
+    public init() {}
+}
+
+/// A choice a field allows, as its value with what the schema says about it, such as its `title`.
+public struct SchemaOption: Equatable, Sendable {
+    public let value: AnyValue
+    /// What the schema or the source says about the choice, `value` included.
+    public let fields: [String: AnyValue]
+
+    init(value: AnyValue, entry: Node?) {
+        var fields = entry ?? [:]
+        fields["value"] = value
+        self.value = value
+        self.fields = fields
+    }
+
+    /// Its `title`, or nil without one.
+    public var title: String? { JSON.string(fields["title"]) }
+
+    public subscript(field: String) -> AnyValue? { fields[field] }
+
+    public static func == (lhs: SchemaOption, rhs: SchemaOption) -> Bool {
+        JSON.same(.object(lhs.fields), .object(rhs.fields))
+    }
+}
+
+/// What a field's rules say it renders as, for choosing an input. A struct with static members, as `IssueCode` is,
+/// so a value a later release adds is not a breaking change for a `switch`.
+public struct RenderAs: RawRepresentable, Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let text = RenderAs(rawValue: "text")
+    public static let dateTime = RenderAs(rawValue: "date-time")
+    public static let version = RenderAs(rawValue: "version")
+    public static let number = RenderAs(rawValue: "number")
+    public static let boolean = RenderAs(rawValue: "boolean")
+    public static let select = RenderAs(rawValue: "select")
+    public static let multiselect = RenderAs(rawValue: "multiselect")
+    public static let object = RenderAs(rawValue: "object")
+    public static let list = RenderAs(rawValue: "list")
+}

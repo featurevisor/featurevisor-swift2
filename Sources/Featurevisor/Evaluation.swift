@@ -4,6 +4,9 @@ public enum EvaluationType: String, Codable, Sendable {
     case flag
     case variation
     case variable
+    /// A package's own entry, such as a schema, which `EvaluateOptions.entry` and
+    /// `DependencyOf.entry` name. No `Evaluation` has this type.
+    case entry
 }
 
 public enum EvaluationReason: String, Codable, Sendable {

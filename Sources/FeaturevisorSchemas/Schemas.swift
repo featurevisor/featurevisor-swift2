@@ -1,0 +1,73 @@
+import Featurevisor
+import Foundation
+
+/// Validates data against the schemas a Featurevisor instance's datafile carries.
+///
+/// It holds no copy of them: every handle reads the current datafile when it is
+/// used, so a new datafile takes effect at the next validation.
+///
+/// ```swift
+/// let schemas = Schemas(f)
+/// let result = schemas.validate("signUp", request)
+/// if !result.isValid { print(result.flattened.fieldErrors) }
+/// ```
+public final class Schemas: @unchecked Sendable {
+    private let store: Store
+    private let options: SchemasOptions
+    private let lock = NSLock()
+    private var handles: [String: SchemaHandle] = [:]
+
+    /// Schemas for the instance `createFeaturevisor` returns. Pass a child's context to validate instead of a child.
+    public init(_ f: Featurevisor, options: SchemasOptions = SchemasOptions()) {
+        self.store = Store(f)
+        self.options = options
+    }
+
+    /// A schema's handle, the same one for the same key, or one with a form's
+    /// messages, refinements and option sources.
+    public func get(_ key: String, options handleOptions: HandleOptions? = nil) -> SchemaHandle {
+        if let handleOptions {
+            return SchemaHandle(store: store, instanceOptions: options, key: key, options: handleOptions)
+        }
+        return lock.locked {
+            if let handle = handles[key] { return handle }
+            let handle = SchemaHandle(store: store, instanceOptions: options, key: key, options: nil)
+            // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
+            if store.entry(key) != nil { handles[key] = handle }
+            return handle
+        }
+    }
+
+    public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> ValidationResult {
+        get(key).validate(value, context: context)
+    }
+
+    public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> ValidationResult {
+        get(key).validate(value, context: context)
+    }
+
+    public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) -> Bool {
+        get(key).isValid(value, context: context)
+    }
+
+    public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> Bool {
+        get(key).isValid(value, context: context)
+    }
+
+    /// The value, or a `SchemaValidationError` with the issues found.
+    @discardableResult
+    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> T {
+        try get(key).parse(value, context: context)
+    }
+
+    /// The keys of the schemas the datafile carries.
+    public var keys: [String] { store.keys() }
+
+    /// Whether the datafile carries a schema.
+    public func has(_ key: String) -> Bool { store.entry(key) != nil }
+
+    /// Stops every subscription, those of its handles included, and removes the module from the Featurevisor instance.
+    public func close() {
+        store.close()
+    }
+}

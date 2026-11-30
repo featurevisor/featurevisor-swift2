@@ -54,6 +54,9 @@ jobs:
       - name: Build OpenFeature provider
         run: swift build --target FeaturevisorOpenFeature
 
+      - name: Build schemas
+        run: swift build --target FeaturevisorSchemas
+
       - name: Test
         run: swift test
 
@@ -87,6 +90,9 @@ jobs:
 
       - name: Build OpenFeature provider for iOS
         run: swift build --target FeaturevisorOpenFeature --triple arm64-apple-ios15.0-simulator --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --scratch-path /tmp/featurevisor-ios-openfeature
+
+      - name: Build schemas for iOS
+        run: swift build --target FeaturevisorSchemas --triple arm64-apple-ios15.0-simulator --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --scratch-path /tmp/featurevisor-ios-schemas
 
       - name: Verify clean package consumers
         run: ./scripts/verify-consumers.sh

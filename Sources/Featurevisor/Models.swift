@@ -19,6 +19,10 @@ public struct DatafileContent: Codable, Equatable, Sendable {
     public var segments: [SegmentKey: Segment]
     public var features: [FeatureKey: Feature]
     public var variables: [VariableKey: GlobalVariable]?
+    /// Every other top level key, as decoded, such as `schemas`. One whose value
+    /// is an object is a section, whose entries packages read by key. Values that
+    /// are not objects are carried, and replaced whole.
+    public var sections: [String: AnyValue]
 
     public init(
         schemaVersion: String,
@@ -26,7 +30,8 @@ public struct DatafileContent: Codable, Equatable, Sendable {
         featurevisorVersion: String? = nil,
         segments: [SegmentKey: Segment],
         features: [FeatureKey: Feature],
-        variables: [VariableKey: GlobalVariable]? = nil
+        variables: [VariableKey: GlobalVariable]? = nil,
+        sections: [String: AnyValue] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.revision = revision
@@ -34,6 +39,52 @@ public struct DatafileContent: Codable, Equatable, Sendable {
         self.segments = segments
         self.features = features
         self.variables = variables
+        self.sections = sections
+    }
+
+    /// A section by name, such as `schemas`, or nil when the datafile has none.
+    public func section(_ name: String) -> [String: AnyValue]? {
+        if case .object(let entries)? = sections[name] { return entries }
+        return nil
+    }
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(_ stringValue: String) { self.stringValue = stringValue }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    /// The datafile's own keys. Every other top level key is a section or carried as it is.
+    static let ownKeys: Set<String> = ["schemaVersion", "revision", "featurevisorVersion", "segments", "features", "variables"]
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Key.self)
+        schemaVersion = try container.decode(String.self, forKey: Key("schemaVersion"))
+        revision = try container.decode(String.self, forKey: Key("revision"))
+        featurevisorVersion = try container.decodeIfPresent(String.self, forKey: Key("featurevisorVersion"))
+        segments = try container.decode([SegmentKey: Segment].self, forKey: Key("segments"))
+        features = try container.decode([FeatureKey: Feature].self, forKey: Key("features"))
+        variables = try container.decodeIfPresent([VariableKey: GlobalVariable].self, forKey: Key("variables"))
+        var sections: [String: AnyValue] = [:]
+        for key in container.allKeys where !Self.ownKeys.contains(key.stringValue) {
+            sections[key.stringValue] = try container.decode(AnyValue.self, forKey: key)
+        }
+        self.sections = sections
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(schemaVersion, forKey: Key("schemaVersion"))
+        try container.encode(revision, forKey: Key("revision"))
+        try container.encodeIfPresent(featurevisorVersion, forKey: Key("featurevisorVersion"))
+        try container.encode(segments, forKey: Key("segments"))
+        try container.encode(features, forKey: Key("features"))
+        try container.encodeIfPresent(variables, forKey: Key("variables"))
+        for (key, value) in sections where !Self.ownKeys.contains(key) {
+            try container.encode(value, forKey: Key(key))
+        }
     }
 
     public static func fromJSON(_ json: String) throws -> DatafileContent {

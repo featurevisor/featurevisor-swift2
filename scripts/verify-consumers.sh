@@ -52,3 +52,10 @@ create_consumer \
   '.product(name: "Featurevisor", package: "featurevisor-swift2"), .product(name: "FeaturevisorOpenFeature", package: "featurevisor-swift2"), .product(name: "OpenFeature", package: "swift-sdk")' \
   $'import Featurevisor\nimport FeaturevisorOpenFeature\nimport OpenFeature' \
   'let provider = FeaturevisorOpenFeatureProvider(); print(provider.metadata.name ?? "Featurevisor")'
+
+create_consumer \
+  "SchemasConsumer" \
+  '.package(path: "'"$package_path"'")' \
+  '.product(name: "Featurevisor", package: "featurevisor-swift2"), .product(name: "FeaturevisorSchemas", package: "featurevisor-swift2")' \
+  $'import Featurevisor\nimport FeaturevisorSchemas' \
+  'let schemas = Schemas(createFeaturevisor()); print(schemas.validate("signUp", AnyValue.null).issues.count)'

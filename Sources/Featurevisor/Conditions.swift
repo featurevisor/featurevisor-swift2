@@ -1,9 +1,11 @@
 import Foundation
 
+/// Equality of condition values, with numbers compared as doubles, as JavaScript reads them, so integers
+/// above 2^53 that JavaScript cannot tell apart are equal here too.
 private func anyValueEquals(_ lhs: AnyValue, _ rhs: AnyValue) -> Bool {
     switch (lhs, rhs) {
     case (.string(let l), .string(let r)): return l == r
-    case (.int(let l), .int(let r)): return l == r
+    case (.int(let l), .int(let r)): return Double(l) == Double(r)
     case (.double(let l), .double(let r)): return l == r
     case (.int(let l), .double(let r)): return Double(l) == r
     case (.double(let l), .int(let r)): return l == Double(r)
@@ -45,39 +47,66 @@ private func toDouble(_ value: AnyValue?) -> Double? {
 
 typealias FeaturevisorRegexProvider = (_ pattern: String, _ flags: String?) throws -> NSRegularExpression
 
-func normalizePortableRegex(_ pattern: String) -> String {
-    let inside: [Character: String] = [
+/// JavaScript's whitespace and line terminators, for `\s`.
+private let portableSpaces = #"\t\n\x{0B}\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}"#
+/// Everything else, for `\S` inside a class.
+private let portableNotSpaces = #"\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}"#
+
+/// A portable pattern in ICU's syntax, meaning what it means in JavaScript with
+/// the same flags: `\d` and `\w` are ASCII, `\s` is JavaScript's whitespace,
+/// `.` refuses only JavaScript's line terminators, and without `m` a `$`
+/// matches at the very end, never before a final line break as ICU's does. It
+/// walks Unicode scalars, so a combining mark never hides a bracket.
+func normalizePortableRegex(_ pattern: String, flags: String? = nil) -> String {
+    let multiline = flags?.contains("m") ?? false
+    let dotAll = flags?.contains("s") ?? false
+    let inside: [Unicode.Scalar: String] = [
         "d": "0-9", "D": #"\x{0}-\x{2F}\x{3A}-\x{10FFFF}"#,
         "w": "A-Za-z0-9_", "W": #"\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}"#,
+        "s": portableSpaces, "S": portableNotSpaces,
     ]
-    let outside: [Character: String] = [
+    let outside: [Unicode.Scalar: String] = [
         "d": "[0-9]", "D": "[^0-9]", "w": "(?-i:[A-Za-z0-9_])", "W": "(?-i:[^A-Za-z0-9_])",
+        "s": "[\(portableSpaces)]", "S": "[^\(portableSpaces)]",
     ]
     var result = ""
     var inClass = false
-    var iterator = pattern.makeIterator()
-    while let character = iterator.next() {
-        if character == "\\" {
+    var iterator = pattern.unicodeScalars.makeIterator()
+    while let scalar = iterator.next() {
+        if scalar == "\\" {
             guard let code = iterator.next() else {
-                result.append(character)
+                result.unicodeScalars.append(scalar)
                 break
             }
             if let replacement = (inClass ? inside : outside)[code] {
-                result.append(contentsOf: replacement)
+                result += replacement
             } else {
-                result.append("\\")
-                result.append(code)
+                result += "\\"
+                result.unicodeScalars.append(code)
             }
             continue
         }
-        if character == "[" && !inClass {
+        if inClass {
+            if scalar == "]" { inClass = false }
+        } else if scalar == "[" {
             inClass = true
-        } else if character == "]" && inClass {
-            inClass = false
+        } else if scalar == "$" && !multiline {
+            result += #"\z"#
+            continue
+        } else if scalar == "." && !dotAll {
+            result += #"[^\n\r\x{2028}\x{2029}]"#
+            continue
         }
-        result.append(character)
+        result.unicodeScalars.append(scalar)
     }
     return result
+}
+
+/// A portable timestamp, as `before`, `after` and a schema's `format: date-time`
+/// read it, to the millisecond, or nil: years 0001 to 9999, offsets up to 14
+/// hours, and fractions up to nine digits.
+package func getPortableTimestamp(_ value: String) -> Date? {
+    parseISO8601Date(value)
 }
 
 private func parseISO8601Date(_ value: String) -> Date? {
@@ -117,7 +146,7 @@ private func parseISO8601Date(_ value: String) -> Date? {
 }
 
 private func uncachedRegex(_ pattern: String, _ flags: String?) throws -> NSRegularExpression {
-    try NSRegularExpression(pattern: normalizePortableRegex(pattern), options: try regexOptions(flags))
+    try NSRegularExpression(pattern: normalizePortableRegex(pattern, flags: flags), options: try regexOptions(flags))
 }
 
 func valueIsMatchedThrowing(

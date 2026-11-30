@@ -104,31 +104,44 @@ public final class Featurevisor: @unchecked Sendable {
     public func setDatafile(_ datafile: DatafileContent, replace: Bool = false) -> Bool {
         guard !lock.withLock({ closed }) else { return false }
         let (datafile, normalizationErrors) = normalizeLegacyDatafile(datafile)
-        let result = lock.withLock { () -> [String: AnyValue]? in
-            guard !closed else { return nil }
+        // Only a datafile_set listener or an info diagnostic receiver reads the details, so only
+        // then are they and the dependency closure worked out. Without them the new provider
+        // keeps no index nor what deriving one needs, and the next update that is read builds
+        // it again from the datafile it has.
+        let wantsDetails = emitter.hasListeners(.datafileSet) || receivesDiagnostic(.info)
+        var details: [String: AnyValue]?
+        let accepted = lock.withLock { () -> Bool in
+            guard !closed else { return false }
             let storedDatafile = replace ? datafile : mergeStoredDatafile(existing: self.datafile, incoming: datafile)
             let newInstanceEvaluationDataProvider = InstanceEvaluationDataProvider(
                 datafile: storedDatafile,
                 reportDiagnostic: { [weak self] diagnostic in self?.reportDiagnostic(diagnostic) },
                 previous: evaluationData,
                 incoming: datafile,
-                replace: replace
+                replace: replace,
+                derivesDependencyIndex: wantsDetails
             )
-            let details = getParamsForDatafileSetEvent(
-                previousInstanceEvaluationDataProvider: evaluationData,
-                newInstanceEvaluationDataProvider: newInstanceEvaluationDataProvider,
-                replace: replace
-            )
+            if wantsDetails {
+                var params = getParamsForDatafileSetEvent(
+                    previousInstanceEvaluationDataProvider: evaluationData,
+                    newInstanceEvaluationDataProvider: newInstanceEvaluationDataProvider,
+                    replace: replace
+                )
+                params["sections"] = getChangedSections(previous: self.datafile, next: storedDatafile)
+                details = params
+            }
             self.datafile = storedDatafile
             self.evaluationData = newInstanceEvaluationDataProvider
             stateGeneration &+= 1
-            return details
+            return true
         }
-        guard let details = result else { return false }
+        guard accepted else { return false }
         for diagnostic in normalizationErrors { reportDiagnostic(diagnostic) }
 
-        reportDiagnostic(FeaturevisorDiagnostic(level: .info, code: "datafile_set", message: "Datafile set", details: details))
-        emitter.trigger(.datafileSet, payload: EventPayload(details))
+        if let details {
+            reportDiagnostic(FeaturevisorDiagnostic(level: .info, code: "datafile_set", message: "Datafile set", details: details))
+            emitter.trigger(.datafileSet, payload: EventPayload(details))
+        }
         return true
     }
 
@@ -288,8 +301,116 @@ public final class Featurevisor: @unchecked Sendable {
                     moduleDiagnostic.module = name
                 }
                 self?.reportDiagnostic(moduleDiagnostic, sourceModule: module)
+            },
+            getEntry: { [weak self] section, key in
+                guard let self else { return nil }
+                return self.lock.withLock { self.datafile.section(section)?[key] }
+            },
+            getEntryKeys: { [weak self] section in
+                guard let self else { return [] }
+                return self.lock.withLock { self.datafile.section(section).map { Array($0.keys) } ?? [] }
+            },
+            matchConditions: { [weak self] conditions, context, options in
+                self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
+            },
+            evaluate: { [weak self] request, body in
+                guard let self else {
+                    body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
+                    return
+                }
+                self.evaluatePackage(request, module: module, body)
             }
         )
+    }
+
+    /// A package's own entry, evaluated with the module phases a getter runs before evaluating.
+    private func evaluatePackage(
+        _ request: PackageEvaluationRequest,
+        module: FeaturevisorModule,
+        _ body: (PackageEvaluationScope) -> Void
+    ) {
+        let entry = DependencyEntry(type: request.type, key: request.key)
+        let identity = DependencyOf(entry: entry)
+        let options = EvaluateOptions(type: .entry, dependencies: dependencies(request.context), dependencyOf: identity, entry: entry)
+        let session = options.dependencies.session
+        // One session for every condition the package answers in this evaluation.
+        let ownsRoot = session.beginRoot(identity)
+        let stickySource = options.dependencies.stickySource
+        defer {
+            if ownsRoot {
+                session.endRoot()
+                stickySource?.clear()
+            }
+        }
+        let evaluated = beforeModules(options)
+        body(PackageEvaluationScope(context: evaluated.dependencies.context) { [weak self] conditions, readers in
+            do {
+                let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
+                try session.throwIfFatal()
+                return matched
+            } catch {
+                session.clearFatal()
+                self?.reportPackageError(error, type: request.type, key: request.key, module: module)
+                return false
+            }
+        })
+    }
+
+    private func reportPackageError(_ error: Error, type: String, key: String?, module: FeaturevisorModule) {
+        var details: [String: AnyValue] = ["type": .string(type)]
+        if let key { details["key"] = .string(key) }
+        var diagnostic = FeaturevisorDiagnostic(
+            level: .error,
+            code: "evaluation_error",
+            message: "matchConditions failed",
+            originalError: String(describing: error),
+            details: details
+        )
+        if let name = module.name { diagnostic.module = name }
+        reportDiagnostic(diagnostic, sourceModule: module)
+    }
+
+    /// A package's conditions, answered in one dependency session of their own,
+    /// whose feature and variable leaves read as dependencies of the package's entry.
+    private func matchPackageConditions(
+        _ conditions: AnyValue,
+        context: Context,
+        options: MatchConditionsOptions,
+        module: FeaturevisorModule
+    ) -> Bool {
+        let type = options.type ?? module.name ?? "package"
+        let dependencies = dependencies(context)
+        let identity = DependencyOf(entry: DependencyEntry(type: type, key: options.key))
+        let session = dependencies.session
+        let ownsRoot = session.beginRoot(identity)
+        defer {
+            if ownsRoot {
+                session.endRoot()
+                dependencies.stickySource?.clear()
+            }
+        }
+        do {
+            let matched = try packageConditionsAreMatched(
+                conditions,
+                options: EvaluateOptions(type: .entry, dependencies: dependencies, dependencyOf: identity, entry: identity.entry),
+                readers: options.readers
+            )
+            try session.throwIfFatal()
+            return matched
+        } catch {
+            var details: [String: AnyValue] = ["type": .string(type)]
+            if let key = options.key { details["key"] = .string(key) }
+            var diagnostic = FeaturevisorDiagnostic(
+                level: .error,
+                code: "evaluation_error",
+                message: "matchConditions failed",
+                originalError: String(describing: error),
+                details: details
+            )
+            if let name = module.name { diagnostic.module = name }
+            reportDiagnostic(diagnostic, sourceModule: module)
+            return false
+        }
     }
 
     private func clearModuleDiagnosticSubscriptions(_ module: FeaturevisorModule) {
@@ -302,26 +423,39 @@ public final class Featurevisor: @unchecked Sendable {
     }
 
     public func setContext(_ context: Context, replace: Bool = false) {
-        let newContext = lock.withLock { () -> Context? in
+        // Only a listener or a debug diagnostic receiver reads the changed keys, so only then
+        // are they worked out.
+        let wantsKeys = emitter.hasListeners(.contextSet) || receivesDiagnostic(.debug)
+        let update = lock.withLock { () -> (Context, Context)? in
             guard !closed else { return nil }
+            let previous = self.context
             self.context = replace ? context : self.context.merging(context, uniquingKeysWith: { _, new in new })
             stateGeneration &+= 1
-            return self.context
+            return (previous, self.context)
         }
-        guard let newContext else { return }
-        emitter.trigger(.contextSet, payload: EventPayload([
+        guard let (previousContext, newContext) = update else { return }
+        var details: [String: AnyValue] = [
             "context": .object(newContext),
             "replaced": .bool(replace),
-        ]))
+        ]
+        if wantsKeys {
+            let keys = getChangedContextKeys(previous: previousContext, next: newContext, incoming: replace ? nil : context)
+            details["keys"] = .array(keys.map { .string($0) })
+        }
+        emitter.trigger(.contextSet, payload: EventPayload(details))
         reportDiagnostic(FeaturevisorDiagnostic(
             level: .debug,
             code: "context_set",
             message: replace ? "Context replaced" : "Context updated",
-            details: [
-                "context": .object(newContext),
-                "replaced": .bool(replace),
-            ]
+            details: details
         ))
+    }
+
+    /// Whether a diagnostic of the level reaches anyone: a module's handler, onDiagnostic or the console.
+    private func receivesDiagnostic(_ level: LogLevel) -> Bool {
+        let snapshot = lock.withLock { (moduleDiagnosticSubscriptions, logLevel) }
+        return shouldLogDiagnostic(currentLevel: snapshot.1, diagnosticLevel: level)
+            || snapshot.0.contains { shouldLogDiagnostic(currentLevel: $0.logLevel, diagnosticLevel: level) }
     }
 
     public func getContext(_ context: Context? = nil) -> Context {
@@ -506,8 +640,56 @@ private func mergeStoredDatafile(existing: DatafileContent, incoming: DatafileCo
         featurevisorVersion: incoming.featurevisorVersion,
         segments: existing.segments.merging(incoming.segments, uniquingKeysWith: { _, new in new }),
         features: existing.features.merging(incoming.features, uniquingKeysWith: { _, new in new }),
-        variables: (existing.variables ?? [:]).merging(incoming.variables ?? [:], uniquingKeysWith: { _, new in new })
+        variables: (existing.variables ?? [:]).merging(incoming.variables ?? [:], uniquingKeysWith: { _, new in new }),
+        sections: mergeSections(existing.sections, incoming.sections)
     )
+}
+
+/// Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+private func mergeSections(_ existing: [String: AnyValue], _ incoming: [String: AnyValue]) -> [String: AnyValue] {
+    if incoming.isEmpty { return existing }
+    var merged = existing
+    for (key, value) in incoming {
+        if case .object(let current)? = merged[key], case .object(let next) = value {
+            merged[key] = .object(current.merging(next, uniquingKeysWith: { _, new in new }))
+        } else {
+            merged[key] = value
+        }
+    }
+    return merged
+}
+
+/// The changed entries of every section in either datafile, by hash: added,
+/// changed or, on replace, removed. The first datafile reports every entry.
+func getChangedSections(previous: DatafileContent, next: DatafileContent) -> AnyValue {
+    var names = Set<String>()
+    for (key, value) in previous.sections { if case .object = value { names.insert(key) } }
+    for (key, value) in next.sections { if case .object = value { names.insert(key) } }
+    var sections: [String: AnyValue] = [:]
+    for name in names {
+        let before = previous.section(name) ?? [:]
+        let after = next.section(name) ?? [:]
+        var keys: [String] = []
+        if before.isEmpty {
+            keys = Array(after.keys)
+        } else {
+            for (key, entry) in before {
+                let previousHash = entryHash(entry)
+                let nextHash = after[key].flatMap(entryHash)
+                if after[key] == nil || previousHash?.isEmpty != false || nextHash?.isEmpty != false || previousHash != nextHash {
+                    keys.append(key)
+                }
+            }
+            for key in after.keys where before[key] == nil { keys.append(key) }
+        }
+        sections[name] = .array(keys.sorted().map { .string($0) })
+    }
+    return .object(sections)
+}
+
+private func entryHash(_ entry: AnyValue) -> String? {
+    if case .object(let fields) = entry, case .string(let hash)? = fields["hash"] { return hash }
+    return nil
 }
 
 public func createFeaturevisor(_ options: FeaturevisorOptions = FeaturevisorOptions()) -> Featurevisor {

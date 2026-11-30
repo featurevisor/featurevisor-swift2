@@ -1,47 +1,54 @@
 # Featurevisor Swift SDK <!-- omit in toc -->
 
-Use the Featurevisor Swift SDK to evaluate flags, variations and variables in Swift applications.
+The Featurevisor Swift SDK evaluates flags, variations and variables in Swift applications, from a datafile it holds in memory.
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Replacing existing context](#replacing-existing-context)
-  - [Manually passing context](#manually-passing-context)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Type specific methods](#type-specific-methods)
-  - [Getting global variables](#getting-global-variables)
-- [Conditions](#conditions)
-- [Composed variables](#composed-variables)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles on demand](#loading-datafiles-on-demand)
-  - [Updating datafile](#updating-datafile)
-  - [Interval-based update](#interval-based-update)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
+  - [Composed variables](#composed-variables)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
   - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
-  - [`sticky_features_set` and `sticky_variables_set`](#sticky_features_set-and-sticky_variables_set)
+  - [`sticky_features_set`](#sticky_features_set)
+  - [`sticky_variables_set`](#sticky_variables_set)
   - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-  - [Defining a module](#defining-a-module)
-  - [Registering modules](#registering-modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -55,31 +62,31 @@ Use the Featurevisor Swift SDK to evaluate flags, variations and variables in Sw
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
+## Install
 
-Upgrading an existing application? Follow the [Swift migration guide](https://featurevisor.com/docs/migrations/v4/swift/).
-
-In your Swift application, add this package using Swift Package Manager:
+Add the package with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.0.0")
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.1.0")
 ```
 
-Then add the product dependency:
+Then add the product to your target:
 
 ```swift
 .product(name: "Featurevisor", package: "featurevisor-swift2")
 ```
 
-## Initialization
+The SDK needs Swift 6.1 or later, which Xcode 16.3 and later include, and supports iOS 15, macOS 12, tvOS 15 and watchOS 8 or newer. Upgrading an existing application? Follow the [Swift migration guide](https://featurevisor.com/docs/migrations/v4/swift/).
 
-Fetch a [datafile](https://featurevisor.com/docs/building-datafiles/) asynchronously before creating the SDK instance:
+## Create an instance
+
+Fetch a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```swift
 import Foundation
 import Featurevisor
 
-let datafileURL = URL(string: "https://cdn.yoursite.com/featurevisor-all.json")!
+let datafileURL = URL(string: "https://cdn.example.com/featurevisor-all.json")!
 let initializationTask = Task {
     let (data, response) = try await URLSession.shared.data(from: datafileURL)
     guard let response = response as? HTTPURLResponse,
@@ -97,356 +104,246 @@ let initializationTask = Task {
 let f = try await initializationTask.value
 defer { f.close() }
 
-print(f.isEnabled("checkout", ["userId": .string("123")]))
+print(f.isEnabled("checkout", ["userId": .string("user-4")]))
 ```
 
-This example closes the instance after one evaluation. In an application, retain it until shutdown.
+This example closes the instance after one evaluation. In an application, keep it until shutdown. Await the task from your application's lifecycle and handle loading errors there, and keep its handle if loading may need to be cancelled with `initializationTask.cancel()`.
 
-Await the task from an asynchronous application lifecycle and handle loading errors there before evaluating features. [URLSession's async API](https://developer.apple.com/documentation/foundation/urlsession/data(from:delegate:)) suspends while fetching rather than blocking the calling thread. Retain the task handle if the owner may need to cancel loading with `initializationTask.cancel()`.
+Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile). `FeaturevisorOptions` takes them in this order:
 
-### Public API
+| Option                              | Sets                             |
+| ----------------------------------- | -------------------------------- |
+| `datafile`                          | The datafile to evaluate         |
+| `context`                           | The [instance context](#context) |
+| `logLevel`, `onDiagnostic`          | [Diagnostics](#diagnostics)      |
+| `stickyFeatures`, `stickyVariables` | [Sticky values](#sticky-values)  |
+| `modules`                           | [Modules](#modules)              |
 
-The main runtime API is `createFeaturevisor()`:
+Create one instance and reuse it. On a server that handles many users, give each request a [child instance](#child-instances). See the [SwiftUI example application](https://github.com/featurevisor/featurevisor-example-ios) for an application that fetches a datafile and evaluates a flag, a variation and a variable.
 
-```swift
-let f: Featurevisor = createFeaturevisor(
-    FeaturevisorOptions(datafile: datafileContent)
-)
-```
+### Concurrency
 
-Most applications only need `createFeaturevisor`, `Featurevisor`, and `FeaturevisorOptions`. Public extension and observability types include `FeaturevisorModule`, `FeaturevisorDiagnostic`, and the datafile model types.
-
-The SDK needs Swift 6.1 or later, which Xcode 16.3 and later include. It supports iOS 15, macOS 12, tvOS 15, and watchOS 8 or newer. Shared `Featurevisor`, child instance, and OpenFeature provider state is safe to use from concurrent callers. Module, diagnostic, event, and tracking callbacks are `@Sendable`. Callback implementations must synchronize any mutable state they capture.
-
-These minimums follow the optional OpenFeature Swift SDK 0.7 integration. Applications selecting only the `Featurevisor` product do not link OpenFeature.
-
-See the [SwiftUI iOS example application](https://github.com/featurevisor/featurevisor-example-ios) for a small application that fetches a datafile and evaluates a flag, variation, and variable.
-
-### Evaluation types
-
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`Bool`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`String`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
-
-These evaluations are run against the provided context.
+`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
 
 ## Context
 
-Contexts are [attribute](https://featurevisor.com/docs/attributes) values you pass to the SDK for evaluating [features](https://featurevisor.com/docs/features) against.
+Context is a dictionary of [attribute](https://featurevisor.com/docs/attributes/) values. The instance keeps a context of its own, and each evaluation can add to it.
 
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons accept [portable timestamp strings](https://featurevisor.com/docs/operators/#timestamps), not Foundation `Date` values. Include a time and an explicit timezone. Both `before` and `after` are strict and return `false` for invalid inputs.
-
-They are plain dictionaries:
-
-```swift
-let context: Context = [
-    "userId": .string("123"),
-    "country": .string("nl"),
-]
-```
-
-### Setting initial context
-
-Set context when you create the instance:
+Set it when creating the instance:
 
 ```swift
 let f = createFeaturevisor(
     FeaturevisorOptions(
-        context: [
-            "deviceId": .string("123"),
-            "country": .string("nl"),
-        ]
+        datafile: datafileContent,
+        context: ["country": .string("nl")]
     )
 )
 ```
 
-### Setting after initialization
-
-Add context later:
+Add to it later with `setContext`, or replace it with `replace: true`:
 
 ```swift
-f.setContext([
-    "userId": .string("234"),
-])
-```
+f.setContext(["userId": .string("user-4")])
 
-This will merge the new context with the existing one (if already set).
-
-### Replacing existing context
-
-Replace the context by passing `replace: true`:
-
-```swift
 f.setContext(
     [
-        "deviceId": .string("123"),
-        "userId": .string("234"),
+        "userId": .string("user-2"),
         "country": .string("nl"),
-        "browser": .string("chrome"),
     ],
     replace: true
 )
 ```
 
-### Manually passing context
-
-Pass context to one evaluation without changing the instance context:
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```swift
 let context: Context = [
-    "userId": .string("123"),
+    "userId": .string("user-4"),
     "country": .string("nl"),
 ]
 
-let isEnabled = f.isEnabled("checkout", context)
-let variation = f.getVariation("checkout", context)
-let variableValue = f.getVariable("checkout", "bgColor", context)
+f.isEnabled("checkout", context)
 ```
 
-When manually passing context, it will merge with existing context set to the SDK instance before evaluating the specific value.
+`getContext()` returns the instance context, and `getContext(["country": .string("de")])` shows it merged with extra values without storing them.
 
-## Check if enabled
+Date conditions take [portable timestamp strings](https://featurevisor.com/docs/operators/#timestamps) with a time and an explicit time zone, not Foundation `Date` values. `before` and `after` are strict, and false for a value that is not a valid timestamp.
 
-Check whether a feature is enabled:
+## Check a flag
+
+`isEnabled` reads a [flag](https://featurevisor.com/docs/flags/). Dutch users have the new `checkout`:
 
 ```swift
-let featureKey = "checkout"
+let context: Context = [
+    "userId": .string("user-4"),
+    "country": .string("nl"),
+]
 
-let isEnabled = f.isEnabled(featureKey)
-
-if isEnabled {
-    // do something
+if f.isEnabled("checkout", context) {
+    // show the new checkout
 }
 ```
 
-Pass additional context to one evaluation:
+## Get a variation
+
+`getVariation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `nil` if the feature is disabled or has none:
 
 ```swift
-let isEnabled = f.isEnabled(featureKey, [
-    // ...additional context
-])
-```
-
-## Getting variation
-
-Evaluate a feature's [variations](https://featurevisor.com/docs/features/#variations):
-
-```swift
-let featureKey = "checkout"
-
-let variation = f.getVariation(featureKey)
-
-if variation == "treatment" {
-    // do something for treatment variation
-} else {
-    // handle default/control variation
+if f.getVariation("pricing", context) == "treatment" {
+    // show the new pricing
 }
 ```
 
-Pass additional context to one evaluation:
+For `user-4` it returns `"control"`, and for `user-2` it returns `"treatment"`.
+
+## Get a variable
+
+`getVariable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `"Nu kopen"`:
 
 ```swift
-let variation = f.getVariation(featureKey, [
-    // ...additional context
-])
+let label = f.getVariable("buyButton", "label", context)
 ```
 
-## Getting variables
-
-### Getting feature variables
-
-Evaluate a feature's [variables](https://featurevisor.com/docs/features/#variables):
+With one key, the same method reads a [global variable](https://featurevisor.com/docs/variables/#global-variables). `supportEmail` returns `"support-nl@example.com"` for `user-4`:
 
 ```swift
-let variableKey = "bgColor"
-let bgColorValue = f.getVariable("checkout", variableKey)
+let email = f.getVariable("supportEmail", context)
 ```
 
-Pass additional context to one evaluation:
+A value is an `AnyValue`, such as `.string("Nu kopen")`.
+
+### Typed methods
+
+Each typed method returns `nil` when the value has another type, and never parses a string. `getVariableInteger` returns `nil` for the string `"1"`, and `getVariableBoolean` returns `nil` for `"true"`.
+
+| Method               | Returns               |
+| -------------------- | --------------------- |
+| `getVariableBoolean` | `Bool?`               |
+| `getVariableString`  | `String?`             |
+| `getVariableInteger` | `Int?`                |
+| `getVariableDouble`  | `Double?`             |
+| `getVariableArray`   | `[AnyValue]?`         |
+| `getVariableObject`  | `[String: AnyValue]?` |
+| `getVariableJSON`    | `AnyValue?`           |
+
+Each reads a global variable with one key too:
 
 ```swift
-let bgColorValue = f.getVariable("checkout", variableKey, [
-    // ...additional context
-])
+let settings = f.getVariableObject("checkoutSettings", context)
+// ["currency": .string("EUR"), "paymentMethods": .array([.string("card")])]
 ```
 
-### Type specific methods
+### Composed variables
 
-Next to generic `getVariable()` methods, there are also type specific methods available for convenience:
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `getVariableString` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `nil`.
+
+A composition is evaluated in this order:
+
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `nil`, with reason `.conditionsUnmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
+
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `.variableComposed`, and a match reports `.variableOverrideRule`, with `variableOverridePaths` listing every override that changed the value. Cycles, and chains of more than 256 dependencies, fail the whole evaluation.
+
+Each step down a chain also checks the thread's remaining stack, so a chain too deep for the current thread fails with reason `.error` rather than crashing the app. Dispatch and Swift concurrency threads have 512 KB, enough for about 33 steps in a release build and fewer in a debug build, and lint warns about chains deeper than 32.
+
+## Default values
+
+Pass `defaultVariationValue` or `defaultVariableValue` in `OverrideOptions` for when an evaluation produces no value, such as a feature missing from the datafile:
 
 ```swift
-f.getVariableBoolean(featureKey, variableKey, context)
-f.getVariableString(featureKey, variableKey, context)
-f.getVariableInteger(featureKey, variableKey, context)
-f.getVariableDouble(featureKey, variableKey, context)
-f.getVariableArray(featureKey, variableKey, context)
-f.getVariableObject(featureKey, variableKey, context)
-f.getVariableJSON(featureKey, variableKey, context)
+let label = f.getVariable(
+    "buyButton",
+    "label",
+    context,
+    OverrideOptions(defaultVariableValue: .string("Buy"))
+)
 ```
 
-Type specific methods do not coerce strings or booleans into numbers. They return `nil` when the value does not match the requested type.
+A default counts as given whenever it is set, so `.string("")`, `.int(0)`, `.bool(false)` and `.null` are all valid defaults.
 
-### Getting global variables
+## Evaluate everything at once
 
-Global variables use the same methods with a single variable key:
+`getFeatureEvaluations` evaluates every loaded feature, or only the keys you pass:
 
 ```swift
-let message = f.getVariableString("welcomeMessage", context)
-let value = f.getVariable("checkoutSettings", context)
-let evaluation = f.evaluateVariable("checkoutSettings", context: context)
+let evaluations = f.getFeatureEvaluations(context, ["checkout", "pricing", "buyButton"])
+// checkout:  enabled
+// pricing:   enabled, variation "control"
+// buyButton: enabled, variation "treatment", variables ["label": "Nu kopen"]
 ```
 
-Conditions, composition and overrides are applied for you. See [Variables](https://featurevisor.com/docs/variables/#global-variables) and [Conditions](https://featurevisor.com/docs/conditions/) for how to define them.
-
-To see which overrides changed a value, read `variableOverridePaths` from `evaluateVariable`.
-
-## Conditions
-
-Generated schema 4 datafiles use `conditions` for segments, feature and global variable gates, force entries, traffic and variable overrides. Conditions compare attributes, reference segment keys, check feature enabled state and variations, or compare global and feature variable getters. Variable paths are compiled arrays of property names and array indices, not authored dotted paths. Variable keys remain literal.
-
-Arrays imply AND. Logical `and`, `or` and `not` groups preserve order and short circuiting. NOT negates the AND of its direct children. Empty expressions are false. A feature leaf defaults to enabled `true`. A variable leaf can include its feature owner and distinguishes explicit null from a missing path. Ordinary getter fallbacks and modules apply to these dependency reads without inheriting the outer caller default.
-
-Sticky state precedes all gates. Feature force entries run before the feature gate. Traffic runs afterwards. A missed feature gate reports `conditions_unmet` and `conditions` in the flag evaluation. Variation and feature variable getters keep their ordinary disabled value policies. A missed global variable gate returns its `disabledValue`, its default when `useDefaultWhenDisabled` is true, or `nil`.
-
-The SDK reads existing schema 2 datafiles through eager normalization before merging. Schema 4 entities normalize lazily on first read. Normalization does not change caller data. Partial updates invalidate incoming entities only. Replacement clears all entity caches. The incoming schema version remains informational metadata.
-
-Malformed stringified selector JSON fails that selector, including through negated segment references, without rejecting the datafile or disabling unrelated entities. `conditions_parse_error` is an error diagnostic with exactly `conditions`, `entityType` and `entityKey` in `details`. It occurs once per malformed selector per incoming entity load: during schema 2 setting after storage, or on the first schema 4 entity read after caching. Diagnostic callbacks can safely read the accepted revision or reenter getters.
-
-## Composed variables
-
-Use ordinary getters to read composed global variables:
+`getVariableEvaluations` does the same for global variables:
 
 ```swift
-let screen = f.getVariableObject("checkoutScreen", context)
-let policy = f.getVariable("policyAlias", context)
-let details = f.evaluateVariable("checkoutScreen", context: context)
+let variables = f.getVariableEvaluations(context, ["supportEmail", "checkoutSettings"])
 ```
 
-A map composition assembles a fresh outer object whose literal properties read feature flags, variations, feature variables or global variables. A string composition is an alias of one literal global variable key and returns its source value directly. False, zero, empty strings, arrays and null remain values. JSON sources decode exactly once, even through alias chains returning strings such as `"null"`.
+Leave out the keys to evaluate them all. To see what is loaded without evaluating anything:
 
-Compositions have no default value or `useDefaultWhenDisabled` policy. They may have root conditions and a `disabledValue`. A missed gate skips all sources and overrides, returning that disabled value or `nil`. Whole variable sticky state bypasses both the gate and sources. Successful compositions read every source before applying runtime overrides and mutations. Mutations copy changed paths without changing sources, sibling properties or sticky values.
+- `getFeatureKeys()` lists every feature in the datafile, enabled or not.
+- `getVariableKeys()` lists global variables, and `getVariableKeys("buyButton")` lists that feature's variables.
+- `hasVariations("pricing")` is `true` when a feature has variations, and `false` for an unknown feature.
 
-Composition uses the effective context, child sticky state and module pipeline. Its detailed reason is `variable_composed`, or `variable_override_rule` when an override matches. Cycles and more than 256 internal dependency handoffs fail the complete evaluation. Each handoff also checks the remaining thread stack, so a chain too deep for the current thread fails with reason `error` rather than terminating the app. Dispatch and Swift concurrency threads have 512 KB, enough for about 33 handoffs in a release build and fewer in a debug build. Lint warns about chains deeper than 32. An ordinary completed false or null source getter remains a value rather than a failed gate. See [Compose values](https://featurevisor.com/docs/variables/#compose-values).
+### Hand results from server to client
 
-## Getting evaluations
+Both results encode to the JSON shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to its client, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them in a browser.
 
-Evaluate all features available in the instance:
+## Sticky values
 
-```swift
-let allEvaluations = f.getFeatureEvaluations([:])
-print(allEvaluations)
-
-let globalVariables = f.getVariableEvaluations([:])
-```
-
-This is handy especially when you want to pass all evaluations from a backend application to the frontend.
-
-## Sticky
-
-Set sticky values to take precedence over feature evaluation against the [datafile](https://featurevisor.com/docs/building-datafiles/):
-
-Sticky values belong to an SDK or child instance. Feature sticky values and global variable sticky values are independent.
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
 
 ```swift
 let f = createFeaturevisor(
     FeaturevisorOptions(
         stickyFeatures: [
-            "checkout": EvaluatedFeature(
-                enabled: true,
-                variation: "treatment",
-                variables: ["myVariableKey": .string("myVariableValue")]
-            ),
-            "anotherFeatureKey": EvaluatedFeature(enabled: false),
+            "checkout": EvaluatedFeature(enabled: true),
+            "pricing": EvaluatedFeature(enabled: true, variation: "treatment"),
         ],
-        stickyVariables: ["welcomeMessage": .string("Welcome back")]
+        stickyVariables: ["supportEmail": .string("support@example.com")]
     )
 )
 ```
 
-```swift
-f.setStickyFeatures([
-    "checkout": EvaluatedFeature(
-        enabled: true,
-        variation: "treatment",
-        variables: ["myVariableKey": .string("myVariableValue")]
-    ),
-    "anotherFeatureKey": EvaluatedFeature(enabled: false),
-], replace: true)
+A sticky feature can also set `variables`. Change sticky values later with `setStickyFeatures` and `setStickyVariables`. Both merge by default, and replace the whole dictionary with `replace: true`:
 
-f.setStickyVariables(["welcomeMessage": .string("Welcome back")], replace: true)
+```swift
+f.setStickyFeatures(["checkout": EvaluatedFeature(enabled: false)], replace: true)
 ```
 
-## Setting datafile
+## Update the datafile
 
-You may also initialize the SDK without passing `datafile`, and set it later on:
-
-```swift
-f.setDatafile(datafileContent)
-```
-
-Set the datafile from a raw JSON string:
+`setDatafile` gives the instance a newer datafile, decoded or as JSON text:
 
 ```swift
+let accepted = f.setDatafile(datafileContent)
 f.setDatafile(json: jsonString)
 ```
 
-Both overloads return `true` when the datafile is accepted, including unchanged content, and `false` when the input is rejected or the instance is closed. Rejected input leaves the last accepted datafile in place and reports the existing diagnostic and error event, without a `datafile_set` event. Calls after closing do nothing. Accepted calls still emit `datafile_set`, even when nothing changed. The return value reports acceptance, not whether any features changed, and may be ignored.
+It returns `true` when the datafile is accepted, even if nothing changed, and `false` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics).
 
-```swift
-let accepted = f.setDatafile(json: jsonString)
-```
+### Merge or replace
 
-### Merging by default
+By default, the new datafile is merged into the current one:
 
-By default, `setDatafile` merges the incoming datafile with the SDK instance's existing datafile:
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `revision` and `schemaVersion` are taken.
 
-- incoming `features`, `segments`, and global `variables` override matching keys
-- existing `features`, `segments`, and global `variables` that are missing from the incoming datafile are kept
-- `revision`, `schemaVersion`, and `featurevisorVersion` are taken from the incoming datafile
-
-Call `setDatafile` with different datafiles to merge their features, segments, and global variables.
-
-### Replacing
-
-Pass `replace: true` to replace the stored datafile entirely:
+Pass `replace: true` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```swift
 f.setDatafile(datafileContent, replace: true)
-f.setDatafile(json: jsonString, replace: true)
 ```
 
-### Loading datafiles on demand
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Merge datafiles for different [targets](https://featurevisor.com/docs/targets/) into the same instance. Here, the two datafile values have already been loaded and validated by your application from the same published release:
+### Refresh on an interval
 
-```swift
-f.setDatafile(productsDatafile)
-f.setDatafile(checkoutDatafile)
-```
-
-Use immutable release URLs, check HTTP responses and keep shared dependencies consistent. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/) for the complete loading and refresh flow.
-
-### Updating datafile
-
-Each accepted datafile update emits a [`datafile_set`](#datafile-set) event. Subscribe to react to updates.
-
-### Interval-based update
-
-Replace the complete datafile on each refresh so definitions removed upstream are removed from the SDK too. Use merging only when loading partial datafiles intentionally.
-
-Keep one refresh task per instance. This loop fetches asynchronously, then waits five minutes after each attempt, so slow requests cannot overlap. Failed requests, unsuccessful HTTP responses and datafiles that fail to decode leave the last accepted datafile in place.
+The SDK starts no timer of its own. Keep one refresh task per instance, which waits five minutes after each attempt, so slow requests cannot overlap:
 
 ```swift
-import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
-
 let refreshTask = Task {
     while !Task.isCancelled {
         do {
@@ -460,7 +357,7 @@ let refreshTask = Task {
             f.setDatafile(datafile, replace: true)
         } catch {
             if Task.isCancelled { return }
-            print("Datafile refresh failed: \(error)")
+            print("Could not refresh datafile: \(error)")
         }
 
         do {
@@ -472,207 +369,525 @@ let refreshTask = Task {
 }
 ```
 
-The async APIs above support the package's minimum targets: iOS 15, macOS 12, tvOS 15 and watchOS 8. Keep the task handle for the instance's lifetime. From an asynchronous shutdown path, cancel and await it before closing the instance or starting another refresh task:
+A failed fetch keeps the previous datafile. Before closing the instance, cancel the task and await it with `refreshTask.cancel()` and `await refreshTask.value`. Each accepted update emits [`datafile_set`](#datafile-set).
+
+## Child instances
+
+A server handles many users at once, so give each request a child with its own context:
 
 ```swift
-refreshTask.cancel()
-await refreshTask.value
+let child = f.spawn([
+    "userId": .string("user-4"),
+    "country": .string("nl"),
+])
+
+child.isEnabled("checkout")
 ```
+
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass them in `SpawnOptions` when the child needs some.
+- A child has the parent's evaluation methods, plus `getContext`, `setContext`, `setStickyFeatures`, `setStickyVariables`, `on` and `close`.
+- `close()` removes the child's listeners, including the ones it registered on its parent.
+
+## Events
+
+`on` subscribes to an event and returns a function that unsubscribes, safe to call more than once. The callback receives an `EventPayload`, whose `params` hold the details.
+
+### `datafile_set`
+
+Emitted for every accepted datafile:
+
+```swift
+let unsubscribe = f.on(.datafileSet) { payload in
+    // payload.params["revision"], ["previousRevision"], ["revisionChanged"], ["replaced"],
+    // ["features"], ["variables"] and ["segments"]
+    // evaluate the listed features and variables again
+}
+
+unsubscribe()
+```
+
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+
+### `context_set`
+
+Emitted by `setContext` as `.contextSet`:
+
+```swift
+f.on(.contextSet) { payload in
+    // payload.params["context"] is the new instance context
+    // payload.params["keys"] lists the top level keys whose values changed
+}
+```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `["userId": "user-4", "country": "nl"]`:
+
+```swift
+f.setContext([
+    "country": .string("de"),
+])
+// keys: ["country"]
+
+f.setContext([
+    "country": .string("de"),
+    "plan": .string("paid"),
+])
+// keys: ["plan"]
+
+f.setContext([
+    "userId": .string("user-4"),
+    "country": .string("de"),
+], replace: true)
+// keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Objects and arrays compare item by item, and numbers by value, so `.int(30)` and `.double(30)` are the same. `keys` is sorted.
+
+### `sticky_features_set`
+
+Emitted by `setStickyFeatures` as `.stickyFeaturesSet`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`.
+
+### `sticky_variables_set`
+
+Emitted by `setStickyVariables` as `.stickyVariablesSet`, with `variables` and `replaced`.
+
+### `error`
+
+Emitted for every diagnostic at `.error`, with the `diagnostic`.
 
 ## Diagnostics
 
-By default, Featurevisor reports diagnostics to the console for `info` level and above with a `[Featurevisor]` prefix.
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `.fatal`, `.error`, `.warn`, `.info` and `.debug`. By default, those at `.info` and above go to the console with a `[Featurevisor]` prefix.
 
-### Levels
-
-Available diagnostic levels are `fatal`, `error`, `warn`, `info`, and `debug`.
-
-Set the level during initialization or update it afterwards:
-
-```swift
-let f = createFeaturevisor(
-    FeaturevisorOptions(logLevel: .debug)
-)
-
-f.setLogLevel(.info)
-```
-
-### Handler
-
-Use `onDiagnostic` to send structured diagnostics to your observability system:
+`.debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later with `setLogLevel`. To send diagnostics somewhere other than the console, pass a handler:
 
 ```swift
 let f = createFeaturevisor(
     FeaturevisorOptions(
-        logLevel: .info,
+        logLevel: .warn,
         onDiagnostic: { diagnostic in
-            print(diagnostic.level, diagnostic.code, diagnostic.message)
+            // send diagnostic.level, code, message and details to your observability system
         }
     )
 )
+
+f.setLogLevel(.debug)
 ```
 
-Modules can also subscribe to diagnostics or report their own diagnostics from `setup` using the provided module API.
+Every diagnostic has a `level`, a `code`, a `message` and a `details` dictionary. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. `module`, `moduleName` and `originalError` say where an error came from, when known.
 
-Every diagnostic has `level`, `code`, `message`, and an object shaped `details` dictionary. Optional `module`, `moduleName`, and `originalError` fields describe provenance. Evaluation metadata belongs in `details`.
+### Evaluation errors
 
-## Events
+`conditions_parse_error` is an `.error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `setDatafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
-Subscribe to SDK events to respond to context, sticky state and datafile changes.
+The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `setDatafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `.conditionsUnmet`.
 
-### `datafile_set`
-
-```swift
-let unsubscribe = f.on(.datafileSet) { payload in
-    print(payload.params)
-}
-
-unsubscribe()
-```
-
-### `context_set`
-
-```swift
-let unsubscribe = f.on(.contextSet) { _ in
-    // handle context updates
-}
-
-unsubscribe()
-```
-
-### `sticky_features_set` and `sticky_variables_set`
-
-```swift
-let featureUnsubscribe = f.on(.stickyFeaturesSet) { _ in
-    // handle sticky feature updates
-}
-
-let variableUnsubscribe = f.on(.stickyVariablesSet) { _ in
-    // handle sticky global variable updates
-}
-
-featureUnsubscribe()
-variableUnsubscribe()
-```
-
-### `error`
-
-```swift
-let unsubscribe = f.on(.error) { payload in
-    if case .object(let diagnostic)? = payload.params["diagnostic"] {
-        print(diagnostic["message"] ?? "")
-    }
-}
-
-unsubscribe()
-```
-
-The `error` event is emitted for diagnostics whose level is `error`.
+Dependency cycles fail the whole evaluation with reason `.error`. SDK evaluation errors return the ordinary `false` or `nil` result, and other entities keep working.
 
 ## Evaluation details
 
-If you need evaluation metadata, use:
+The `evaluate` methods return how a value was reached, not only the value:
 
 ```swift
-let flagDetails = f.evaluateFlag("checkout")
-let variationDetails = f.evaluateVariation("checkout")
-let variableDetails = f.evaluateVariable("checkout", "bgColor")
-let globalVariableDetails = f.evaluateVariable("welcomeMessage")
+f.evaluateFlag("checkout", context: context)
+f.evaluateVariation("pricing", context: context)
+f.evaluateVariable("buyButton", "label", context: context)
+f.evaluateVariable("supportEmail", context: context)
 ```
 
-Evaluations include `type`, `reason`, relevant entity keys and values, and optional rule, bucket, variation, force and variable override metadata. Root gate misses include normalized `conditions`. Malformed root selectors serialize as `{ "or": [] }`. `variableOverrideKey`, `variableOverridePath` and `variableOverridePaths` describe matched overrides. Errors include `error` and use the ordinary getter fallback.
+For `user-4`, `evaluateFlag` returns an `Evaluation` with these fields set:
+
+| Field         | Value               |
+| ------------- | ------------------- |
+| `type`        | `.flag`             |
+| `featureKey`  | `"checkout"`        |
+| `reason`      | `.rule`             |
+| `bucketKey`   | `"user-4.checkout"` |
+| `bucketValue` | `89312`             |
+| `ruleKey`     | `"netherlands"`     |
+| `enabled`     | `true`              |
+
+Every evaluation has a type and a reason. The others are `nil` unless they apply:
+
+- `featureKey`, `nil` for global variables
+- `bucketKey` and `bucketValue`, from 0 to 100,000, and the `ruleKey` that matched
+- `enabled`, `variation` and `variationValue`
+- `variableKey`, `variableValue`, `variableSchema` and the `globalVariable` definition
+- `variableOverrideKey` and `variableOverrideIndex` when a keyed override matched, and `variableOverridePath` for a nested one
+- `variableOverridePaths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
+- `error` when evaluation failed
+
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them, written as JSON writes them, which is each case's raw value.
+
+| Reason                       | Meaning                                                                          |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| `.featureNotFound`           | The feature is not in the datafile                                               |
+| `.disabled`                  | The feature is disabled                                                          |
+| `.noVariations`              | A variation was requested from a feature without variations                      |
+| `.variationDisabled`         | A disabled feature returned its `disabledVariationValue`                         |
+| `.variableNotFound`          | The feature variable or global variable is not in the datafile                   |
+| `.variableDefault`           | The variable returned its default value                                          |
+| `.variableComposed`          | A global variable read its composition sources with no override match            |
+| `.variableDisabled`          | A disabled feature returned the variable's disabled value                        |
+| `.variableOverrideVariation` | A feature variable override matched inside a variation                           |
+| `.variableOverrideRule`      | A feature variable override or global variable override matched                  |
+| `.conditionsUnmet`           | Root conditions did not match. See `conditions`                                  |
+| `.noMatch`                   | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `.forced`                    | A `force` entry supplied the result                                              |
+| `.sticky`                    | A sticky value supplied the result                                               |
+| `.rule`                      | A matching rule supplied the result                                              |
+| `.allocated`                 | Bucketing allocated the result                                                   |
+| `.error`                     | Evaluation failed. See `error`                                                   |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Modules allow you to intercept evaluation inputs and outputs.
-
-All `beforeEvaluation` callbacks run in registration order before evaluation. Caller defaults are then applied, followed by all `afterEvaluation` callbacks in registration order. Condition and composition dependencies use the same module pipeline, including nested getter calls, while the outer caller default stays isolated from dependency evaluations.
-
-Module options expose `dependencyOf` for an internal dependency read. It names the immediate requesting evaluation by `type`, optional `featureKey`, and optional `variableKey`. `dependencyPurpose` is `condition` or `composition`. The latter consumes values rather than gating eligibility. Both fields are absent for application calls, including a public getter invoked from a module. Request memoization separates purpose, requester, effective context and state and is discarded after every root call.
-
-Treat sticky dictionaries and their nested values as read only after passing them to an instance or module. Use sticky setters or assign replacement dictionaries in a module to change them.
-
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
-
-### Defining a module
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Pass the closures you need to `FeaturevisorModule`:
 
 ```swift
-let module = FeaturevisorModule(
-    name: "my-module",
+let audit = FeaturevisorModule(
+    name: "audit",
     setup: { api in
-        api.reportDiagnostic(
-            FeaturevisorDiagnostic(
-                level: .info,
-                code: "module_ready",
-                message: "Module is ready"
-            )
-        )
+        print("Ready for revision \(api.getRevision())")
     },
     beforeEvaluation: { options in
+        // options.type, featureKey, variableKey and dependencies.context
         var updated = options
-        updated.dependencies.context["someAdditionalAttribute"] = .string("value")
+        updated.dependencies.context["plan"] = .string("paid")
         return updated
     },
-    bucketKey: { options in
-        options.bucketKey
-    },
+    // between 0 and 100,000
     bucketValue: { options in
         options.bucketValue
     },
     afterEvaluation: { evaluation, _ in evaluation },
     close: {
-        // clean up module resources
+        // clean up when the instance closes
     }
 )
 ```
 
-### Registering modules
+`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. A module without evaluation closures, such as a package's, costs evaluations nothing.
+
+`beforeEvaluation` also runs when a [schema](#schemas) validates, with type `.entry` and `entry` naming the schema, its `type` `schema` and its `key`, instead of a `featureKey`, so context it adds reaches the schema's conditions too. `afterEvaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+
+### Dependency evaluations
+
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options carry `dependencyOf`, naming the requesting evaluation, and `dependencyPurpose`, `"condition"` for an eligibility check and `"composition"` for a consumed member value. Direct calls have neither.
+
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
 
 ```swift
 let f = createFeaturevisor(
-    FeaturevisorOptions(
-        modules: [module]
-    )
+    FeaturevisorOptions(modules: [audit])
 )
 
-let removeModule = f.addModule(module)
-removeModule?()
+let remove = f.addModule(tracking)
+
+// later
+remove?()
+f.removeModule("audit")
 ```
 
-## Child instance
+`addModule` returns `nil` for a module whose name is already registered, which reports `duplicate_module`.
 
-Spawn child instances with inherited context:
+### Read the datafile from a module
+
+A package, such as [schemas](#schemas), reads the datafile through the `FeaturevisorModuleApi` `setup` receives:
+
+- `getEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `getEntryKeys(section)` lists a section's keys.
+- `matchConditions(_:context:options:)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`.
+- `evaluate(PackageEvaluationRequest(type:key:context:)) { scope in ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with type `.entry` and `entry` naming the package's type and key, and the conditions the closure answers with `scope.matchConditions(_:readers:)` read the context the modules leave, in one dependency session.
+
+Feature and variable leaves reach modules as dependencies, with `dependencyOf.type` `.entry` and `dependencyOf.entry` naming the package's entry. The API holds the instance weakly, so keep the instance for as long as a module uses it.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
+### Create a schemas instance
+
+They are the `FeaturevisorSchemas` library product of the same package:
 
 ```swift
-let child = f.spawn([
-    "userId": .string("123"),
-])
-
-let enabled = child.isEnabled("checkout")
-let flagEvaluation = child.evaluateFlag("checkout")
-let variationEvaluation = child.evaluateVariation("checkout")
-let variableEvaluation = child.evaluateVariable("checkout", "bgColor")
-let globalVariable = child.getVariable("welcomeMessage")
+.product(name: "FeaturevisorSchemas", package: "featurevisor-swift2")
 ```
 
-A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `close()` removes both child-owned listeners and subscriptions delegated to the parent.
+Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
+
+```swift
+import Featurevisor
+import FeaturevisorSchemas
+
+let s = Schemas(f)
+```
+
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. It and its handles are safe to share between threads and tasks.
+
+### Validate a value
+
+```swift
+struct SignUp: Codable {
+    var email: String
+    var displayName: String
+    var country: String?
+}
+
+let value = SignUp(email: "user-1@example.com", displayName: "A", country: "nl")
+
+let result = s.validate("signUp", value)
+
+if !result.isValid {
+    // show result.issues beside the form's fields
+}
+```
+
+- `s.validate(key, value, context:)` returns a `ValidationResult` with its `issues`. It never coerces, fills defaults or strips keys.
+- A value is an `AnyValue`, or anything `Encodable`, such as a `Codable` struct, whose optional properties left `nil` count as absent.
+- `s.isValid(key, value)` returns a boolean, and `s.parse(key, value)` returns the value or throws a `SchemaValidationError` with the issues.
+- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags.
+- `s.keys` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once per key and datafile revision.
+
+### Read the issues
+
+Every `SchemaIssue` has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params`, and the `schema` validated.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | An array has too few or too many items                                |
+| `uniqueItems`                      | An array repeats an item                                              |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code fails with an error, or the schema cannot be applied  |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, with `formErrors` and `fieldErrors` such as `["displayName": ["..."]]`.
+
+### Get a handle
+
+`s.get("signUp")` gives the schema's handle:
+
+```swift
+let signUp = s.get("signUp")
+```
+
+A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+
+| Member                                  | What it is                                                                                                        |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `validate`, `isValid`, `parse`          | As on `s`, without the key                                                                                        |
+| `field(_:)`                             | The handle of one field, such as `field("displayName")`                                                           |
+| `fields`                                | An object's fields' handles, in [order](#read-annotations), each with its `name`                                  |
+| `constraints`, `fieldConstraints`       | HTML validation attributes, `fieldConstraints` by field path on an object, [below](#read-constraints-and-choices) |
+| `options`, `fieldOptions`, `option(_:)` | Its choices, `fieldOptions` by field path on an object, and one choice by value                                   |
+| `renderAs`                              | What its rules say the field renders as, such as `.select`                                                        |
+| `annotations`                           | Its [annotations](#read-annotations)                                                                              |
+| `withInput(_:context:)`                 | The same handle with an [input](#follow-the-values-typed-so-far)                                                  |
+| `reads`                                 | The fields its rules' conditions read                                                                             |
+| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                              |
+| `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                               |
+
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. A field's handle always validates the value it is given, and JSON `null` is a value. Swift has no "no value" for it, so the rule that a field with no value reads as absent, as in JavaScript, has nothing to apply to here. Validate the whole object to have a missing field reported as `required`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
+
+### Read constraints and choices
+
+`constraints` are named after HTML attributes:
+
+```swift
+let constraints = signUp.field("displayName").constraints
+// required: true, minLength: 2, maxLength: 40
+```
+
+- `required`, when the key is required, so an input left empty fails
+- `minLength` and `maxLength`, from the same rules on a string
+- `min` and `max`, from `minimum` and `maximum` on a number
+- `step` of 1, for an `integer`
+- `multiple`, for an array, such as a multiple select
+
+`options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(_:)` finds one, for showing a value saved earlier:
+
+```swift
+let country = signUp.field("country")
+
+country.options                          // nl, de and be
+country.option(.string("nl"))?.title     // "Netherlands"
+country.option(.string("fr"))            // nil
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `renderAs` answers the switch every generic form writes, from the field's rules alone: `.text`, `.dateTime`, `.version`, `.number`, `.boolean`, `.select`, `.multiselect`, `.object` or `.list`. `RenderAs` is a struct with static members, as `IssueCode` is, so match it with `switch` and a `default`, since a later release can add a value. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+
+```swift
+signUp.annotations["title"] // .string("Create your account")
+
+signUp.fields.map(\.path)
+// ["displayName", "email", "country"]
+```
+
+`default` is the value a form starts a field with, and a handle from `withInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```swift
+let values: [String: AnyValue] = [
+    "accountType": .string("business"),
+    "country": .string("nl"),
+]
+
+signUp.field("taxId").constraints.required                    // false
+signUp.withInput(values).field("taxId").constraints.required  // true
+```
+
+Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Choose the messages
+
+`SchemasOptions` words every schema's issues, per code, as a template or with `.custom { params, info in ... }`:
+
+```swift
+let s = Schemas(f, options: SchemasOptions(
+    messages: [.required: "This field is required"]
+))
+```
+
+`HandleOptions(messages:)` with `s.get(_:options:)` words one form, by field and code. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `SchemasOptions`.
+4. The default, in English.
+
+`translator` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, the messages hold keys, such as `errors.required`, and `translator` turns each into text.
+
+### Check in code
+
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refinements:)`, each a `Refinement` with a key and a check, and the `path` it checks, a `message` and `reads` as it needs them:
+
+```swift
+let signUp = s.get("signUp", options: HandleOptions(
+    refinements: [
+        Refinement("nameAvailable", path: "displayName", message: "That display name is taken", asyncCheck: { value, _ in
+            try await accounts.isNameAvailable(value.asString() ?? "")
+        }),
+    ]
+))
+
+let result = try await signUp.validate(request)
+```
+
+- A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your server.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `.error` says which check of which schema threw, once per schema and check for each datafile revision, with its `schemaKey`, `check` and `path` in `details` and the error as `originalError`. A check cancelled with its task reports nothing. A check in a field's handle gets the field's value as its `input`, not the whole object, unless the handle is a view from the schema's root.
+- The synchronous `validate` runs checks in order. The asynchronous one runs them concurrently in a task group and keeps their issues in order. `check:` answers at once, and `asyncCheck:` answers later, such as one asking a server. In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`.
+
+### Options from your application
+
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions(optionSources:)`, with a key, a path, and a `search`, a `lookup` or both:
+
+```swift
+let cities = OptionSource(
+    "cities",
+    path: "city",
+    reads: ["country"],
+    message: "Choose a city from the list",
+    search: { query, info in
+        try await cityIndex.search(country: info.read("country"), query)
+    },
+    lookup: { city, info in
+        cityIndex.find(country: info.read("country"), city)
+    }
+)
+
+let city = s.get("signUp", options: HandleOptions(optionSources: [cities]))
+    .withInput(["country": AnyValue.string("nl")])
+    .field("city")
+
+let suggestions = try await city.search("am")
+// Amsterdam and Amersfoort
+```
+
+- `search` returns values, or objects with a `value`. A handle's `search` passes it the values given to `withInput`, so the cities follow the country. `canSearch` says whether a field has one.
+- `lookup` returns what the source says about a value, an object with its fields when found, or `nil` when there is none. A handle's `lookup(_:)` returns the schema's own choice first, then the source's. Pass `asyncLookup:` for one that answers later.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
+
+### Validate on the server
+
+`parse` validates a request before it reaches your code, with the issues when it fails:
+
+```swift
+do {
+    let signUp = try s.parse("signUp", request)
+    try await accounts.create(signUp)
+} catch let error as SchemaValidationError {
+    // respond with 422 and error.flattened
+}
+```
+
+A rule changed in your project reaches the apps and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`subscribe` calls back when a new datafile changes the schema, and returns a function that stops it:
+
+```swift
+let stop = s.get("signUp").field("country").subscribe {
+    Task { @MainActor in model.reloadChoices() }
+}
+```
+
+A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, with `schema_reference_depth`. The 128th level passes and the 129th fails closed. Each of these diagnostics, and `schema_not_found`, is reported once per datafile revision, and again after a new datafile.
+
+A `type` the package does not know fails every value with a `type` issue. Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so two field names that differ only so cannot both be told apart. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
 
 ## Close
 
-To clear listeners and close resources:
+`close()` removes event listeners and closes modules, on the instance and on a child:
 
 ```swift
 f.close()
 ```
+
+Closing more than once does nothing more. An evaluation already in progress finishes with the datafile it read.
 
 ## OpenFeature
 
 The package exposes `FeaturevisorOpenFeature` as a separate library product using OpenFeature Swift 0.7.0. Targets using it should declare both package dependencies:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.0.0"),
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.1.0"),
 .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.0"))
 ```
 
@@ -697,7 +912,7 @@ let provider = FeaturevisorOpenFeatureProvider(
 
 await OpenFeatureAPI.shared.setProviderAndWait(
     provider: provider,
-    initialContext: ImmutableContext(targetingKey: "user-123")
+    initialContext: ImmutableContext(targetingKey: "user-4")
 )
 
 let client = OpenFeatureAPI.shared.getClient()
@@ -707,16 +922,16 @@ let enabled = client.getBooleanValue(
 )
 ```
 
-Use `checkout` for a flag, `checkout:variation` for its variation, `checkout:title` for its `title` variable, and `variable:welcomeMessage` for a global variable. Boolean variables use the boolean resolver. Lists, structures, and JSON variables use the object resolver.
+Use `checkout` for a flag, `checkout:variation` for its variation, `buyButton:label` for a feature variable, and `variable:supportEmail` for a global variable. Boolean variables use the boolean resolver. Lists, structures, and JSON variables use the object resolver.
 
 The provider maps Featurevisor values to OpenFeature resolvers:
 
-| Key | Resolver |
-| --- | --- |
-| `feature` | Boolean flag |
-| `feature:variation` | String variation |
-| `feature:variable` | Resolver matching the variable schema |
-| `variable:key` | Resolver matching the global variable type |
+| Key                 | Resolver                                   |
+| ------------------- | ------------------------------------------ |
+| `feature`           | Boolean flag                               |
+| `feature:variation` | String variation                           |
+| `feature:variable`  | Resolver matching the variable schema      |
+| `variable:key`      | Resolver matching the global variable type |
 
 Integer variables can be resolved with either the integer or double resolver. Non-finite doubles are rejected with `TYPE_MISMATCH`. Invalid JSON variables also return `TYPE_MISMATCH` and the caller's default value.
 
@@ -744,14 +959,14 @@ The caller owns an instance passed this way. Closing the provider does not close
 
 Featurevisor evaluation reasons map to OpenFeature reasons:
 
-| Featurevisor reason | OpenFeature reason |
-| --- | --- |
-| `forced`, `sticky`, `rule`, `variable_composed`, variable overrides | `TARGETING_MATCH` |
-| `allocated` | `SPLIT` |
-| disabled flag, variation, or variable, `conditions_unmet` | `DISABLED` |
-| no match, variable default | `DEFAULT` |
-| missing feature, variable, or variations | `ERROR` with `FLAG_NOT_FOUND` |
-| evaluation error | `ERROR` with `GENERAL` |
+| Featurevisor reason                                                 | OpenFeature reason            |
+| ------------------------------------------------------------------- | ----------------------------- |
+| `forced`, `sticky`, `rule`, `variable_composed`, variable overrides | `TARGETING_MATCH`             |
+| `allocated`                                                         | `SPLIT`                       |
+| disabled flag, variation, or variable, `conditions_unmet`           | `DISABLED`                    |
+| no match, variable default                                          | `DEFAULT`                     |
+| missing feature, variable, or variations                            | `ERROR` with `FLAG_NOT_FOUND` |
+| evaluation error                                                    | `ERROR` with `GENERAL`        |
 
 Resolution metadata includes `featureKey` when present, `featurevisorReason`, `schemaVersion`, and `revision`. It also includes `variableKey`, `ruleKey`, `bucketKey`, `bucketValue`, `forceIndex`, `variableOverrideIndex`, `variableOverrideKey`, and `variableOverridePath` when those values are available. Variation resolutions populate OpenFeature's `variant` field.
 
@@ -771,7 +986,7 @@ Build the executable from this SDK repository with Swift 6.1 or later:
 swift build --product featurevisor
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
@@ -798,7 +1013,7 @@ The Node.js CLI owns definition parsing, builds, linting and execution expansion
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with `FeaturevisorSchemas` as the JavaScript CLI does. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
@@ -840,11 +1055,15 @@ Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID value
 
 <a id="getting-aggregate-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+<a id="getting-evaluations"></a>
+
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 <a id="sticky-features-and-variables"></a>
 
-The sticky state reference has moved to [Sticky](#sticky).
+<a id="sticky"></a>
+
+The sticky state reference has moved to [Sticky values](#sticky-values).
 
 ## Development of this package
 
@@ -859,7 +1078,7 @@ To check runtime command selection against an already built Node.js monorepo:
 ```bash
 swift build
 node scripts/test-runtime-commands.mjs ../featurevisor .build/debug/featurevisor
-bash scripts/test-release.sh 4.0.0
+bash scripts/test-release.sh 4.1.0
 ```
 
 These checks create temporary flat, environment and sets projects without changing the monorepo or downloading packages.
@@ -876,7 +1095,7 @@ To verify the public products from clean consumer packages:
 ./scripts/verify-consumers.sh
 ```
 
-Both library products share the package tag `v4.0.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.0.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
+Both library products share the package tag `v4.1.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.1.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
 
 ## License
 

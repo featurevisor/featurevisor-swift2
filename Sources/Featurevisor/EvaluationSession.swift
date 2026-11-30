@@ -4,19 +4,46 @@ public struct DependencyOf: Codable, Hashable, Sendable {
     public let type: EvaluationType
     public let featureKey: FeatureKey?
     public let variableKey: VariableKey?
+    /// A package's entry asking, such as type `schema` and key `signUp`, when
+    /// `type` is `.entry`.
+    public let entry: DependencyEntry?
 
     public init(type: EvaluationType, featureKey: FeatureKey? = nil, variableKey: VariableKey? = nil) {
         self.type = type
         self.featureKey = featureKey
         self.variableKey = variableKey
+        self.entry = nil
+    }
+
+    /// A package's entry asking, such as `DependencyOf(entry: DependencyEntry(type: "schema", key: "signUp"))`.
+    public init(entry: DependencyEntry) {
+        self.type = .entry
+        self.featureKey = nil
+        self.variableKey = nil
+        self.entry = entry
     }
 
     init(_ options: EvaluateOptions) {
+        if options.type == .entry {
+            self.init(entry: options.entry ?? DependencyEntry(type: "package"))
+            return
+        }
         self.init(
             type: options.type,
             featureKey: options.globalVariable ? nil : options.featureKey,
             variableKey: options.variableKey
         )
+    }
+}
+
+/// A package's entry, such as a schema, whose conditions read features and variables.
+public struct DependencyEntry: Codable, Hashable, Sendable {
+    public let type: String
+    public let key: String?
+
+    public init(type: String, key: String? = nil) {
+        self.type = type
+        self.key = key
     }
 }
 
@@ -191,6 +218,8 @@ final class EvaluationSession: @unchecked Sendable {
         dependencyStorage().recordRequirementFailure(error)
     }
     func throwIfFatal() throws { try storage?.throwIfFatal() }
+    /// Lets a package evaluation's next condition answer after one that failed, as each call fails alone.
+    func clearFatal() { storage?.clearFatal() }
     func segment<T>(_ key: String, evaluate: () throws -> T) throws -> T {
         try dependencyStorage().segment(key, evaluate: evaluate)
     }
@@ -270,6 +299,13 @@ private final class DependencySessionStorage {
 
     func recordRequirementFailure(_ error: RequirementEvaluationError) {
         lock.withLock { requirementFailure = error }
+    }
+
+    func clearFatal() {
+        lock.withLock {
+            cycleDetected = false
+            requirementFailure = nil
+        }
     }
 
     func throwIfFatal() throws {

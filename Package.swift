@@ -18,6 +18,10 @@ let package = Package(
             name: "FeaturevisorOpenFeature",
             targets: ["FeaturevisorOpenFeature"]
         ),
+        .library(
+            name: "FeaturevisorSchemas",
+            targets: ["FeaturevisorSchemas"]
+        ),
         .executable(
             name: "featurevisor",
             targets: ["FeaturevisorCLI"]
@@ -39,9 +43,14 @@ let package = Package(
             ],
             path: "Sources/FeaturevisorOpenFeature"
         ),
+        .target(
+            name: "FeaturevisorSchemas",
+            dependencies: ["Featurevisor"],
+            path: "Sources/FeaturevisorSchemas"
+        ),
         .executableTarget(
             name: "FeaturevisorCLI",
-            dependencies: ["Featurevisor"],
+            dependencies: ["Featurevisor", "FeaturevisorSchemas"],
             path: "Sources/FeaturevisorCLI"
         ),
         .testTarget(
@@ -57,6 +66,11 @@ let package = Package(
             ],
             path: "Tests/FeaturevisorOpenFeatureTests",
             resources: [.process("Fixtures")]
+        ),
+        .testTarget(
+            name: "FeaturevisorSchemasTests",
+            dependencies: ["FeaturevisorSchemas", "Featurevisor"],
+            path: "Tests/FeaturevisorSchemasTests"
         ),
         .testTarget(
             name: "FeaturevisorCLITests",
