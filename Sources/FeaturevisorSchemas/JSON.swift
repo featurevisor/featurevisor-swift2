@@ -53,12 +53,34 @@ enum JSON {
         value.unicodeScalars.count
     }
 
+    /// Whether two strings are the same text by unicode scalars, as JavaScript compares code units.
+    /// Swift's `==` treats `\u{E9}` and `e\u{301}` as one string, which JSON does not.
+    static func sameText(_ first: String, _ second: String) -> Bool {
+        first.unicodeScalars.elementsEqual(second.unicodeScalars)
+    }
+
+    /// Whether one string comes before another by unicode scalars, which is the order of every SDK,
+    /// where Swift's `<` compares canonical equivalents as equal.
+    static func precedes(_ first: String, _ second: String) -> Bool {
+        first.unicodeScalars.lexicographicallyPrecedes(second.unicodeScalars)
+    }
+
+    /// Strings in scalar order, the one order every place that needs a stable one uses.
+    static func sorted<S: Sequence>(_ strings: S) -> [String] where S.Element == String {
+        strings.sorted(by: precedes)
+    }
+
+    /// Whether a JSON list holds a string, by scalars.
+    static func lists(_ list: AnyValue?, _ text: String) -> Bool {
+        (array(list) ?? []).contains { if case .string(let item) = $0 { return sameText(item, text) } else { return false } }
+    }
+
     /// Deep equality of JSON values: arrays item by item, objects key by key in any order, numbers by value.
     static func same(_ first: AnyValue?, _ second: AnyValue?) -> Bool {
         switch (first, second) {
         case (nil, nil): return true
         case (.null?, .null?): return true
-        case (.string(let a)?, .string(let b)?): return a == b
+        case (.string(let a)?, .string(let b)?): return sameText(a, b)
         case (.bool(let a)?, .bool(let b)?): return a == b
         case (.array(let a)?, .array(let b)?):
             return a.count == b.count && zip(a, b).allSatisfy { same($0, $1) }
@@ -136,7 +158,8 @@ enum JSON {
         case .string(let string): return quote(string)
         case .array(let items): return "[" + items.map { stringify($0) }.joined(separator: ",") + "]"
         case .object(let object):
-            return "{" + object.map { quote($0.key) + ":" + stringify($0.value) }.joined(separator: ",") + "}"
+            // Keys in scalar order, since Swift seeds dictionary order per process.
+            return "{" + sorted(object.keys).map { quote($0) + ":" + stringify(object[$0]) }.joined(separator: ",") + "}"
         }
     }
 

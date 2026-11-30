@@ -661,7 +661,7 @@ if !result.isValid {
 - A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags.
 - `s.keys` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once per key and datafile revision.
 
 ### Read the issues
 
@@ -710,7 +710,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                              |
 | `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                               |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. A field's handle always validates the value it is given, and JSON `null` is a value. Swift has no "no value" for it, so the rule that a field with no value reads as absent, as in JavaScript, has nothing to apply to here. Validate the whole object to have a missing field reported as `required`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
 
 ### Read constraints and choices
 
@@ -737,7 +737,7 @@ country.option(.string("nl"))?.title     // "Netherlands"
 country.option(.string("fr"))            // nil
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `kind` answers the switch every generic form writes, from the field's rules alone: `.text`, `.dateTime`, `.version`, `.number`, `.boolean`, `.select`, `.multiselect`, `.object` or `.list`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `kind` answers the switch every generic form writes, from the field's rules alone: `.text`, `.dateTime`, `.version`, `.number`, `.boolean`, `.select`, `.multiselect`, `.object` or `.list`. `FieldKind` is a struct with static members, as `IssueCode` is, so match it with `switch` and a `default`, since a later release can add a kind. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 
@@ -806,8 +806,8 @@ let result = try await signUp.validate(request)
 - A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your server.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
-- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, and validation fails closed.
-- Checks run in order. `check:` answers at once, and `asyncCheck:` answers later, such as one asking a server. In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `.error` says which check of which schema threw, once per schema and check for each datafile revision, with its `schemaKey`, `check` and `path` in `details` and the error as `originalError`. A check cancelled with its task reports nothing. A check in a field's handle gets the field's value as its `input`, not the whole object, unless the handle is a view from the schema's root.
+- The synchronous `validate` runs checks in order. The asynchronous one runs them concurrently in a task group and keeps their issues in order. `check:` answers at once, and `asyncCheck:` answers later, such as one asking a server. In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`.
 
 ### Options from your application
 
@@ -868,7 +868,9 @@ A datafile whose schema is unchanged calls nothing. `s.close()` stops every list
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, with `schema_reference_depth`. The 128th level passes and the 129th fails closed. Each of these diagnostics, and `schema_not_found`, is reported once per datafile revision, and again after a new datafile.
+
+A `type` the package does not know fails every value with a `type` issue. Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so two field names that differ only so cannot both be told apart. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
 
 ## Close
 
@@ -984,7 +986,7 @@ Build the executable from this SDK repository with Swift 6.1 or later:
 swift build --product featurevisor
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0

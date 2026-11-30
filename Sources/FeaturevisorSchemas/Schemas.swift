@@ -16,7 +16,6 @@ public final class Schemas: @unchecked Sendable {
     private let options: SchemasOptions
     private let lock = NSLock()
     private var handles: [String: SchemaHandle] = [:]
-    private var listeners: [UUID: FeaturevisorUnsubscribe] = [:]
 
     /// Schemas for the instance `createFeaturevisor` returns. Pass a child's context to validate instead of a child.
     public init(_ f: Featurevisor, options: SchemasOptions = SchemasOptions()) {
@@ -28,12 +27,13 @@ public final class Schemas: @unchecked Sendable {
     /// messages, refinements and option sources.
     public func get(_ key: String, options handleOptions: HandleOptions? = nil) -> SchemaHandle {
         if let handleOptions {
-            return SchemaHandle(store: store, instanceOptions: options, schemas: self, key: key, options: handleOptions)
+            return SchemaHandle(store: store, instanceOptions: options, key: key, options: handleOptions)
         }
         return lock.locked {
             if let handle = handles[key] { return handle }
-            let handle = SchemaHandle(store: store, instanceOptions: options, schemas: self, key: key, options: nil)
-            handles[key] = handle
+            let handle = SchemaHandle(store: store, instanceOptions: options, key: key, options: nil)
+            // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
+            if store.entry(key) != nil { handles[key] = handle }
             return handle
         }
     }
@@ -66,24 +66,8 @@ public final class Schemas: @unchecked Sendable {
     /// Whether the datafile carries a schema.
     public func has(_ key: String) -> Bool { store.entry(key) != nil }
 
-    /// Calls back on every datafile the Featurevisor instance accepts, until closed.
-    func listen(_ callback: @escaping @Sendable () -> Void) -> FeaturevisorUnsubscribe {
-        let id = UUID()
-        let stop = store.f.on(.datafileSet) { _ in callback() }
-        lock.locked { listeners[id] = stop }
-        return { [weak self] in
-            let stop = self?.lock.locked { self?.listeners.removeValue(forKey: id) } ?? nil
-            stop?()
-        }
-    }
-
-    /// Stops every subscription and removes the module from the Featurevisor instance.
+    /// Stops every subscription, those of its handles included, and removes the module from the Featurevisor instance.
     public func close() {
-        let stops = lock.locked { () -> [FeaturevisorUnsubscribe] in
-            defer { listeners.removeAll() }
-            return Array(listeners.values)
-        }
-        for stop in stops { stop() }
         store.close()
     }
 }

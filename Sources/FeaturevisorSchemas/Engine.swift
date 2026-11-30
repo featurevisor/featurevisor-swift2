@@ -83,11 +83,18 @@ enum Engine {
         // The field's title, so a message can say `{title} is required`.
         if let title = at.lookup.title { params["title"] = .string(title) }
         let message = Messages.choose(code, params, at.path, at.lookup, run.sources, own: own)
-        var issue = SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil)
-        if let translate = run.translate, let translated = translate(issue, run.sources.info) {
-            issue = issue.with(message: translated)
+        run.issues.append(SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil))
+    }
+
+    /// Hands each issue from an index on to the instance's `message`, the last step of its wording,
+    /// once mutations have named theirs, so a translator sees `mutation` too.
+    static func translate(_ run: Run, from: Int = 0) {
+        guard let translate = run.translate, from < run.issues.count else { return }
+        for index in from..<run.issues.count {
+            if let message = translate(run.issues[index], run.sources.info) {
+                run.issues[index] = run.issues[index].with(message: message)
+            }
         }
-        run.issues.append(issue)
     }
 
     /// A node's annotations, over those of the schema it references, so the reference's own win.
@@ -129,12 +136,21 @@ enum Engine {
 
     /// The node a reference resolves to, through any chain of references.
     static func resolveNode(_ node: AnyValue?, _ resolve: Resolver) -> Node? {
+        target(node, resolve)?.node
+    }
+
+    /// The node a reference resolves to and the schema it came to, which names it where nodes have
+    /// no identity: a walk that must stop at a schema that comes back to itself keeps these keys
+    /// for the nodes on its way. An inline node has none, since it cannot come back.
+    static func target(_ node: AnyValue?, _ resolve: Resolver) -> (node: Node, schema: String?)? {
         var seen = Set<String>()
         var current = node
+        var last: String?
         while true {
             guard let map = JSON.object(current) else { return nil }
-            guard let schema = JSON.string(map["schema"]) else { return map }
+            guard let schema = JSON.string(map["schema"]) else { return (map, last) }
             guard seen.insert(schema).inserted else { return nil }
+            last = schema
             current = resolve.node(schema).map { .object($0) }
         }
     }
@@ -292,19 +308,19 @@ enum Engine {
 
         return { value, run, at in
             guard case .object(let object) = value else { return }
-            if let properties {
-                for key in required where object[key] == nil {
-                    // A missing key's issue is at the key, worded by the messages for that field, with its title.
-                    let mpath = at.lookup.mpath + [key]
-                    var scopes = at.lookup.scopes
-                    ownScopes(properties[key], base: mpath.count, resolve, into: &scopes)
-                    report(run, Position(path: at.path + [.key(key)],
-                                         lookup: Messages.Lookup(mpath: mpath, scopes: scopes, title: title(properties[key], resolve))),
-                           .required, ["key": .string(key)])
-                }
+            // Each key `required` lists must be there, whatever `properties` holds.
+            for key in required where object[key] == nil {
+                // A missing key's issue is at the key, worded by the messages for that field, with its title.
+                let mpath = at.lookup.mpath + [key]
+                var scopes = at.lookup.scopes
+                let field = properties?[key]
+                ownScopes(field, base: mpath.count, resolve, into: &scopes)
+                report(run, Position(path: at.path + [.key(key)],
+                                     lookup: Messages.Lookup(mpath: mpath, scopes: scopes, title: title(field, resolve))),
+                       .required, ["key": .string(key)])
             }
             // Keys in a stable order, since Swift's dictionaries have none.
-            for key in object.keys.sorted() {
+            for key in JSON.sorted(object.keys) {
                 let child = object[key]!
                 if let property = compiled[key] {
                     property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes)))
@@ -381,14 +397,21 @@ enum Engine {
 
     /// A node's rules by its type: the type itself, then the keywords that type takes.
     private static func compileTyped(_ node: Node, _ resolve: Resolver) -> Validator {
-        let type = JSON.string(node["type"])
+        let rawType = node["type"]
+        let type = JSON.string(rawType)
         let known = type.map { ["string", "integer", "number", "boolean", "array", "object"].contains($0) } ?? false
+        // A type this package does not know, such as `null`, fails every value.
+        let unknown = rawType != nil && !known
         // With a type, only its own keywords can apply, so only they are compiled.
         let string = type == nil || type == "string" ? compileString(node, resolve) : nil
         let number = type == nil || type == "integer" || type == "number" ? compileNumber(node) : nil
         let array = type == nil || type == "array" ? compileArray(node, resolve) : nil
         let object = type == nil || type == "object" ? compileObject(node, resolve) : nil
         return { value, run, at in
+            if unknown, let rawType {
+                report(run, at, .type, ["type": rawType, "received": .string(JSON.kind(value))])
+                return
+            }
             if known, let type, !typeMatches(type, value) {
                 report(run, at, .type, ["type": .string(type), "received": .string(JSON.kind(value))])
                 return

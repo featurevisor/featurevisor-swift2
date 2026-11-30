@@ -234,11 +234,6 @@ public struct Refinement: Sendable {
         self.message = message
         self.check = .async(asyncCheck)
     }
-
-    public var isAsync: Bool {
-        if case .async = check { return true }
-        return false
-    }
 }
 
 /// Choices for a field that come from the application, such as cities from a service.
@@ -356,15 +351,20 @@ public struct SchemaOption: Equatable, Sendable {
     }
 }
 
-/// What a field's rules make it, for choosing an input.
-public enum FieldKind: String, Sendable {
-    case text
-    case dateTime = "date-time"
-    case version
-    case number
-    case boolean
-    case select
-    case multiselect
-    case object
-    case list
+/// What a field's rules make it, for choosing an input. A struct with static members, as `IssueCode` is,
+/// so a kind a later release adds is not a breaking change for a `switch`.
+public struct FieldKind: RawRepresentable, Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let text = FieldKind(rawValue: "text")
+    public static let dateTime = FieldKind(rawValue: "date-time")
+    public static let version = FieldKind(rawValue: "version")
+    public static let number = FieldKind(rawValue: "number")
+    public static let boolean = FieldKind(rawValue: "boolean")
+    public static let select = FieldKind(rawValue: "select")
+    public static let multiselect = FieldKind(rawValue: "multiselect")
+    public static let object = FieldKind(rawValue: "object")
+    public static let list = FieldKind(rawValue: "list")
 }

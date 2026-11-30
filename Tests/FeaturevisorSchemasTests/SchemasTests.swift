@@ -298,6 +298,129 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(results.count, 400)
         XCTAssertTrue(results.allSatisfy { $0 })
     }
+
+    // MARK: Release review
+
+    private func make(_ schemas: String, context: Context = [:], revision: String = "1") throws -> (Featurevisor, Box<[FeaturevisorDiagnostic]>) {
+        let seen = Box<[FeaturevisorDiagnostic]>([])
+        let f = createFeaturevisor(FeaturevisorOptions(
+            datafile: try DatafileContent.fromJSON(Self.datafile(revision, schemas)),
+            context: context,
+            logLevel: .debug,
+            onDiagnostic: { d in seen.mutate { $0.append(d) } }
+        ))
+        return (f, seen)
+    }
+
+    func testStringsCompareByScalars() throws {
+        let (f, _) = try make(#"{"s":{"hash":"1","const":"\u00e9"},"e":{"hash":"2","enum":["\u00e9"]},"u":{"hash":"3","type":"array","uniqueItems":true,"items":{"type":"string"}}}"#)
+        let s = Schemas(f)
+        XCTAssertTrue(s.isValid("s", .string("\u{E9}")))
+        XCTAssertFalse(s.isValid("s", .string("e\u{301}")))
+        XCTAssertFalse(s.isValid("e", .string("e\u{301}")))
+        XCTAssertTrue(s.isValid("u", .array([.string("\u{E9}"), .string("e\u{301}")])))
+    }
+
+    func testHugeLengthsDoNotAbort() throws {
+        let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string","minLength":1e30,"maxLength":-1e30}}}}"#)
+        let constraints = Schemas(f).get("o").at("a").constraints
+        XCTAssertEqual(constraints.minLength, Int.max)
+        XCTAssertEqual(constraints.maxLength, Int.min)
+        XCTAssertFalse(Schemas(f).isValid("o", .object(["a": .string("x")])))
+    }
+
+    func testSubscribeWorksAfterSchemasIsGone() throws {
+        let (f, _) = try make(#"{"a":{"hash":"1","type":"string"}}"#)
+        var schemas: Schemas? = Schemas(f)
+        let handle = schemas!.get("a")
+        schemas = nil
+        let changes = Box(0)
+        let stop = handle.subscribe { changes.mutate { $0 += 1 } }
+        f.setDatafile(json: Self.datafile("2", #"{"a":{"hash":"2","type":"number"}}"#))
+        XCTAssertEqual(changes.value, 1)
+        XCTAssertTrue(handle.isValid(.int(1)))
+        stop()
+    }
+
+    func testViewFollowsContext() throws {
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
+        let (f, _) = try make(schema)
+        let view = Schemas(f).get("o").withInput(.object([:])).at("tax")
+        XCTAssertFalse(view.constraints.required)
+        f.setContext(["country": .string("nl")])
+        XCTAssertTrue(view.constraints.required)
+        f.setContext(["country": .string("de")])
+        XCTAssertFalse(view.constraints.required)
+    }
+
+    func testHugeIndexInAViewAllocatesNothing() throws {
+        let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}"#)
+        let handle = Schemas(f).get("o").at("items.999999999").withInput(.object([:]))
+        XCTAssertEqual(handle.kind, .text)
+        XCTAssertEqual(Schemas(f).get("o").at("items.99999999999999999999").path, "items.9223372036854775807")
+    }
+
+    func testCheckErrorsReportOncePerRevision() throws {
+        struct Boom: Error {}
+        let (f, seen) = try make(#"{"a":{"hash":"1","type":"string"}}"#)
+        let s = Schemas(f)
+        let handle = s.get("a", options: HandleOptions(refinements: [Refinement("boom", path: "", check: { _, _ in throw Boom() })]))
+        for _ in 0..<2 {
+            let result = handle.validate(.string("x"))
+            XCTAssertEqual(result.issues.map(\.code), [.refineError])
+        }
+        func errors() -> [FeaturevisorDiagnostic] { seen.value.filter { $0.code == "schema_check_error" } }
+        XCTAssertEqual(errors().count, 1)
+        XCTAssertEqual(errors()[0].message, #"Check "boom" of schema "a" threw or rejected, so the value it checks fails closed."#)
+        XCTAssertEqual(errors()[0].details, ["schemaKey": .string("a"), "check": .string("boom"), "path": .string("")])
+        XCTAssertNotNil(errors()[0].originalError)
+        f.setDatafile(json: Self.datafile("2", #"{"a":{"hash":"1","type":"string"}}"#))
+        _ = handle.validate(.string("x"))
+        XCTAssertEqual(errors().count, 2)
+    }
+
+    func testMissingFieldIsNotAMissingSchema() throws {
+        let (f, seen) = try make(#"{"o":{"hash":"1","type":"object","properties":{}}}"#)
+        let s = Schemas(f)
+        let result = s.get("o").at("nope").validate(.string("x"))
+        XCTAssertEqual(result.issues.map(\.code), [.schemaNotFound])
+        XCTAssertEqual(result.issues[0].params["field"], .string("nope"))
+        XCTAssertTrue(seen.value.filter { $0.code == "schema_not_found" }.isEmpty)
+        XCTAssertEqual(s.get("gone").validate(.null).issues.map(\.code), [.schemaNotFound])
+        XCTAssertEqual(seen.value.filter { $0.code == "schema_not_found" }.count, 1)
+    }
+
+    func testTranslatorSeesMutationAndUnknownTypeFails() throws {
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
+        let (f, _) = try make(schema, context: ["x": .string("1")])
+        let seenMutation = Box<[String?]>([])
+        let s = Schemas(f, options: SchemasOptions(translator: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))
+        XCTAssertEqual(s.validate("o", .object([:])).issues.count, 1)
+        XCTAssertEqual(seenMutation.value, ["m"])
+        XCTAssertEqual(s.validate("t", .null).issues.map(\.code), [.type])
+    }
+
+    func testRepeatedAndSelfReferencesWalkOncePerUse() throws {
+        let schema = #"{"address":{"hash":"1","type":"object","properties":{"zip":{"type":"string","minLength":5},"next":{"schema":"address"}},"required":["zip"]},"checkout":{"hash":"2","type":"object","properties":{"billing":{"schema":"address"},"shipping":{"schema":"address"}}},"tree":{"hash":"3","type":"array","items":{"schema":"tree"}}}"#
+        let (f, _) = try make(schema)
+        let checkout = Schemas(f).get("checkout")
+        let constraints = checkout.fieldConstraints
+        XCTAssertEqual(constraints["billing.zip"]?.minLength, 5)
+        XCTAssertEqual(constraints["shipping.zip"]?.minLength, 5)
+        XCTAssertNil(constraints["shipping.next.zip"])
+        XCTAssertEqual(Schemas(f).get("tree").kind, .list)
+        XCTAssertEqual(FieldKind(rawValue: "future").rawValue, "future")
+    }
+
+    func testPatternCacheStaysBounded() throws {
+        let (f, _) = try make(#"{"p":{"hash":"1","type":"string","pattern":"^a$"}}"#)
+        for index in 0..<4200 {
+            let schema = #"{"p":{"hash":"\#(index)","type":"string","pattern":"^a\#(index)$"}}"#
+            f.setDatafile(json: Self.datafile("r\(index)", schema))
+            XCTAssertTrue(Schemas(f).isValid("p", .string("a\(index)")))
+        }
+        XCTAssertFalse(Schemas(f).isValid("p", .string("b")))
+    }
 }
 
 final class Box<T>: @unchecked Sendable {

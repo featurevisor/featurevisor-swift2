@@ -50,6 +50,7 @@ jobs:
         run: |
           swift build --target Featurevisor
           swift build --target FeaturevisorOpenFeature
+          swift build --target FeaturevisorSchemas
 
       - name: Verify clean package consumers
         run: ./scripts/verify-consumers.sh

@@ -50,6 +50,9 @@ enum Views {
         return .object(inner)
     }
 
+    /// How far past the end of a list a value is placed, filling the gap with `null`.
+    private static let maxPadding = 10_000
+
     /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and `*` name no one place.
     static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue) -> AnyValue {
         guard let step = steps.first else { return value }
@@ -61,6 +64,9 @@ enum Views {
             return .object(copy)
         case .index(let index):
             var list = JSON.array(values) ?? []
+            // An index far beyond the list names no place a form could fill, and padding up to it would
+            // allocate that much, so the values stay as they are.
+            guard index <= list.count + maxPadding else { return values ?? .null }
             while list.count <= index { list.append(.null) }
             list[index] = place(list[index], rest, value)
             return .array(list)
@@ -110,7 +116,7 @@ enum Views {
             }
             // Children in a stable order, since Swift's dictionaries have none.
             if let properties = JSON.object(current["properties"]) {
-                for key in properties.keys.sorted() { visit(properties[key], join(at, key), seen) }
+                for key in JSON.sorted(properties.keys) { visit(properties[key], join(at, key), seen) }
             }
             if let items = current["items"] { visit(items, at + "[]", seen) }
             if let additional = current["additionalProperties"] { visit(additional, join(at, "*"), seen) }

@@ -18,6 +18,8 @@ public final class SchemaHandle: @unchecked Sendable {
     /// A check in code, with its path read once, relative to the handle that runs it.
     private struct Check {
         let key: String
+        /// The path as written, which a `schema_check_error` diagnostic gives.
+        let path: String
         let message: String?
         let kind: CheckKind
         let steps: [Paths.Step]
@@ -45,7 +47,6 @@ public final class SchemaHandle: @unchecked Sendable {
 
     private let store: Store
     private let instanceOptions: SchemasOptions
-    private weak var schemas: Schemas?
     /// The schema's key, such as `signUp`.
     public let key: String
     private let steps: [Paths.Step]
@@ -56,14 +57,13 @@ public final class SchemaHandle: @unchecked Sendable {
     private let view: View?
     private let lock = NSLock()
     private var handles: [String: SchemaHandle] = [:]
-    private var memo: (version: AnyValue?, revision: String, made: [String: Any])?
+    private var memo: (version: AnyValue?, revision: String, context: Int?, made: [String: Any])?
     private var compiled: (version: AnyValue?, validate: Validator, node: AnyValue, lookup: Messages.Lookup)?
 
-    init(store: Store, instanceOptions: SchemasOptions, schemas: Schemas?, key: String, options: HandleOptions?,
+    init(store: Store, instanceOptions: SchemasOptions, key: String, options: HandleOptions?,
          steps: [Paths.Step] = [], formMessages: [String: [IssueCode: SchemaMessage]]? = nil) {
         self.store = store
         self.instanceOptions = instanceOptions
-        self.schemas = schemas
         self.key = key
         self.handleOptions = options
         self.steps = steps
@@ -75,7 +75,6 @@ public final class SchemaHandle: @unchecked Sendable {
     private init(_ parent: SchemaHandle, steps: [Paths.Step], view: View?) {
         store = parent.store
         instanceOptions = parent.instanceOptions
-        schemas = parent.schemas
         key = parent.key
         handleOptions = parent.handleOptions
         formMessages = parent.formMessages
@@ -187,13 +186,17 @@ public final class SchemaHandle: @unchecked Sendable {
 
     private func applyRules(_ value: AnyValue, _ run: Run) -> Located? {
         guard let located = locate(value, run) else {
-            store.reportMissing(key)
+            // A field the schema lacks is not a schema the datafile lacks.
+            if store.entry(key) == nil { store.reportMissing(key) }
             var params: [String: AnyValue] = ["schema": .string(key)]
             if !steps.isEmpty { params["field"] = .string(path) }
             Engine.report(run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])), .schemaNotFound, params)
+            Engine.translate(run)
             return nil
         }
         located.validate(value, run, Position(path: [], lookup: located.lookup))
+        // Last, once mutations have named their issues.
+        Engine.translate(run)
         return located
     }
 
@@ -219,14 +222,14 @@ public final class SchemaHandle: @unchecked Sendable {
             let ownerSteps = Paths.parse(path)
             let parsedReads = reads.map(Paths.parse)
             if steps.isEmpty {
-                checks.append(Check(key: key, message: message, kind: kind, steps: ownerSteps, reads: parsedReads, run: run))
+                checks.append(Check(key: key, path: path, message: message, kind: kind, steps: ownerSteps, reads: parsedReads, run: run))
                 return
             }
             // A field's handle carries the checks at or inside it. One that reads other
             // fields needs the whole input, which only a view from the schema's root holds.
             if (!parsedReads.isEmpty && !inRootView) || ownerSteps.count < steps.count { return }
             guard zip(ownerSteps, steps).allSatisfy({ Self.reaches($0, $1) }) else { return }
-            checks.append(Check(key: key, message: message, kind: kind, steps: Array(ownerSteps.dropFirst(steps.count)), reads: parsedReads, run: run))
+            checks.append(Check(key: key, path: path, message: message, kind: kind, steps: Array(ownerSteps.dropFirst(steps.count)), reads: parsedReads, run: run))
         }
         for source in options.optionSources {
             if let lookup = source.lookup { add(source.key, source.message, .lookup, source.path, source.reads, .lookup(lookup)) }
@@ -250,7 +253,7 @@ public final class SchemaHandle: @unchecked Sendable {
             for (index, item) in (JSON.array(value) ?? []).enumerated() { expand(item, rest, path + [.index(index)], into: &found) }
         case .values:
             let object = JSON.object(value) ?? [:]
-            for key in object.keys.sorted() { expand(object[key], rest, path + [.key(key)], into: &found) }
+            for key in JSON.sorted(object.keys) { expand(object[key], rest, path + [.key(key)], into: &found) }
         case .index(let index):
             if let list = JSON.array(value), index < list.count { expand(list[index], rest, path + [.index(index)], into: &found) }
         case .key(let key):
@@ -284,11 +287,11 @@ public final class SchemaHandle: @unchecked Sendable {
                 switch check.run {
                 case .refine(.sync(let test)):
                     let answer: Bool?
-                    do { answer = try test(target.1, info) } catch { answer = nil }
+                    do { answer = try test(target.1, info) } catch { answer = nil; store.checkFailed(key, check: check.key, path: check.path, error) }
                     if answer != true { slots[slot] = report(run, located, answer == nil ? .refineError : .refine, check, target.0) }
                 case .lookup(.sync(let lookup)):
                     let answer: AnyValue??
-                    do { answer = .some(try lookup(target.1, info)) } catch { answer = nil }
+                    do { answer = .some(try lookup(target.1, info)) } catch { answer = nil; store.checkFailed(key, check: check.key, path: check.path, error) }
                     if let answer {
                         if !Self.found(answer) { slots[slot] = report(run, located, .enum, check, target.0) }
                     } else {
@@ -314,7 +317,7 @@ public final class SchemaHandle: @unchecked Sendable {
             Self.expand(value, check.steps[...], [], into: &targets)
             for target in targets where !Self.blocked(target.0, check, ruleIssues, readIssues) { jobs.append((check, target)) }
         }
-        enum Outcome: Sendable { case passed, failed, error }
+        enum Outcome: Sendable { case passed, failed, error(String) }
         let outcomes = try await withThrowingTaskGroup(of: (Int, Outcome).self) { group -> [Outcome] in
             for (index, job) in jobs.enumerated() {
                 let (check, target) = job
@@ -330,7 +333,7 @@ public final class SchemaHandle: @unchecked Sendable {
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
-                        return (index, .error)
+                        return (index, .error(String(describing: error)))
                     }
                 }
             }
@@ -340,9 +343,17 @@ public final class SchemaHandle: @unchecked Sendable {
         }
         try Task.checkCancellation()
         var issues = ruleIssues
-        for (index, outcome) in outcomes.enumerated() where outcome != .passed {
+        for (index, outcome) in outcomes.enumerated() {
             let (check, target) = jobs[index]
-            let code: IssueCode = outcome == .error ? .refineError : check.kind == .refine ? .refine : .enum
+            let code: IssueCode
+            switch outcome {
+            case .passed: continue
+            case .failed: code = check.kind == .refine ? .refine : .enum
+            case .error(let text):
+                // Said once per schema and check, in the order of the checks, whichever answered first.
+                store.checkFailed(key, check: check.key, path: check.path, CheckFailure(text))
+                code = .refineError
+            }
             issues += report(run, located, code, check, target.0)
         }
         return ValidationResult(value: value, issues: issues)
@@ -385,6 +396,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let params: [String: AnyValue] = check.kind == .refine ? ["refine": .string(check.key)] : ["optionSource": .string(check.key)]
         let reporting = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match)
         Engine.report(reporting, Position(path: path, lookup: lookup), code, params, own: code == .refineError ? nil : check.message)
+        Engine.translate(reporting)
         return reporting.issues
     }
 
@@ -439,24 +451,31 @@ public final class SchemaHandle: @unchecked Sendable {
         }
     }
 
-    /// What a member derives from the node, kept until the datafile changes.
+    /// What a member derives from the node, kept until the datafile changes, or, in a view, the
+    /// instance's context or sticky values do, since a view's mutations' conditions read them.
     private func derive<T>(_ kind: String, otherwise: T, _ make: (AnyValue?, Bool) -> T) -> T {
         guard store.entry(key) != nil else { return otherwise }
         let version = store.version(key)
         let revision = store.api.getRevision()
+        let context = view == nil ? nil : store.contextVersion()
         // Read the stored value first: a missing key cast to an optional type would succeed as nil.
-        if let memo = lock.locked({ memo }), memo.version == version, memo.revision == revision,
+        if let memo = lock.locked({ memo }), memo.version == version, memo.revision == revision, memo.context == context,
            let stored = memo.made[kind], let made = stored as? T {
             return made
         }
         let described = describe(view)
         let made = make(described?.node, described?.required ?? false)
         lock.locked {
-            if memo == nil || memo!.version != version || memo!.revision != revision { memo = (version, revision, [:]) }
+            if memo == nil || memo!.version != version || memo!.revision != revision || memo!.context != context {
+                memo = (version, revision, context, [:])
+            }
             memo!.made[kind] = made
         }
         return made
     }
+
+    /// The schema's key when this handle is the schema itself, whose node a walk meets again by reference.
+    private var top: String? { steps.isEmpty && view == nil ? key : nil }
 
     /// The fields, relative to this handle, that its mutations' and issues' conditions read.
     public var reads: [String] {
@@ -483,17 +502,17 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// An object's fields' constraints by dot path, such as `address.city`, or none for any other value.
     public var fieldConstraints: [String: FieldConstraints] {
-        derive("fieldConstraints", otherwise: [:]) { node, _ in Derived.fieldConstraints(node, store) }
+        derive("fieldConstraints", otherwise: [:]) { node, _ in Derived.fieldConstraints(node, store, top: top) }
     }
 
     /// The choices the field allows, in the order its rules list them, empty when it lists none.
     public var options: [SchemaOption] {
-        derive("options", otherwise: []) { node, _ in Derived.options(node, store) }
+        derive("options", otherwise: []) { node, _ in Derived.options(node, store, top: top) }
     }
 
     /// An object's fields' choices by dot path, for the fields that list some.
     public var fieldOptions: [String: [SchemaOption]] {
-        derive("fieldOptions", otherwise: [:]) { node, _ in Derived.fieldOptions(node, store) }
+        derive("fieldOptions", otherwise: [:]) { node, _ in Derived.fieldOptions(node, store, top: top) }
     }
 
     /// The schema's own choice for a value, or nil.
@@ -503,7 +522,7 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// What the rules make the field, for choosing an input, or nil for a `oneOf` of shapes.
     public var kind: FieldKind? {
-        derive("kind", otherwise: nil) { node, _ in Derived.kind(node, store) }
+        derive("kind", otherwise: nil) { node, _ in Derived.kind(node, store, top: top) }
     }
 
     // MARK: Option sources
@@ -562,11 +581,12 @@ public final class SchemaHandle: @unchecked Sendable {
         let store = self.store
         let key = self.key
         let version = VersionBox(store.version(key))
-        return schemas?.listen {
+        // The store is the handle's own, so this works for as long as the handle lives.
+        return store.listen {
             let next = store.version(key)
             guard !version.update(next) else { return }
             listener()
-        } ?? {}
+        }
     }
 
     private final class VersionBox: @unchecked Sendable {
@@ -581,6 +601,12 @@ public final class SchemaHandle: @unchecked Sendable {
             }
         }
     }
+}
+
+/// What a check threw, as text, since the task that ran it cannot hand the error itself on.
+private struct CheckFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
 }
 
 /// An option source answered in a way the package cannot read, such as a search result without a `value`.
