@@ -32,7 +32,7 @@ final class ConditionsValueFromConformanceTests: XCTestCase {
         XCTAssertEqual(fixture.version, 1)
         XCTAssertEqual(
             Dictionary(grouping: fixture.cases, by: \.group).mapValues(\.count),
-            ["unsupported": 11, "attribute": 46, "variable": 9, "feature": 9, "known": 5]
+            ["unsupported": 11, "attribute": 46, "variable": 10, "feature": 9, "known": 5]
         )
 
         for testCase in fixture.cases {
