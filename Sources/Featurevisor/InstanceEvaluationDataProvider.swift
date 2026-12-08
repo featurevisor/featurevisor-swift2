@@ -19,8 +19,9 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private var entityCacheEnabled = true
     private var regexCache: [String: NSRegularExpression] = [:]
     /// A package's conditions found to hold a construct this SDK or its readers do not know, by
-    /// the conditions and the readers' names, so each is reported once for this datafile. Only
-    /// those are kept, and never let go, so none is reported again while the datafile stays.
+    /// the entry, the conditions and the readers' names, so each is reported once for this
+    /// datafile under its own entry. Only those are kept, and never let go, so none is reported
+    /// again while the datafile stays.
     private var unsupportedPackageConditions: Set<UnsupportedPackageConditions> = []
     private let lock = FeaturevisorLock()
 
@@ -214,7 +215,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     }
 
     /// Reports a package's conditions holding a construct this SDK or the package's readers do
-    /// not know, once for each conditions and set of reader names while this datafile stays.
+    /// not know, once for each entry, conditions and set of reader names while this datafile stays.
     func reportUnsupportedPackageConditions(
         _ conditions: AnyValue,
         readers: [String: ConditionReader],
@@ -222,7 +223,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         type: String,
         key: String?
     ) {
-        let found = UnsupportedPackageConditions(conditions: conditions, readers: readers.keys.sorted())
+        let found = UnsupportedPackageConditions(type: type, key: key, conditions: conditions, readers: readers.keys.sorted())
         guard lock.withLock({ unsupportedPackageConditions.insert(found).inserted }) else { return }
         reportDiagnostic(unsupportedConditionDiagnostic(
             entityType: type,
@@ -267,6 +268,8 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
 }
 
 private struct UnsupportedPackageConditions: Hashable {
+    let type: String
+    let key: String?
     let conditions: AnyValue
     let readers: [String]
 }

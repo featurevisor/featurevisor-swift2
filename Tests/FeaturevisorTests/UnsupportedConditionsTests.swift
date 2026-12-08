@@ -238,6 +238,17 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).count, 2)
     }
 
+    func testEachPackageEntryReportsUnderItsOwnKey() throws {
+        let (api, diagnostics) = try package()
+        let conditions = try json(#"{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}"#)
+        for _ in 0..<2 {
+            for key in ["signUp", "checkout"] {
+                XCTAssertFalse(api.matchConditions(conditions, options: MatchConditionsOptions(type: "schema", key: key)))
+            }
+        }
+        XCTAssertEqual(unsupported(diagnostics).map { $0.details["entityKey"] }, [.string("signUp"), .string("checkout")])
+    }
+
     func testAPackageNeverForgetsWhatItReported() throws {
         let (api, diagnostics) = try package()
         let readers = MatchConditionsOptions(readers: ["input": { _ in .string("a") }])
