@@ -77,6 +77,10 @@ final class ModuleConditionsTests: XCTestCase {
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"nothing","operator":"equals"}"#), options: readers))
         XCTAssertTrue(api.matchConditions(try json(#"{"input":"nothing","operator":"notEquals"}"#), options: readers))
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"nothing","operator":"equals","valueFrom":{"input":"missing"}}"#), options: readers))
+        // A list compared with nothing neither includes it nor leaves it out.
+        value.mutate { $0["tags"] = .array([.string("a"), .null]) }
+        XCTAssertFalse(api.matchConditions(try json(#"{"input":"tags","operator":"includes"}"#), options: readers))
+        XCTAssertFalse(api.matchConditions(try json(#"{"input":"tags","operator":"notIncludes"}"#), options: readers))
     }
 
     func testFeatureLeavesReachModulesAsDependenciesOfThePackagesEntry() throws {
