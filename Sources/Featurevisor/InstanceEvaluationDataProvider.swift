@@ -184,6 +184,11 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         )
     }
 
+    /// One comparison, as `allConditionsAreMatched` answers it, without a condition built for it.
+    func predicateIsMatched(_ predicate: ConditionPredicate, context: Context) -> Bool {
+        comparisonIsMatched(predicate, context: context, reportDiagnostic: reportDiagnostic, getRegex: getRegex)
+    }
+
     func valueIsMatched(
         _ value: AnyValue?,
         operator op: String,

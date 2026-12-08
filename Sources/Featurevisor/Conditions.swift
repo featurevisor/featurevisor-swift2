@@ -365,6 +365,31 @@ private func hasExplicitTimezone(_ value: String) -> Bool {
     ) != nil
 }
 
+/// One comparison against a context. One that cannot be answered, such as with an invalid
+/// pattern, reports `condition_match_error` and does not match.
+func comparisonIsMatched(
+    _ predicate: ConditionPredicate,
+    context: Context,
+    reportDiagnostic: FeaturevisorDiagnosticHandler?,
+    getRegex: FeaturevisorRegexProvider
+) -> Bool {
+    do {
+        return try conditionIsMatchedThrowing(predicate, context: context, getRegex: getRegex)
+    } catch {
+        reportDiagnostic?(FeaturevisorDiagnostic(
+            level: .warn,
+            code: "condition_match_error",
+            message: error.localizedDescription,
+            originalError: String(describing: error),
+            details: [
+                "condition": .string(String(describing: predicate)),
+                "context": .object(context),
+            ]
+        ))
+        return false
+    }
+}
+
 func _allConditionsAreMatched(
     _ condition: Condition,
     context: Context,
@@ -377,21 +402,7 @@ func _allConditionsAreMatched(
     case .null, .invalid, .feature, .variable, .invalidToken, .unsupported:
         return false
     case .predicate(let predicate):
-        do {
-            return try conditionIsMatchedThrowing(predicate, context: context, getRegex: getRegex)
-        } catch {
-            reportDiagnostic?(FeaturevisorDiagnostic(
-                level: .warn,
-                code: "condition_match_error",
-                message: error.localizedDescription,
-                originalError: String(describing: error),
-                details: [
-                    "condition": .string(String(describing: predicate)),
-                    "context": .object(context),
-                ]
-            ))
-            return false
-        }
+        return comparisonIsMatched(predicate, context: context, reportDiagnostic: reportDiagnostic, getRegex: getRegex)
     case .and(let list):
         return !list.isEmpty && list.allSatisfy {
             _allConditionsAreMatched($0, context: context, reportDiagnostic: reportDiagnostic, getRegex: getRegex)

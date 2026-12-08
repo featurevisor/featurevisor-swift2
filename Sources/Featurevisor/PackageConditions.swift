@@ -12,8 +12,6 @@ func packageConditionsAreMatched(
     options: EvaluateOptions,
     readers: [String: ConditionReader]
 ) throws -> Bool {
-    var options = options
-    options.readers = readers
     do { return try packageConditionsMatch(conditions, options: options, readers: readers) }
     catch is InvalidSelector { return false }
 }
@@ -74,36 +72,37 @@ private func packageConditionsMatchParsed(
         guard !items.isEmpty else { return false }
         for item in items where try !packageConditionsMatchParsed(item, options: options, readers: readers) { return false }
         return true
-    case .object(let leaf):
-        if leaf["attribute"] != nil || leaf["variable"] != nil || leaf["feature"] != nil {
-            switch packageComparison(leaf, readers: readers) {
-            case .condition(let condition)?:
+    case .object(let object):
+        let leaf = PackageLeaf(object)
+        if leaf.kind.contains(.attribute) { return try attributeLeafIsMatched(leaf, options: options, readers: readers) }
+        if leaf.kind.contains(.variable) || leaf.kind.contains(.feature) {
+            guard let condition = typedLeaf(leaf, readers: readers) else { return false }
+            switch condition {
+            case .condition(let condition):
                 return try matchCondition(condition, options: options)
-            case .reads(let left, let op, let other)?:
-                return try readIsMatched(try readConditionSide(left, options: options), operator: op, valueFrom: other, options: options)
-            case nil:
-                return false
+            case .reads(let left, let op, let name, let path):
+                return try readerIsMatched(try readConditionSide(left, options: options), operator: op, reader: name, path: path, readers: readers)
             }
         }
-        if case .array(let items)? = leaf["and"] {
-            guard !items.isEmpty else { return false }
-            for item in items where try !packageConditionsMatchParsed(item, options: options, readers: readers) { return false }
-            return true
-        }
-        if case .array(let items)? = leaf["or"] {
-            for item in items where try packageConditionsMatchParsed(item, options: options, readers: readers) { return true }
-            return false
-        }
-        if case .array(let items)? = leaf["not"] {
+        if !leaf.kind.isDisjoint(with: .groups) {
+            guard let items = leaf.items else { return false }
+            if leaf.kind.contains(.and) {
+                guard !items.isEmpty else { return false }
+                for item in items where try !packageConditionsMatchParsed(item, options: options, readers: readers) { return false }
+                return true
+            }
+            if leaf.kind.contains(.or) {
+                for item in items where try packageConditionsMatchParsed(item, options: options, readers: readers) { return true }
+                return false
+            }
             guard !items.isEmpty else { return false }
             for item in items where try !packageConditionsMatchParsed(item, options: options, readers: readers) { return true }
             return false
         }
         // A leaf only a package knows, such as `input`, is read through the package's reader. The
-        // unknown check leaves one reader's key per leaf, so walking the few readers finds it
-        // with fewer lookups than walking the leaf's keys.
-        if let kind = readers.keys.first(where: { leaf[$0] != nil }) {
-            return try readerLeafIsMatched(leaf, kind: kind, readers: readers, options: options)
+        // unknown check leaves its reader's key as the one key a reader's comparison does not take.
+        if let kind = leaf.outsideKey, let reader = readers[kind] {
+            return try readerLeafIsMatched(leaf, reader: reader, readers: readers, options: options)
         }
         return false
     default:
@@ -111,26 +110,154 @@ private func packageConditionsMatchParsed(
     }
 }
 
+/// One object of a package's conditions, read in one pass over its keys, so no key is looked up.
+/// The unknown check has passed it, so each key is one its kind takes, or its reader's own. Text
+/// fields keep their text, nil when they hold something else, and `kind` says which are there.
+/// Noncopyable, since Swift copied the whole struct, retaining every field, each time one was
+/// built and read.
+private struct PackageLeaf: ~Copyable {
+    /// The groups and kinds its keys name.
+    var kind: KeyRole = []
+    var attribute: String?
+    var variable: String?
+    var feature: String?
+    var `operator`: String?
+    var regexFlags: String?
+    var variation: String?
+    var enabled: Bool?
+    /// Absent differs from null.
+    var value: AnyValue?
+    var valueFrom: [String: AnyValue]?
+    var path: AnyValue?
+    /// A group's items.
+    var items: [AnyValue]?
+    /// The key a reader's comparison does not take, its reader's own, with its text.
+    var outsideKey: String?
+    var outsideText: String?
+
+    init(_ object: [String: AnyValue]) {
+        var kind: KeyRole = []
+        var attribute: String?, variable: String?, feature: String?, op: String?, regexFlags: String?
+        var variation: String?, enabled: Bool?, value: AnyValue?, valueFrom: [String: AnyValue]?
+        var path: AnyValue?, items: [AnyValue]?, outsideKey: String?, outsideText: String?
+        for (key, field) in object {
+            let role = keyRole(key)
+            if !role.contains(.inReader) {
+                outsideKey = key
+                outsideText = field.text
+            }
+            if role.contains(.attribute) {
+                kind.insert(.attribute)
+                attribute = field.text
+            } else if role.contains(.operator) {
+                op = field.text
+            } else if role.contains(.value) {
+                value = field
+            } else if role.contains(.variable) {
+                kind.insert(.variable)
+                variable = field.text
+            } else if role.contains(.feature) {
+                kind.insert(.feature)
+                feature = field.text
+            } else if role.contains(.valueFrom) {
+                if case .object(let from) = field { valueFrom = from }
+            } else if role.contains(.regexFlags) {
+                regexFlags = field.text
+            } else if role.contains(.path) {
+                path = field
+            } else if role.contains(.enabled) {
+                if case .bool(let flag) = field { enabled = flag }
+            } else if role.contains(.variation) {
+                variation = field.text
+            } else if !role.isDisjoint(with: .groups) {
+                kind.formUnion(role)
+                if case .array(let list) = field { items = list }
+            }
+        }
+        self.kind = kind
+        self.attribute = attribute
+        self.variable = variable
+        self.feature = feature
+        self.operator = op
+        self.regexFlags = regexFlags
+        self.variation = variation
+        self.enabled = enabled
+        self.value = value
+        self.valueFrom = valueFrom
+        self.path = path
+        self.items = items
+        self.outsideKey = outsideKey
+        self.outsideText = outsideText
+    }
+}
+
+private extension AnyValue {
+    /// The value's text, or nil when it is not text.
+    var text: String? {
+        if case .string(let text) = self { return text }
+        return nil
+    }
+}
+
+/// An attribute compared with a value, or with what `valueFrom` reads: another attribute, a
+/// variable or one of the package's readers. The comparison is answered as a datafile's is,
+/// without building a condition for it.
+private func attributeLeafIsMatched(
+    _ leaf: borrowing PackageLeaf,
+    options: EvaluateOptions,
+    readers: [String: ConditionReader]
+) throws -> Bool {
+    var valueFrom: ConditionSource?
+    if let from = leaf.valueFrom {
+        switch conditionRead(from, readers: readers) {
+        case .source(.attribute(let attribute))?: valueFrom = .attribute(attribute)
+        case .source(let read)?:
+            guard let attribute = leaf.attribute, let op = leaf.operator else { return false }
+            return try readIsMatched(resolvePath(options.dependencies.context, attribute), operator: op, valueFrom: read, options: options)
+        case .reader(let name, let path)?:
+            guard let attribute = leaf.attribute, let op = leaf.operator else { return false }
+            return try readerIsMatched(resolvePath(options.dependencies.context, attribute), operator: op, reader: name, path: path, readers: readers)
+        case nil: return false
+        }
+    }
+    guard let attribute = leaf.attribute, let op = leaf.operator else { return false }
+    return options.dependencies.evaluationData.predicateIsMatched(
+        ConditionPredicate(attribute: attribute, operator: op, value: leaf.value, regexFlags: leaf.regexFlags, valueFrom: valueFrom),
+        context: options.dependencies.context
+    )
+}
+
+/// What one side of a comparison reads, compared with what one of the package's readers answers.
+/// Nothing on the other side is read when this side is missing, since nothing can match.
+private func readerIsMatched(
+    _ value: AnyValue?,
+    operator op: String,
+    reader name: String,
+    path: String,
+    readers: [String: ConditionReader]
+) throws -> Bool {
+    try readsAreMatched(value, value == nil ? nil : readers[name]?(path), operator: op)
+}
+
 private func readerLeafIsMatched(
-    _ leaf: [String: AnyValue],
-    kind: String,
+    _ leaf: borrowing PackageLeaf,
+    reader: ConditionReader,
     readers: [String: ConditionReader],
     options: EvaluateOptions
 ) throws -> Bool {
-    guard case .string(let op)? = leaf["operator"], case .string(let path)? = leaf[kind],
-          let reader = readers[kind] else { return false }
-    var regexFlags: String?
-    if case .string(let flags)? = leaf["regexFlags"] { regexFlags = flags }
+    guard let op = leaf.operator, let path = leaf.outsideText else { return false }
+    let regexFlags = leaf.regexFlags
     let actual = reader(path)
     // `value` is always a value. `valueFrom` reads the other side, such as another input.
-    guard case .object(let from)? = leaf["valueFrom"] else {
-        return try readerValueIsMatched(actual, operator: op, expected: leaf["value"], regexFlags: regexFlags, options: options)
+    guard let from = leaf.valueFrom else {
+        return try readerValueIsMatched(actual, operator: op, expected: leaf.value, regexFlags: regexFlags, options: options)
     }
     guard let read = conditionRead(from, readers: readers) else { return false }
     guard case .reader(let other, let otherPath) = read else {
         // An attribute, a variable or a feature's variable is read as any comparison reads them,
         // with the safe rule for a missing side.
-        return try readIsMatched(actual, operator: op, valueFrom: read, options: options)
+        guard case .source(let source) = read else { return false }
+        return try readIsMatched(actual, operator: op, valueFrom: source, options: options)
     }
     // Two of a package's reads keep the answers they have had since 4.14. A pattern read from
     // a value is one nobody reviewed, so it never runs.
@@ -159,77 +286,91 @@ private func readerValueIsMatched(
     )
 }
 
-/// An attribute, variable or feature leaf of a package's conditions.
+/// A variable or feature leaf of a package's conditions.
 private enum PackageComparison {
     /// A comparison the instance's engine answers, as it would in a datafile.
     case condition(Condition)
-    /// An attribute or a variable compared with what one of the package's readers answers.
-    case reads(ConditionRead, operator: String, other: ConditionRead)
+    /// A variable compared with what one of the package's readers answers.
+    case reads(ConditionRead, operator: String, reader: String, path: String)
 }
 
-/// A comparison built from a leaf the unknown check has passed, or nil for one written wrongly.
-private func packageComparison(_ leaf: [String: AnyValue], readers: [String: ConditionReader]) -> PackageComparison? {
-    var regexFlags: String?
-    if case .string(let flags)? = leaf["regexFlags"] { regexFlags = flags }
-    // What `valueFrom` reads: a source a datafile could name, or else one of the readers.
-    var valueFrom: ConditionSource?
-    var reader: ConditionRead?
-    if case .object(let from)? = leaf["valueFrom"] {
-        switch conditionRead(from, readers: readers) {
-        case .attribute(let attribute)?: valueFrom = .attribute(attribute)
-        case .variable(let feature, let variable, let path)?: valueFrom = .variable(feature: feature, variable: variable, path: path)
-        case let read?: reader = read
-        case nil: return nil
+/// A variable or feature comparison built from a leaf the unknown check has passed, or nil for
+/// one written wrongly.
+private func typedLeaf(_ leaf: borrowing PackageLeaf, readers: [String: ConditionReader]) -> PackageComparison? {
+    if leaf.kind.contains(.variable) {
+        // What `valueFrom` reads: a source a datafile could name, or else one of the readers.
+        var valueFrom: ConditionSource?
+        var reader: (name: String, path: String)?
+        if let from = leaf.valueFrom {
+            switch conditionRead(from, readers: readers) {
+            case .source(.attribute(let attribute))?: valueFrom = .attribute(attribute)
+            case .source(.variable(let feature, let variable, let path))?: valueFrom = .variable(feature: feature, variable: variable, path: path)
+            case .reader(let name, let path)?: reader = (name, path)
+            case nil: return nil
+            }
         }
-    }
-    if leaf["attribute"] != nil {
-        guard case .string(let attribute)? = leaf["attribute"], case .string(let op)? = leaf["operator"] else { return nil }
-        if let reader { return .reads(.attribute(attribute), operator: op, other: reader) }
-        return .condition(.predicate(ConditionPredicate(
-            attribute: attribute, operator: op, value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
-        )))
-    }
-    if leaf["variable"] != nil {
-        guard case .string(let variable)? = leaf["variable"], case .string(let op)? = leaf["operator"] else { return nil }
+        guard let variable = leaf.variable, let op = leaf.operator else { return nil }
         var feature: FeatureKey?
-        if let value = leaf["feature"] {
-            guard case .string(let key) = value else { return nil }
+        if leaf.kind.contains(.feature) {
+            guard let key = leaf.feature else { return nil }
             feature = key
         }
         var path: [VariableConditionPathPart]?
-        if let value = leaf["path"] {
+        if let value = leaf.path {
             guard let parts = pathParts(value) else { return nil }
             path = parts
         }
-        if let reader { return .reads(.variable(feature: feature, variable: variable, path: path), operator: op, other: reader) }
+        if let reader {
+            return .reads(.variable(feature: feature, variable: variable, path: path), operator: op, reader: reader.name, path: reader.path)
+        }
         return .condition(.variable(VariableCondition(
             feature: feature, variable: variable, path: path, operator: op,
-            value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
+            value: leaf.value, regexFlags: leaf.regexFlags, valueFrom: valueFrom
         )))
     }
-    guard case .string(let feature)? = leaf["feature"] else { return nil }
-    var enabled: Bool?
-    if case .bool(let flag)? = leaf["enabled"] { enabled = flag }
-    var variation: VariationValue?
-    if case .string(let value)? = leaf["variation"] { variation = value }
-    return .condition(.feature(FeatureCondition(feature: feature, enabled: enabled, variation: variation)))
+    guard let feature = leaf.feature else { return nil }
+    return .condition(.feature(FeatureCondition(feature: feature, enabled: leaf.enabled, variation: leaf.variation)))
 }
 
-/// What a `valueFrom` the unknown check has passed reads, or nil for one written wrongly.
-private func conditionRead(_ from: [String: AnyValue], readers: [String: ConditionReader]) -> ConditionRead? {
-    var path: [VariableConditionPathPart]?
-    if let value = from["path"] {
-        guard let parts = pathParts(value) else { return nil }
-        path = parts
+/// What a `valueFrom` reads: a source a datafile could name, or one of the package's readers.
+private enum PackageRead {
+    case source(ConditionRead)
+    case reader(String, path: String)
+}
+
+/// What a `valueFrom` the unknown check has passed reads, or nil for one written wrongly. The
+/// check leaves `{ attribute }`, `{ variable, path? }`, `{ feature, variable, path? }` or one
+/// reader's key, so one pass over the keys tells them apart, and only a reader is looked up.
+private func conditionRead(_ from: [String: AnyValue], readers: [String: ConditionReader]) -> PackageRead? {
+    var attribute: String?, variable: String?, feature: AnyValue?, path: AnyValue?
+    var reader: (name: String, value: AnyValue)?
+    for (key, value) in from {
+        let role = keyRole(key)
+        if role.contains(.attribute) {
+            if case .string(let text) = value { attribute = text }
+        } else if role.contains(.variable) {
+            if case .string(let text) = value { variable = text }
+        } else if role.contains(.feature) {
+            feature = value
+        } else if role.contains(.path) {
+            path = value
+        } else {
+            reader = (key, value)
+        }
     }
-    if case .string(let feature)? = from["feature"] {
-        guard case .string(let variable)? = from["variable"] else { return nil }
-        return .variable(feature: feature, variable: variable, path: path)
+    var parts: [VariableConditionPathPart]?
+    if let path {
+        guard let compiled = pathParts(path) else { return nil }
+        parts = compiled
     }
-    if case .string(let attribute)? = from["attribute"] { return .attribute(attribute) }
-    if case .string(let variable)? = from["variable"] { return .variable(feature: nil, variable: variable, path: path) }
-    for (name, value) in from where readers[name] != nil {
-        if case .string(let readerPath) = value { return .reader(name, path: readerPath) }
+    if case .string(let feature)? = feature {
+        guard let variable else { return nil }
+        return .source(.variable(feature: feature, variable: variable, path: parts))
+    }
+    if let attribute { return .source(.attribute(attribute)) }
+    if let variable { return .source(.variable(feature: nil, variable: variable, path: parts)) }
+    if let reader, readers[reader.name] != nil, case .string(let readerPath) = reader.value {
+        return .reader(reader.name, path: readerPath)
     }
     return nil
 }
@@ -274,12 +415,18 @@ private func readerNames(_ readers: [String: ConditionReader]) -> String {
     readers.count < 2 ? readers.keys.first ?? "" : readers.keys.sorted().joined(separator: "\u{0}")
 }
 
+/// The first character of text that is not whitespace or a line break. Printable ASCII, which
+/// conditions and segment keys start with, is neither, so only other text asks `CharacterSet`.
+private func firstVisibleScalar(_ text: String) -> Unicode.Scalar? {
+    if let byte = text.utf8.first, byte > 0x20, byte < 0x80 { return Unicode.Scalar(byte) }
+    return text.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) })
+}
+
 /// Conditions written as JSON text, as Core writes them by default, parsed and checked once.
 /// Only text that starts like JSON is parsed, so a bare segment key stays a key. Letting the
 /// texts go at the bound only costs checking them again: what was reported stays reported.
 private func parsedConditions(_ text: String, readers: [String: ConditionReader]) -> ParsedConditions {
-    guard let first = text.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }),
-          first == "{" || first == "[" || first == "\"" else { return .notJSON }
+    guard let first = firstVisibleScalar(text), first == "{" || first == "[" || first == "\"" else { return .notJSON }
     let names = readerNames(readers)
     if let (parsed, checked) = parsedConditionsLock.withLock({ parsedConditionsCache[text].map { ($0, $0.checked[names]) } }) {
         if let checked { return .parsed(parsed.conditions, checked.isEmpty ? nil : checked) }

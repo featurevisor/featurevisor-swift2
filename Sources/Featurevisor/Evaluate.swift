@@ -93,9 +93,6 @@ public struct EvaluateOptions: Sendable {
     /// The package's entry, such as type `schema` and key `signUp`, when `type` is
     /// `.entry`, so a module's `beforeEvaluation` knows what is evaluated.
     public var entry: DependencyEntry?
-    /// A package's readers, such as `input`, while its own conditions are matched. Feature and
-    /// variable leaves are evaluated as themselves, never with them.
-    var readers: [String: ConditionReader]?
 
     init(type: EvaluationType, featureKey: FeatureKey = "", variableKey: VariableKey? = nil, globalVariable: Bool = false, dependencies: EvaluateDependencies, dependencyOf: DependencyOf? = nil, entry: DependencyEntry? = nil) {
         self.entry = entry
@@ -781,12 +778,11 @@ private func readVariable(
     return try variableValueAtPath(value, path)
 }
 
-/// Where one side of a comparison is read: a source a datafile names, or what a package's
-/// reader, such as `input`, answers for a path, which only a package's own conditions read.
+/// Where one side of a comparison is read: a source a datafile names. A package's own
+/// conditions also read what its readers, such as `input`, answer, which they read themselves.
 enum ConditionRead {
     case attribute(String)
     case variable(feature: FeatureKey?, variable: VariableKey, path: [VariableConditionPathPart]?)
-    case reader(String, path: String)
 
     init(_ source: ConditionSource) {
         switch source {
@@ -796,17 +792,15 @@ enum ConditionRead {
     }
 }
 
-/// What one side of a comparison reads: an attribute from the context, what a package's reader
-/// answers, or a global or feature's variable through the dependency session with its compiled
-/// path. Nil is missing: an absent attribute, a variable with no value or a path that finds nothing.
+/// What one side of a comparison reads: an attribute from the context, or a global or feature's
+/// variable through the dependency session with its compiled path. Nil is missing: an absent
+/// attribute, a variable with no value or a path that finds nothing.
 func readConditionSide(_ read: ConditionRead, options: EvaluateOptions) throws -> AnyValue? {
     switch read {
     case .attribute(let attribute):
         return resolvePath(options.dependencies.context, attribute)
     case .variable(let feature, let variable, let path):
         return try readVariable(feature: feature, variable: variable, path: path, options: options)
-    case .reader(let name, let path):
-        return options.readers?[name]?(path)
     }
 }
 
