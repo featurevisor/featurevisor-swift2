@@ -49,6 +49,11 @@ func createDatafileDependencyIndex(
         index.owners[DatafileDependencyOwner(kind: target, key: dependent), default: []]
             .insert(DatafileDependencyOwner(kind: source, key: key))
     }
+    // What a comparison reads through `valueFrom` is a dependency too.
+    func read(_ source: ConditionSource?, _ target: Int, _ dependent: String) {
+        guard case .variable(let feature, let variable, _)? = source else { return }
+        edge(feature == nil ? 1 : 0, feature ?? variable, target, dependent)
+    }
     func visit(_ condition: Condition?, _ target: Int, _ dependent: String) {
         guard let condition else { return }
         switch condition {
@@ -56,8 +61,11 @@ func createDatafileDependencyIndex(
             if isStringifiedCondition(key) {
                 visit(parse(key), target, dependent)
             } else { edge(2, key, target, dependent) }
+        case .predicate(let value): read(value.valueFrom, target, dependent)
         case .feature(let value): edge(0, value.feature, target, dependent)
-        case .variable(let value): edge(value.feature == nil ? 1 : 0, value.feature ?? value.variable, target, dependent)
+        case .variable(let value):
+            edge(value.feature == nil ? 1 : 0, value.feature ?? value.variable, target, dependent)
+            read(value.valueFrom, target, dependent)
         case .and(let values), .or(let values), .not(let values), .list(let values):
             for value in values { visit(value, target, dependent) }
         default: break
