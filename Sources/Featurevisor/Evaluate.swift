@@ -768,7 +768,9 @@ private func variableConditionIsMatched(_ required: VariableCondition, options: 
             )
 }
 
-private struct InvalidSelector: Error {}
+/// Conditions that fail closed, a parse failure or a construct this SDK does not know, which `not`
+/// and segment references cannot turn into a match.
+struct InvalidSelector: Error {}
 
 private func attributeOnlyCondition(_ condition: Condition) -> Bool {
     switch condition {
@@ -791,7 +793,7 @@ func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> 
     switch condition {
     case .all: return true
     case .null: return false
-    case .invalid: throw InvalidSelector()
+    case .invalid, .unsupported: throw InvalidSelector()
     case .predicate:
         return options.dependencies.evaluationData.allConditionsAreMatched(condition, context: options.dependencies.context)
     case .invalidToken(let key):

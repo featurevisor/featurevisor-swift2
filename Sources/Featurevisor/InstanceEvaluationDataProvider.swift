@@ -3,6 +3,7 @@ import Foundation
 final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private let schemaVersion: String
     private let revision: String
+    private let featurevisorVersion: String?
     private let segments: [SegmentKey: Segment]
     private let features: [FeatureKey: Feature]
     private let variables: [VariableKey: GlobalVariable]
@@ -15,6 +16,10 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private var normalizedVariables: [VariableKey: GlobalVariable] = [:]
     private var entityCacheEnabled = true
     private var regexCache: [String: NSRegularExpression] = [:]
+    /// A package's conditions found to hold a construct this SDK or its readers do not know, by
+    /// the conditions and the readers' names, so each is reported once for this datafile. Only
+    /// those are kept, and never let go, so none is reported again while the datafile stays.
+    private var unsupportedPackageConditions: Set<UnsupportedPackageConditions> = []
     private let lock = FeaturevisorLock()
 
     /// `derivesDependencyIndex` false skips what deriving a dependency index from `previous`
@@ -22,6 +27,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     init(datafile: DatafileContent, reportDiagnostic: @escaping FeaturevisorDiagnosticHandler, previous: InstanceEvaluationDataProvider? = nil, incoming: DatafileContent? = nil, replace: Bool = false, derivesDependencyIndex: Bool = true) {
         self.schemaVersion = datafile.schemaVersion
         self.revision = datafile.revision
+        self.featurevisorVersion = datafile.featurevisorVersion
         self.segments = datafile.segments
         self.features = datafile.features
         self.variables = datafile.variables ?? [:]
@@ -68,7 +74,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         let result = lock.withLock { () -> Feature? in
             if let cached = normalizedFeatures[key] { return cached }
             guard let value = features[key] else { return nil }
-            var normalizer = EntityNormalizer(entityType: "feature", entityKey: key)
+            var normalizer = EntityNormalizer(entityType: "feature", entityKey: key, featurevisorVersion: featurevisorVersion)
             let result = normalizer.feature(value)
             if entityCacheEnabled { normalizedFeatures[key] = result }
             errors = normalizer.errors
@@ -83,7 +89,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         let result = lock.withLock { () -> GlobalVariable? in
             if let cached = normalizedVariables[key] { return cached }
             guard let value = variables[key] else { return nil }
-            var normalizer = EntityNormalizer(entityType: "variable", entityKey: key)
+            var normalizer = EntityNormalizer(entityType: "variable", entityKey: key, featurevisorVersion: featurevisorVersion)
             let result = normalizer.variable(value)
             if entityCacheEnabled { normalizedVariables[key] = result }
             errors = normalizer.errors
@@ -139,7 +145,7 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         let result = lock.withLock { () -> Segment? in
             if let cached = parsedSegments[key] { return cached }
             guard let value = segments[key] else { return nil }
-            var normalizer = EntityNormalizer(entityType: "segment", entityKey: key)
+            var normalizer = EntityNormalizer(entityType: "segment", entityKey: key, featurevisorVersion: featurevisorVersion)
             let result = normalizer.segment(value)
             if entityCacheEnabled { parsedSegments[key] = result }
             errors = normalizer.errors
@@ -199,6 +205,25 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         }
     }
 
+    /// Reports a package's conditions holding a construct this SDK or the package's readers do
+    /// not know, once for each conditions and set of reader names while this datafile stays.
+    func reportUnsupportedPackageConditions(
+        _ conditions: AnyValue,
+        readers: [String: ConditionReader],
+        construct: String,
+        type: String,
+        key: String?
+    ) {
+        let found = UnsupportedPackageConditions(conditions: conditions, readers: readers.keys.sorted())
+        guard lock.withLock({ unsupportedPackageConditions.insert(found).inserted }) else { return }
+        reportDiagnostic(unsupportedConditionDiagnostic(
+            entityType: type,
+            entityKey: key,
+            construct: construct,
+            featurevisorVersion: featurevisorVersion
+        ))
+    }
+
     func getCachedRegexCount() -> Int {
         lock.withLock { regexCache.count }
     }
@@ -231,4 +256,9 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         return nil
     }
 
+}
+
+private struct UnsupportedPackageConditions: Hashable {
+    let conditions: AnyValue
+    let readers: [String]
 }

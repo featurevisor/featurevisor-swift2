@@ -63,6 +63,8 @@ final class ModuleConditionsTests: XCTestCase {
         // A pattern read from a value never runs, nor a source no reader answers.
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"confirm","operator":"matches","valueFrom":{"input":"password"}}"#), options: readers))
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"confirm","operator":"equals","valueFrom":{"attribute":"country"}}"#), options: readers))
+        // Nor under `not`, since this SDK does not know the source.
+        XCTAssertFalse(api.matchConditions(try json(#"{"not":[{"input":"confirm","operator":"equals","valueFrom":{"session":"country"}}]}"#), options: readers))
         // Without a reader for its kind, a leaf does not match.
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"accountType","operator":"equals","value":"business"}"#)))
         // Absent differs from null.

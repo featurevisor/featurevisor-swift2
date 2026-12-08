@@ -12,9 +12,13 @@ public indirect enum Condition: Codable, Equatable, Sendable {
     case or([Condition])
     case not([Condition])
     case list([Condition])
+    /// An object written for a newer release, kept as it was written: a comparison of a kind, with
+    /// a key, an operator or a `valueFrom` source this SDK does not know. Its whole conditions
+    /// block does not match, even under `not`, and reports `condition_unsupported`.
+    case unsupported(AnyValue)
 
     private enum CodingKeys: String, CodingKey {
-        case and, or, not, variable
+        case and, or, not
     }
 
     public init(from decoder: Decoder) throws {
@@ -30,34 +34,29 @@ public indirect enum Condition: Codable, Equatable, Sendable {
             return
         }
 
-        if let keyed = try? decoder.container(keyedBy: CodingKeys.self), keyed.contains(.variable) {
-            self = .variable(try container.decode(VariableCondition.self))
-            return
-        }
-        if let value = try? container.decode(FeatureCondition.self) {
-            self = .feature(value)
-            return
-        }
-        if let predicate = try? container.decode(ConditionPredicate.self) {
-            self = .predicate(predicate)
+        if let fields = try? decoder.container(keyedBy: ConditionKey.self) {
+            // Every key is looked at, so nothing a newer release writes is dropped silently.
+            if unsupportedConstruct(in: fields, readers: nil) != nil {
+                self = .unsupported(try container.decode(AnyValue.self))
+                return
+            }
+            if fields.contains(ConditionKey("and")) {
+                self = .and(try fields.decode([Condition].self, forKey: ConditionKey("and")))
+            } else if fields.contains(ConditionKey("or")) {
+                self = .or(try fields.decode([Condition].self, forKey: ConditionKey("or")))
+            } else if fields.contains(ConditionKey("not")) {
+                self = .not(try fields.decode([Condition].self, forKey: ConditionKey("not")))
+            } else if fields.contains(ConditionKey("attribute")) {
+                self = .predicate(try ConditionPredicate(fields: fields))
+            } else if fields.contains(ConditionKey("variable")) {
+                self = .variable(try VariableCondition(fields: fields))
+            } else {
+                self = .feature(try FeatureCondition(fields: fields))
+            }
             return
         }
 
-        if let array = try? container.decode([Condition].self) {
-            self = .list(array)
-            return
-        }
-
-        let keyed = try decoder.container(keyedBy: CodingKeys.self)
-        if let and = try keyed.decodeIfPresent([Condition].self, forKey: .and) {
-            self = .and(and)
-        } else if let or = try keyed.decodeIfPresent([Condition].self, forKey: .or) {
-            self = .or(or)
-        } else if let not = try keyed.decodeIfPresent([Condition].self, forKey: .not) {
-            self = .not(not)
-        } else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid condition")
-        }
+        self = .list(try container.decode([Condition].self))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -95,6 +94,9 @@ public indirect enum Condition: Codable, Equatable, Sendable {
         case .not(let items):
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encode(items, forKey: .not)
+        case .unsupported(let raw):
+            var container = encoder.singleValueContainer()
+            try container.encode(raw)
         }
     }
 }
@@ -118,12 +120,32 @@ public struct ConditionPredicate: Codable, Equatable, Sendable {
 
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        attribute = try container.decode(String.self, forKey: .attribute)
-        `operator` = try container.decode(String.self, forKey: .operator)
-        value = container.contains(.value)
-            ? (try container.decodeIfPresent(AnyValue.self, forKey: .value) ?? .null)
-            : nil
-        regexFlags = try container.decodeIfPresent(String.self, forKey: .regexFlags)
+        try self.init(fields: decoder.container(keyedBy: ConditionKey.self))
+    }
+
+    /// From the container a condition was checked in, so each object is opened once.
+    init(fields: KeyedDecodingContainer<ConditionKey>) throws {
+        attribute = try fields.decode(String.self, forKey: ConditionKey("attribute"))
+        `operator` = try fields.decode(String.self, forKey: ConditionKey("operator"))
+        value = try decodedValue(fields)
+        regexFlags = try fields.decodeIfPresent(String.self, forKey: ConditionKey("regexFlags"))
+    }
+}
+
+/// A comparison's `value`, null when it is written as null and nil when it is absent.
+func decodedValue(_ fields: KeyedDecodingContainer<ConditionKey>) throws -> AnyValue? {
+    let key = ConditionKey("value")
+    guard fields.contains(key) else { return nil }
+    return try fields.decodeIfPresent(AnyValue.self, forKey: key) ?? .null
+}
+
+extension FeatureCondition {
+    /// From the container a condition was checked in, so each object is opened once.
+    init(fields: KeyedDecodingContainer<ConditionKey>) throws {
+        self.init(
+            feature: try fields.decode(String.self, forKey: ConditionKey("feature")),
+            enabled: try fields.decodeIfPresent(Bool.self, forKey: ConditionKey("enabled")),
+            variation: try fields.decodeIfPresent(String.self, forKey: ConditionKey("variation"))
+        )
     }
 }

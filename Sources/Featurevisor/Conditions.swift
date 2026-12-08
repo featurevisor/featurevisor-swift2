@@ -330,7 +330,7 @@ func _allConditionsAreMatched(
     switch condition {
     case .all:
         return true
-    case .null, .invalid, .feature, .variable, .invalidToken:
+    case .null, .invalid, .feature, .variable, .invalidToken, .unsupported:
         return false
     case .predicate(let predicate):
         do {

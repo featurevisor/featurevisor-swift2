@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AnyValue: Codable, Equatable, Sendable {
+public enum AnyValue: Codable, Hashable, Sendable {
     case string(String)
     case int(Int)
     case double(Double)
