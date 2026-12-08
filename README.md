@@ -123,7 +123,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
+`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. A package evaluation's scope is the exception: its conditions answer in one dependency session, so call it only from the body it is passed to, one call at a time. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
 
 ## Context
 
