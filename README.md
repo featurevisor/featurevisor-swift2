@@ -1103,9 +1103,9 @@ To verify the public products from clean consumer packages:
 
 Both library products share the package tag `v4.1.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.1.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
 
-### Release notes for the next release
+### Release notes for 4.2.0
 
-- `Condition` gained a case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. A `switch` over `Condition` with no `default` needs a case for it.
+- `Condition` has a new case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. This is a breaking change shipped in a minor release: a `switch` over `Condition` with no `default` no longer compiles until it handles `.unsupported`.
 - Comparisons read their other side through `valueFrom`, as `ConditionPredicate.valueFrom` and `VariableCondition.valueFrom`, each a `ConditionSource`.
 
 ## License
