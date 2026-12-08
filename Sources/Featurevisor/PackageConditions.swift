@@ -3,14 +3,17 @@ import Foundation
 /// A package's conditions, such as a schema mutation's, as Core writes them,
 /// walked as raw values. The typed `Condition` has no case for a leaf only a
 /// package knows, such as `input`, so groups and those leaves are answered here,
-/// and every other leaf by the instance's own engine, in the same session.
-/// Conditions holding a construct neither this SDK nor the readers know do not
-/// match at all, even under `not`, and report `condition_unsupported` once.
+/// and every other leaf by the instance's own engine, in the same session, with
+/// the package's readers for what `valueFrom` reads. Conditions holding a
+/// construct neither this SDK nor the readers know do not match at all, even
+/// under `not`, and report `condition_unsupported` once.
 func packageConditionsAreMatched(
     _ conditions: AnyValue,
     options: EvaluateOptions,
     readers: [String: ConditionReader]
 ) throws -> Bool {
+    var options = options
+    options.readers = readers
     do { return try packageConditionsMatch(conditions, options: options, readers: readers) }
     catch is InvalidSelector { return false }
 }
@@ -74,7 +77,7 @@ private func packageConditionsMatchParsed(
         return true
     case .object(let leaf):
         if leaf["attribute"] != nil || leaf["variable"] != nil || leaf["feature"] != nil {
-            guard let condition = comparisonCondition(leaf) else { return false }
+            guard let condition = comparisonCondition(leaf, readers: readers) else { return false }
             return try matchCondition(condition, options: options)
         }
         if case .array(let items)? = leaf["and"] {
@@ -116,8 +119,12 @@ private func readerLeafIsMatched(
     guard case .object(let from)? = leaf["valueFrom"] else {
         return try readerValueIsMatched(actual, operator: op, expected: leaf["value"], regexFlags: regexFlags, options: options)
     }
-    // The unknown check lets through only a reader's key, alone, as text.
-    guard let (other, value) = from.first, case .string(let otherPath) = value else { return false }
+    guard let source = conditionSource(from, readers: readers) else { return false }
+    guard case .reader(let other, let otherPath) = source else {
+        // An attribute, a variable or a feature's variable is read as any comparison reads them,
+        // with the safe rule for a missing side.
+        return try readIsMatched(actual, operator: op, valueFrom: source, options: options)
+    }
     // Two of a package's reads keep the answers they have had since 4.14. A pattern read from
     // a value is one nobody reviewed, so it never runs.
     guard op != "matches", op != "notMatches" else { return false }
@@ -146,13 +153,18 @@ private func readerValueIsMatched(
 }
 
 /// A comparison the instance's engine answers, built from a leaf the unknown check has passed.
-private func comparisonCondition(_ leaf: [String: AnyValue]) -> Condition? {
+private func comparisonCondition(_ leaf: [String: AnyValue], readers: [String: ConditionReader]) -> Condition? {
     var regexFlags: String?
     if case .string(let flags)? = leaf["regexFlags"] { regexFlags = flags }
+    var valueFrom: ConditionSource?
+    if case .object(let from)? = leaf["valueFrom"] {
+        guard let source = conditionSource(from, readers: readers) else { return nil }
+        valueFrom = source
+    }
     if leaf["attribute"] != nil {
         guard case .string(let attribute)? = leaf["attribute"], case .string(let op)? = leaf["operator"] else { return nil }
         return .predicate(ConditionPredicate(
-            attribute: attribute, operator: op, value: leaf["value"], regexFlags: regexFlags
+            attribute: attribute, operator: op, value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
         ))
     }
     if leaf["variable"] != nil {
@@ -169,7 +181,7 @@ private func comparisonCondition(_ leaf: [String: AnyValue]) -> Condition? {
         }
         return .variable(VariableCondition(
             feature: feature, variable: variable, path: path, operator: op,
-            value: leaf["value"], regexFlags: regexFlags
+            value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
         ))
     }
     guard case .string(let feature)? = leaf["feature"] else { return nil }
@@ -178,6 +190,25 @@ private func comparisonCondition(_ leaf: [String: AnyValue]) -> Condition? {
     var variation: VariationValue?
     if case .string(let value)? = leaf["variation"] { variation = value }
     return .feature(FeatureCondition(feature: feature, enabled: enabled, variation: variation))
+}
+
+/// What a `valueFrom` the unknown check has passed reads.
+private func conditionSource(_ from: [String: AnyValue], readers: [String: ConditionReader]) -> ConditionSource? {
+    var path: [VariableConditionPathPart]?
+    if let value = from["path"] {
+        guard let parts = pathParts(value) else { return nil }
+        path = parts
+    }
+    if case .string(let feature)? = from["feature"] {
+        guard case .string(let variable)? = from["variable"] else { return nil }
+        return .variable(feature: feature, variable: variable, path: path)
+    }
+    if case .string(let attribute)? = from["attribute"] { return .attribute(attribute) }
+    if case .string(let variable)? = from["variable"] { return .variable(variable: variable, path: path) }
+    for (name, value) in from where readers[name] != nil {
+        if case .string(let readerPath) = value { return .reader(name, path: readerPath) }
+    }
+    return nil
 }
 
 /// A compiled path: keys as text and indexes as whole numbers.

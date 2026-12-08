@@ -60,10 +60,11 @@ final class ModuleConditionsTests: XCTestCase {
         // `value` is always a value, even an object naming a reader.
         value.mutate { $0["confirm"] = .string("a") }
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"confirm","operator":"equals","value":{"input":"password"}}"#), options: readers))
-        // A pattern read from a value never runs, nor a source no reader answers.
+        // A pattern read from a value never runs.
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"confirm","operator":"matches","valueFrom":{"input":"password"}}"#), options: readers))
+        // An attribute on the other side is read from the context, and a source nobody knows never matches.
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"confirm","operator":"equals","valueFrom":{"attribute":"country"}}"#), options: readers))
-        // Nor under `not`, since this SDK does not know the source.
+        XCTAssertTrue(api.matchConditions(try json(#"{"input":"confirm","operator":"notEquals","valueFrom":{"attribute":"country"}}"#), options: readers))
         XCTAssertFalse(api.matchConditions(try json(#"{"not":[{"input":"confirm","operator":"equals","valueFrom":{"session":"country"}}]}"#), options: readers))
         // Without a reader for its kind, a leaf does not match.
         XCTAssertFalse(api.matchConditions(try json(#"{"input":"accountType","operator":"equals","value":"business"}"#)))

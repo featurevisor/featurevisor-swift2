@@ -60,7 +60,7 @@ private func keyRole(_ key: String) -> KeyRole {
     case (8, UInt8(ascii: "v")): return key == "variable" ? [.variable, .inVariable, .inVariableSource, .inFeatureSource] : []
     case (9, UInt8(ascii: "a")): return key == "attribute" ? [.attribute, .inAttribute] : []
     case (9, UInt8(ascii: "v")):
-        if key == "valueFrom" { return [.valueFrom, .inReader] }
+        if key == "valueFrom" { return [.valueFrom, .inAttribute, .inVariable, .inReader] }
         return key == "variation" ? .inFeature : []
     case (10, UInt8(ascii: "r")): return key == "regexFlags" ? [.inAttribute, .inVariable, .inReader] : []
     default: return []
@@ -193,11 +193,23 @@ where Keys.Element == String {
     return "key \(firstKey(keys, besides: reader, where: outside) ?? reader)"
 }
 
-/// What `valueFrom` reads must be an object naming one of a package's readers, alone, as text.
+/// What `valueFrom` reads must be an object naming one source this SDK or a package's readers
+/// know, as text, with only the keys that source takes: `{ attribute }`, `{ variable, path? }`,
+/// `{ feature, variable, path? }` or a reader's key alone. `feature` decides first, since
+/// `{ feature, variable }` reads a feature's variable.
 private func unsupportedSource<Fields: ConditionFields>(_ from: Fields, readers: [String: ConditionReader]?) -> String? {
     let keys = from.fieldKeys
     let read = KeysRead(keys)
-    let fits = read.count == 1 && read.firstOutsideReader.map { readers?[$0] != nil && from.textField($0) != nil } ?? false
+    let fits: Bool
+    if read.any.contains(.feature) {
+        fits = read.all.contains(.inFeatureSource) && from.textField("feature") != nil && from.textField("variable") != nil
+    } else if read.any.contains(.attribute) {
+        fits = read.count == 1 && from.textField("attribute") != nil
+    } else if read.any.contains(.variable) {
+        fits = read.all.contains(.inVariableSource) && from.textField("variable") != nil
+    } else {
+        fits = read.count == 1 && read.firstOutsideReader.map { readers?[$0] != nil && from.textField($0) != nil } ?? false
+    }
     return fits ? nil : "valueFrom \(described(keys))"
 }
 
@@ -229,9 +241,9 @@ func findUnsupportedCondition(_ condition: Condition) -> String? {
     case .unsupported(let raw):
         return findUnsupportedCondition(raw, readers: nil) ?? "comparison"
     case .predicate(let predicate):
-        return isKnownOperator(predicate.operator) ? nil : "operator \(predicate.operator)"
+        return unsupportedComparison(predicate.operator, predicate.valueFrom)
     case .variable(let variable):
-        return isKnownOperator(variable.operator) ? nil : "operator \(variable.operator)"
+        return unsupportedComparison(variable.operator, variable.valueFrom)
     case .and(let items), .or(let items), .not(let items), .list(let items):
         for item in items {
             if let found = findUnsupportedCondition(item) { return found }
@@ -240,6 +252,13 @@ func findUnsupportedCondition(_ condition: Condition) -> String? {
     case .all, .null, .invalid, .feature, .invalidToken:
         return nil
     }
+}
+
+/// A comparison in a datafile reads no package's reader.
+private func unsupportedComparison(_ op: String, _ from: ConditionSource?) -> String? {
+    if !isKnownOperator(op) { return "operator \(op)" }
+    if case .reader(let name, _)? = from { return "valueFrom \(name)" }
+    return nil
 }
 
 /// The warning for conditions with a construct this SDK does not know. `entityKey` and

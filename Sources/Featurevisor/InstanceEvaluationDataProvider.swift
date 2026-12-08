@@ -11,7 +11,9 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private var dependencyIndex: DatafileDependencyIndex?
     private var retainedKeys: [Set<String>] = [[], [], []]
     private var retainedEdgeKeys: [Set<String>] = [[], [], []]
-    private var parsedSegments: [SegmentKey: Segment] = [:]
+    /// Each segment as it is matched, and whether its conditions read attributes only, which
+    /// needs no dependency session, both worked out once for this datafile.
+    private var parsedSegments: [SegmentKey: (segment: Segment, attributeOnly: Bool)] = [:]
     private var normalizedFeatures: [FeatureKey: Feature] = [:]
     private var normalizedVariables: [VariableKey: GlobalVariable] = [:]
     private var entityCacheEnabled = true
@@ -140,16 +142,22 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
             return index
         }
     }
-    func getSegment(_ key: SegmentKey) -> Segment? {
+    func getSegment(_ key: SegmentKey) -> Segment? { getParsedSegment(key)?.segment }
+
+    /// A segment as it is matched, and whether its conditions read attributes only.
+    func getParsedSegment(_ key: SegmentKey) -> (segment: Segment, attributeOnly: Bool)? {
         var errors: [FeaturevisorDiagnostic] = []
-        let result = lock.withLock { () -> Segment? in
+        let result = lock.withLock { () -> (segment: Segment, attributeOnly: Bool)? in
             if let cached = parsedSegments[key] { return cached }
             guard let value = segments[key] else { return nil }
             var normalizer = EntityNormalizer(entityType: "segment", entityKey: key, featurevisorVersion: featurevisorVersion)
-            let result = normalizer.segment(value)
-            if entityCacheEnabled { parsedSegments[key] = result }
+            let segment = normalizer.segment(value)
+            let attributeOnly: Bool
+            if case .tree(let conditions) = segment.conditions { attributeOnly = attributeOnlyCondition(conditions) }
+            else { attributeOnly = false }
+            if entityCacheEnabled { parsedSegments[key] = (segment, attributeOnly) }
             errors = normalizer.errors
-            return result
+            return (segment, attributeOnly)
         }
         errors.forEach(reportDiagnostic)
         return result

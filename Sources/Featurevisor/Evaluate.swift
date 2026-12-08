@@ -93,6 +93,9 @@ public struct EvaluateOptions: Sendable {
     /// The package's entry, such as type `schema` and key `signUp`, when `type` is
     /// `.entry`, so a module's `beforeEvaluation` knows what is evaluated.
     public var entry: DependencyEntry?
+    /// A package's readers, such as `input`, while its own conditions are matched. Feature and
+    /// variable leaves are evaluated as themselves, never with them.
+    var readers: [String: ConditionReader]?
 
     init(type: EvaluationType, featureKey: FeatureKey = "", variableKey: VariableKey? = nil, globalVariable: Bool = false, dependencies: EvaluateDependencies, dependencyOf: DependencyOf? = nil, entry: DependencyEntry? = nil) {
         self.entry = entry
@@ -678,7 +681,8 @@ private func dependencyOperand(_ requested: EvaluateOptions, options: EvaluateOp
         case .variation:
             return .variation(evaluation.variationValue ?? evaluation.variation?.value)
         case .variable:
-            let value = evaluation.variableValue ?? .null
+            // A variable with no value is kept apart from null, and remembered so, for the reads that need it.
+            guard let value = evaluation.variableValue else { return .variable(nil) }
             let type = evaluation.variableSchema?.type ?? evaluation.globalVariable?.type
             if evaluation.globalVariable?.compose == nil, type == "json", case .string(let json) = value {
                 if let decoded = try? JSONDecoder().decode(AnyValue.self, from: Data(json.utf8)) {
@@ -700,81 +704,130 @@ private func dependencyOperand(_ requested: EvaluateOptions, options: EvaluateOp
     }
 }
 
+/// A global variable, or a feature's, read through its getter as a dependency, or nil when it has no value.
 private func requiredVariableValue(
-    _ required: VariableCondition,
+    feature: FeatureKey?,
+    variable: VariableKey,
     options: EvaluateOptions
 ) throws -> VariableValue? {
     let dependencies = cleanDependencies(options.dependencies)
     let operand: DependencyOperand
-    if let feature = required.feature {
+    if let feature {
         operand = try dependencyOperand(EvaluateOptions(
             type: .variable,
             featureKey: feature,
-            variableKey: required.variable,
+            variableKey: variable,
             dependencies: dependencies
         ), options: options)
     } else {
         operand = try dependencyOperand(EvaluateOptions(
             type: .variable,
-            variableKey: required.variable,
+            variableKey: variable,
             globalVariable: true,
             dependencies: dependencies
         ), options: options)
     }
     if case .variable(let value) = operand { return value }
-    return .null
+    return nil
+}
+
+/// A variable's value at a compiled path, or nil when nothing is there.
+private func variableValueAtPath(_ value: VariableValue?, _ path: [VariableConditionPathPart]) throws -> AnyValue? {
+    var value = value
+    for part in path {
+        switch part {
+        case .key(let key):
+            if unsafeMutationKeysForRequirements.contains(key) {
+                throw NSError(
+                    domain: "Featurevisor",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Unsafe variable requirement path"]
+                )
+            }
+            if case .object(let object)? = value {
+                value = object[key]
+            } else if case .array(let array)? = value {
+                if key == "length" {
+                    value = .int(array.count)
+                } else if let index = Int(key), String(index) == key, array.indices.contains(index) {
+                    value = array[index]
+                } else {
+                    value = nil
+                }
+            } else {
+                value = nil
+            }
+        case .index(let index):
+            if case .array(let array)? = value, array.indices.contains(index) {
+                value = array[index]
+            } else {
+                value = nil
+            }
+        }
+    }
+    return value
+}
+
+/// What a global or feature's variable reads, with its path, or nil when it has no value or the
+/// path finds nothing.
+private func readVariable(
+    feature: FeatureKey?,
+    variable: VariableKey,
+    path: [VariableConditionPathPart]?,
+    options: EvaluateOptions
+) throws -> AnyValue? {
+    let value = try requiredVariableValue(feature: feature, variable: variable, options: options)
+    guard let path else { return value }
+    return try variableValueAtPath(value, path)
+}
+
+/// What one side of a comparison reads: an attribute from the context, what a package's reader
+/// answers, or a global or feature's variable through the dependency session with its compiled
+/// path. Nil is missing: an absent attribute, a variable with no value or a path that finds nothing.
+func readConditionSide(_ source: ConditionSource, options: EvaluateOptions) throws -> AnyValue? {
+    switch source {
+    case .attribute(let attribute):
+        return resolvePath(options.dependencies.context, attribute)
+    case .variable(let feature, let variable, let path):
+        return try readVariable(feature: feature, variable: variable, path: path, options: options)
+    case .reader(let name, let path):
+        return options.readers?[name]?(path)
+    }
+}
+
+/// Compares what a comparison read on its left with what `valueFrom` reads. Nothing on the other
+/// side is read when the left side is missing, since nothing can match.
+func readIsMatched(_ value: AnyValue?, operator op: String, valueFrom: ConditionSource, options: EvaluateOptions) throws -> Bool {
+    try readsAreMatched(value, value == nil ? nil : try readConditionSide(valueFrom, options: options), operator: op)
 }
 
 private func variableConditionIsMatched(_ required: VariableCondition, options: EvaluateOptions) throws -> Bool {
-            var value = try requiredVariableValue(required, options: options)
-            if let path = required.path {
-                for part in path {
-                    switch part {
-                    case .key(let key):
-                        if unsafeMutationKeysForRequirements.contains(key) {
-                            throw NSError(
-                                domain: "Featurevisor",
-                                code: 1,
-                                userInfo: [NSLocalizedDescriptionKey: "Unsafe variable requirement path"]
-                            )
-                        }
-                        if case .object(let object)? = value {
-                            value = object[key]
-                        } else if case .array(let array)? = value {
-                            if key == "length" {
-                                value = .int(array.count)
-                            } else if let index = Int(key), String(index) == key, array.indices.contains(index) {
-                                value = array[index]
-                            } else {
-                                value = nil
-                            }
-                        } else {
-                            value = nil
-                        }
-                    case .index(let index):
-                        if case .array(let array)? = value, array.indices.contains(index) {
-                            value = array[index]
-                        } else {
-                            value = nil
-                        }
-                    }
-                }
-            }
-            return try options.dependencies.evaluationData.valueIsMatched(
-                value,
-                operator: required.operator,
-                expected: required.value,
-                regexFlags: required.regexFlags
-            )
+    let value = try readVariable(feature: required.feature, variable: required.variable, path: required.path, options: options)
+    if let valueFrom = required.valueFrom {
+        return try readIsMatched(value, operator: required.operator, valueFrom: valueFrom, options: options)
+    }
+    // A variable with no value has always compared as null with a literal. Through a path it is missing.
+    return try options.dependencies.evaluationData.valueIsMatched(
+        value == nil && required.path == nil ? .null : value,
+        operator: required.operator,
+        expected: required.value,
+        regexFlags: required.regexFlags
+    )
 }
 
 /// Conditions that fail closed, a parse failure or a construct this SDK does not know, which `not`
 /// and segment references cannot turn into a match.
 struct InvalidSelector: Error {}
 
-private func attributeOnlyCondition(_ condition: Condition) -> Bool {
+/// Whether conditions read attributes only, on both sides, which needs no dependency session.
+func attributeOnlyCondition(_ condition: Condition) -> Bool {
     switch condition {
-    case .predicate: return true
+    // A comparison whose other side reads a variable or a package's reader needs the session.
+    case .predicate(let predicate):
+        switch predicate.valueFrom {
+        case nil, .attribute?: return true
+        default: return false
+        }
     case .list(let items), .and(let items), .or(let items), .not(let items):
         return items.allSatisfy(attributeOnlyCondition)
     default: return false
@@ -794,15 +847,26 @@ func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> 
     case .all: return true
     case .null: return false
     case .invalid, .unsupported: throw InvalidSelector()
-    case .predicate:
-        return options.dependencies.evaluationData.allConditionsAreMatched(condition, context: options.dependencies.context)
+    case .predicate(let predicate):
+        switch predicate.valueFrom {
+        case nil, .attribute?:
+            // Attributes on both sides never enter the dependency session.
+            return options.dependencies.evaluationData.allConditionsAreMatched(condition, context: options.dependencies.context)
+        case let valueFrom?:
+            return try readIsMatched(
+                resolvePath(options.dependencies.context, predicate.attribute),
+                operator: predicate.operator,
+                valueFrom: valueFrom,
+                options: options
+            )
+        }
     case .invalidToken(let key):
         var refreshed = options
         refreshed.dependencies.refreshSticky()
-        guard let segment = refreshed.dependencies.evaluationData.getSegment(key) else { return false }
+        guard let (segment, attributeOnly) = refreshed.dependencies.evaluationData.getParsedSegment(key) else { return false }
         if case .tree(let value) = segment.conditions {
             if case .invalid = value { throw InvalidSelector() }
-            if attributeOnlyCondition(value) {
+            if attributeOnly {
                 return refreshed.dependencies.evaluationData.allConditionsAreMatched(value, context: refreshed.dependencies.context)
             }
         }
@@ -889,7 +953,7 @@ private func evaluateGlobalVariable(_ variableKey: VariableKey, options: Evaluat
             switch try dependencyOperand(requested, options: options, purpose: "composition") {
             case .flag(let value): return .bool(value)
             case .variation(let value): return value.map(AnyValue.string) ?? .null
-            case .variable(let value): return value
+            case .variable(let value): return value ?? .null
             }
         }
         switch compose {

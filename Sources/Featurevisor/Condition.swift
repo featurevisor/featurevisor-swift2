@@ -101,21 +101,78 @@ public indirect enum Condition: Codable, Equatable, Sendable {
     }
 }
 
+/// Where one side of a comparison is read: what a comparison's `valueFrom` names instead of a
+/// literal `value`, such as `{ "attribute": "billingCountry" }` or
+/// `{ "feature": "freeShipping", "variable": "threshold" }`.
+public enum ConditionSource: Codable, Equatable, Sendable {
+    /// An attribute of the context, with dots into objects.
+    case attribute(String)
+    /// A global variable, or a feature's variable when `feature` is given, read through its
+    /// getter, with its compiled path.
+    case variable(feature: FeatureKey? = nil, variable: VariableKey, path: [VariableConditionPathPart]? = nil)
+    /// What a package's reader, such as `input`, answers for a path. Only a package's own
+    /// conditions read it.
+    case reader(String, path: String)
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: ConditionKey.self)
+        let path = try fields.decodeIfPresent([VariableConditionPathPart].self, forKey: ConditionKey("path"))
+        if let feature = try fields.decodeIfPresent(String.self, forKey: ConditionKey("feature")) {
+            self = .variable(feature: feature, variable: try fields.decode(String.self, forKey: ConditionKey("variable")), path: path)
+        } else if let attribute = try fields.decodeIfPresent(String.self, forKey: ConditionKey("attribute")) {
+            self = .attribute(attribute)
+        } else if let variable = try fields.decodeIfPresent(String.self, forKey: ConditionKey("variable")) {
+            self = .variable(variable: variable, path: path)
+        } else if fields.allKeys.count == 1, let key = fields.allKeys.first,
+                  let readerPath = try? fields.decode(String.self, forKey: key) {
+            self = .reader(key.stringValue, path: readerPath)
+        } else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "Invalid valueFrom"
+            ))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: ConditionKey.self)
+        switch self {
+        case .attribute(let attribute):
+            try fields.encode(attribute, forKey: ConditionKey("attribute"))
+        case .variable(let feature, let variable, let path):
+            try fields.encodeIfPresent(feature, forKey: ConditionKey("feature"))
+            try fields.encode(variable, forKey: ConditionKey("variable"))
+            try fields.encodeIfPresent(path, forKey: ConditionKey("path"))
+        case .reader(let name, let path):
+            try fields.encode(path, forKey: ConditionKey(name))
+        }
+    }
+}
+
 public struct ConditionPredicate: Codable, Equatable, Sendable {
     public var attribute: String
     public var `operator`: String
     public var value: AnyValue?
     public var regexFlags: String?
+    /// Where the other side is read instead of `value`, such as another attribute or a variable.
+    public var valueFrom: ConditionSource?
 
     private enum CodingKeys: String, CodingKey {
-        case attribute, `operator`, value, regexFlags
+        case attribute, `operator`, value, regexFlags, valueFrom
     }
 
-    public init(attribute: String, operator op: String, value: AnyValue? = nil, regexFlags: String? = nil) {
+    public init(
+        attribute: String,
+        operator op: String,
+        value: AnyValue? = nil,
+        regexFlags: String? = nil,
+        valueFrom: ConditionSource? = nil
+    ) {
         self.attribute = attribute
         self.operator = op
         self.value = value
         self.regexFlags = regexFlags
+        self.valueFrom = valueFrom
     }
 
 
@@ -129,6 +186,7 @@ public struct ConditionPredicate: Codable, Equatable, Sendable {
         `operator` = try fields.decode(String.self, forKey: ConditionKey("operator"))
         value = try decodedValue(fields)
         regexFlags = try fields.decodeIfPresent(String.self, forKey: ConditionKey("regexFlags"))
+        valueFrom = try fields.decodeIfPresent(ConditionSource.self, forKey: ConditionKey("valueFrom"))
     }
 }
 

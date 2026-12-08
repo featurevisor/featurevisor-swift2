@@ -34,9 +34,14 @@ final class UnsupportedConditionsTests: XCTestCase {
             (#"{"feature":"paid","enabledIn":"production"}"#, "key enabledIn"),
             // `{ feature, variable }` is a variable comparison, which takes both.
             (#"{"feature":"paid","variable":"limit","path":["a"],"operator":"equals","value":1}"#, nil),
-            // This SDK does not read the other side of a comparison yet.
-            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":"b"}}"#, "key valueFrom"),
-            (#"{"feature":"paid","variable":"limit","operator":"equals","valueFrom":{"attribute":"b"}}"#, "key valueFrom"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":"b"}}"#, nil),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"variable":"b","path":["c",0]}}"#, nil),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"feature":"f","variable":"v"}}"#, nil),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"feature":"f"}}"#, "valueFrom feature"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":"b","path":["c"]}}"#, "valueFrom attribute, path"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"session":"b"}}"#, "valueFrom session"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":1}}"#, "valueFrom attribute"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":"b"}"#, "valueFrom "),
             // Values that are not objects keep the answers they have always had.
             (#"["dutch","*",null]"#, nil),
         ]
@@ -49,6 +54,7 @@ final class UnsupportedConditionsTests: XCTestCase {
         // A package's reader is a kind and a source of its own.
         let readers: [String: ConditionReader] = ["input": { _ in nil }]
         XCTAssertNil(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","valueFrom":{"input":"b"}}"#), readers: readers))
+        XCTAssertNil(findUnsupportedCondition(try json(#"{"attribute":"a","operator":"equals","valueFrom":{"input":"b"}}"#), readers: readers))
         XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","path":["b"]}"#), readers: readers), "key path")
         XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","valueFrom":{"input":"b","path":["c"]}}"#), readers: readers), "valueFrom input, path")
         XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals"}"#), readers: nil), "comparison input, operator")

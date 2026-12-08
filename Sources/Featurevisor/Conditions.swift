@@ -15,7 +15,9 @@ private func anyValueEquals(_ lhs: AnyValue, _ rhs: AnyValue) -> Bool {
     }
 }
 
-private func resolvePath(_ context: Context, _ path: String) -> AnyValue? {
+/// An attribute of the context, with dots into objects, or nil when it is missing, which differs
+/// from a null value.
+func resolvePath(_ context: Context, _ path: String) -> AnyValue? {
     let parts = path.split(separator: ".").map(String.init)
     guard let first = parts.first else { return nil }
     var cursor = context[first]
@@ -280,18 +282,52 @@ func valueIsMatchedThrowing(
     }
 }
 
+/// Operators that match when only the other side of a comparison is missing.
+private let negativeOperators: Set<String> = [
+    "notEquals", "notIn", "notIncludes", "notIncludesAny", "notContains", "semverNotEquals",
+]
+
+/// Operators that take no value, which never compare with a read.
+private let unaryOperators: Set<String> = ["exists", "notExists", "isNull", "notNull", "empty", "notEmpty"]
+
+/// Compares two reads, the left side and what `valueFrom` reads, where nil is missing. A missing
+/// side follows one safe rule: no operator matches a missing left side, and with only the other
+/// side missing, each negative operator matches as the complement of its positive one. Patterns
+/// are never read, and operators that take no value never compare with a read.
+func readsAreMatched(_ value: AnyValue?, _ other: AnyValue?, operator op: String) throws -> Bool {
+    guard let value, op != "matches", op != "notMatches", !unaryOperators.contains(op) else { return false }
+    guard let other else { return negativeOperators.contains(op) }
+    return try valueIsMatchedThrowing(value, operator: op, expected: other, getRegex: noPatterns)
+}
+
+/// Patterns return before a read is compared, so no regular expression is ever asked for.
+private func noPatterns(_ pattern: String, _ flags: String?) throws -> NSRegularExpression {
+    throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "A read is never a pattern"])
+}
+
 private func conditionIsMatchedThrowing(
     _ condition: ConditionPredicate,
     context: Context,
     getRegex: FeaturevisorRegexProvider
 ) throws -> Bool {
-    try valueIsMatchedThrowing(
+    if let from = condition.valueFrom { return try attributesAreMatched(condition, from, context: context) }
+    return try valueIsMatchedThrowing(
         resolvePath(context, condition.attribute),
         operator: condition.operator,
         expected: condition.value,
         regexFlags: condition.regexFlags,
         getRegex: getRegex
     )
+}
+
+/// An attribute compared with what `valueFrom` reads, apart from comparisons with a literal so
+/// theirs stays as it was. Only another attribute is read from the context alone. Variables need
+/// the dependency session.
+@inline(never)
+private func attributesAreMatched(_ condition: ConditionPredicate, _ from: ConditionSource, context: Context) throws -> Bool {
+    guard case .attribute(let other) = from else { return false }
+    let value = resolvePath(context, condition.attribute)
+    return try readsAreMatched(value, value == nil ? nil : resolvePath(context, other), operator: condition.operator)
 }
 
 func conditionIsMatched(_ condition: ConditionPredicate, context: Context) -> Bool {
