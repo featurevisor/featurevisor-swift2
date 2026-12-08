@@ -77,8 +77,14 @@ private func packageConditionsMatchParsed(
         return true
     case .object(let leaf):
         if leaf["attribute"] != nil || leaf["variable"] != nil || leaf["feature"] != nil {
-            guard let condition = comparisonCondition(leaf, readers: readers) else { return false }
-            return try matchCondition(condition, options: options)
+            switch packageComparison(leaf, readers: readers) {
+            case .condition(let condition)?:
+                return try matchCondition(condition, options: options)
+            case .reads(let left, let op, let other)?:
+                return try readIsMatched(try readConditionSide(left, options: options), operator: op, valueFrom: other, options: options)
+            case nil:
+                return false
+            }
         }
         if case .array(let items)? = leaf["and"] {
             guard !items.isEmpty else { return false }
@@ -119,11 +125,11 @@ private func readerLeafIsMatched(
     guard case .object(let from)? = leaf["valueFrom"] else {
         return try readerValueIsMatched(actual, operator: op, expected: leaf["value"], regexFlags: regexFlags, options: options)
     }
-    guard let source = conditionSource(from, readers: readers) else { return false }
-    guard case .reader(let other, let otherPath) = source else {
+    guard let read = conditionRead(from, readers: readers) else { return false }
+    guard case .reader(let other, let otherPath) = read else {
         // An attribute, a variable or a feature's variable is read as any comparison reads them,
         // with the safe rule for a missing side.
-        return try readIsMatched(actual, operator: op, valueFrom: source, options: options)
+        return try readIsMatched(actual, operator: op, valueFrom: read, options: options)
     }
     // Two of a package's reads keep the answers they have had since 4.14. A pattern read from
     // a value is one nobody reviewed, so it never runs.
@@ -152,20 +158,35 @@ private func readerValueIsMatched(
     )
 }
 
-/// A comparison the instance's engine answers, built from a leaf the unknown check has passed.
-private func comparisonCondition(_ leaf: [String: AnyValue], readers: [String: ConditionReader]) -> Condition? {
+/// An attribute, variable or feature leaf of a package's conditions.
+private enum PackageComparison {
+    /// A comparison the instance's engine answers, as it would in a datafile.
+    case condition(Condition)
+    /// An attribute or a variable compared with what one of the package's readers answers.
+    case reads(ConditionRead, operator: String, other: ConditionRead)
+}
+
+/// A comparison built from a leaf the unknown check has passed, or nil for one written wrongly.
+private func packageComparison(_ leaf: [String: AnyValue], readers: [String: ConditionReader]) -> PackageComparison? {
     var regexFlags: String?
     if case .string(let flags)? = leaf["regexFlags"] { regexFlags = flags }
+    // What `valueFrom` reads: a source a datafile could name, or else one of the readers.
     var valueFrom: ConditionSource?
+    var reader: ConditionRead?
     if case .object(let from)? = leaf["valueFrom"] {
-        guard let source = conditionSource(from, readers: readers) else { return nil }
-        valueFrom = source
+        switch conditionRead(from, readers: readers) {
+        case .attribute(let attribute)?: valueFrom = .attribute(attribute)
+        case .variable(let feature, let variable, let path)?: valueFrom = .variable(feature: feature, variable: variable, path: path)
+        case let read?: reader = read
+        case nil: return nil
+        }
     }
     if leaf["attribute"] != nil {
         guard case .string(let attribute)? = leaf["attribute"], case .string(let op)? = leaf["operator"] else { return nil }
-        return .predicate(ConditionPredicate(
+        if let reader { return .reads(.attribute(attribute), operator: op, other: reader) }
+        return .condition(.predicate(ConditionPredicate(
             attribute: attribute, operator: op, value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
-        ))
+        )))
     }
     if leaf["variable"] != nil {
         guard case .string(let variable)? = leaf["variable"], case .string(let op)? = leaf["operator"] else { return nil }
@@ -179,21 +200,22 @@ private func comparisonCondition(_ leaf: [String: AnyValue], readers: [String: C
             guard let parts = pathParts(value) else { return nil }
             path = parts
         }
-        return .variable(VariableCondition(
+        if let reader { return .reads(.variable(feature: feature, variable: variable, path: path), operator: op, other: reader) }
+        return .condition(.variable(VariableCondition(
             feature: feature, variable: variable, path: path, operator: op,
             value: leaf["value"], regexFlags: regexFlags, valueFrom: valueFrom
-        ))
+        )))
     }
     guard case .string(let feature)? = leaf["feature"] else { return nil }
     var enabled: Bool?
     if case .bool(let flag)? = leaf["enabled"] { enabled = flag }
     var variation: VariationValue?
     if case .string(let value)? = leaf["variation"] { variation = value }
-    return .feature(FeatureCondition(feature: feature, enabled: enabled, variation: variation))
+    return .condition(.feature(FeatureCondition(feature: feature, enabled: enabled, variation: variation)))
 }
 
-/// What a `valueFrom` the unknown check has passed reads.
-private func conditionSource(_ from: [String: AnyValue], readers: [String: ConditionReader]) -> ConditionSource? {
+/// What a `valueFrom` the unknown check has passed reads, or nil for one written wrongly.
+private func conditionRead(_ from: [String: AnyValue], readers: [String: ConditionReader]) -> ConditionRead? {
     var path: [VariableConditionPathPart]?
     if let value = from["path"] {
         guard let parts = pathParts(value) else { return nil }
@@ -204,7 +226,7 @@ private func conditionSource(_ from: [String: AnyValue], readers: [String: Condi
         return .variable(feature: feature, variable: variable, path: path)
     }
     if case .string(let attribute)? = from["attribute"] { return .attribute(attribute) }
-    if case .string(let variable)? = from["variable"] { return .variable(variable: variable, path: path) }
+    if case .string(let variable)? = from["variable"] { return .variable(feature: nil, variable: variable, path: path) }
     for (name, value) in from where readers[name] != nil {
         if case .string(let readerPath) = value { return .reader(name, path: readerPath) }
     }

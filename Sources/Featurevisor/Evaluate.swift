@@ -781,11 +781,26 @@ private func readVariable(
     return try variableValueAtPath(value, path)
 }
 
+/// Where one side of a comparison is read: a source a datafile names, or what a package's
+/// reader, such as `input`, answers for a path, which only a package's own conditions read.
+enum ConditionRead {
+    case attribute(String)
+    case variable(feature: FeatureKey?, variable: VariableKey, path: [VariableConditionPathPart]?)
+    case reader(String, path: String)
+
+    init(_ source: ConditionSource) {
+        switch source {
+        case .attribute(let attribute): self = .attribute(attribute)
+        case .variable(let feature, let variable, let path): self = .variable(feature: feature, variable: variable, path: path)
+        }
+    }
+}
+
 /// What one side of a comparison reads: an attribute from the context, what a package's reader
 /// answers, or a global or feature's variable through the dependency session with its compiled
 /// path. Nil is missing: an absent attribute, a variable with no value or a path that finds nothing.
-func readConditionSide(_ source: ConditionSource, options: EvaluateOptions) throws -> AnyValue? {
-    switch source {
+func readConditionSide(_ read: ConditionRead, options: EvaluateOptions) throws -> AnyValue? {
+    switch read {
     case .attribute(let attribute):
         return resolvePath(options.dependencies.context, attribute)
     case .variable(let feature, let variable, let path):
@@ -797,14 +812,14 @@ func readConditionSide(_ source: ConditionSource, options: EvaluateOptions) thro
 
 /// Compares what a comparison read on its left with what `valueFrom` reads. Nothing on the other
 /// side is read when the left side is missing, since nothing can match.
-func readIsMatched(_ value: AnyValue?, operator op: String, valueFrom: ConditionSource, options: EvaluateOptions) throws -> Bool {
+func readIsMatched(_ value: AnyValue?, operator op: String, valueFrom: ConditionRead, options: EvaluateOptions) throws -> Bool {
     try readsAreMatched(value, value == nil ? nil : try readConditionSide(valueFrom, options: options), operator: op)
 }
 
 private func variableConditionIsMatched(_ required: VariableCondition, options: EvaluateOptions) throws -> Bool {
     let value = try readVariable(feature: required.feature, variable: required.variable, path: required.path, options: options)
     if let valueFrom = required.valueFrom {
-        return try readIsMatched(value, operator: required.operator, valueFrom: valueFrom, options: options)
+        return try readIsMatched(value, operator: required.operator, valueFrom: ConditionRead(valueFrom), options: options)
     }
     // A variable with no value has always compared as null with a literal. Through a path it is missing.
     return try options.dependencies.evaluationData.valueIsMatched(
@@ -828,12 +843,10 @@ private struct MalformedCondition: LocalizedError {
 /// Whether conditions read attributes only, on both sides, which needs no dependency session.
 func attributeOnlyCondition(_ condition: Condition) -> Bool {
     switch condition {
-    // A comparison whose other side reads a variable or a package's reader needs the session.
+    // A comparison whose other side reads a variable needs the session.
     case .predicate(let predicate):
-        switch predicate.valueFrom {
-        case nil, .attribute?: return true
-        default: return false
-        }
+        if case .variable? = predicate.valueFrom { return false }
+        return true
     case .list(let items), .and(let items), .or(let items), .not(let items):
         return items.allSatisfy(attributeOnlyCondition)
     default: return false
@@ -857,18 +870,17 @@ func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> 
     // left is a known shape written wrongly, which fails the evaluation, as an uncompiled path does.
     case .unsupported: throw MalformedCondition()
     case .predicate(let predicate):
-        switch predicate.valueFrom {
-        case nil, .attribute?:
-            // Attributes on both sides never enter the dependency session.
-            return options.dependencies.evaluationData.allConditionsAreMatched(condition, context: options.dependencies.context)
-        case let valueFrom?:
+        // Only a variable on the other side needs the dependency session. Attributes on either
+        // side are read from the context alone.
+        if case .variable(let feature, let variable, let path)? = predicate.valueFrom {
             return try readIsMatched(
                 resolvePath(options.dependencies.context, predicate.attribute),
                 operator: predicate.operator,
-                valueFrom: valueFrom,
+                valueFrom: .variable(feature: feature, variable: variable, path: path),
                 options: options
             )
         }
+        return options.dependencies.evaluationData.allConditionsAreMatched(condition, context: options.dependencies.context)
     case .invalidToken(let key):
         var refreshed = options
         refreshed.dependencies.refreshSticky()

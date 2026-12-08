@@ -126,7 +126,6 @@ final class ValueFromTests: XCTestCase {
             .variable(variable: "threshold"),
             .variable(variable: "plans", path: [.key("pro"), .index(0)]),
             .variable(feature: "freeShipping", variable: "threshold"),
-            .reader("input", path: "password"),
         ]
         for source in sources {
             let condition = Condition.predicate(ConditionPredicate(attribute: "a", operator: "equals", valueFrom: source))

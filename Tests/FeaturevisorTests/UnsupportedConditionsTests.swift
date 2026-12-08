@@ -124,6 +124,13 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).count, 1)
     }
 
+    func testAReaderSourceInADatafileIsUnsupported() throws {
+        let raw = #"{"attribute":"confirm","operator":"equals","valueFrom":{"input":"password"}}"#
+        let decoded = try JSONDecoder().decode(Condition.self, from: Data(raw.utf8))
+        XCTAssertEqual(decoded, .unsupported(try json(raw)))
+        XCTAssertEqual(findUnsupportedCondition(decoded), "valueFrom input")
+    }
+
     func testAKnownComparisonWrittenWronglyStillLoads() throws {
         // As JavaScript does for an uncompiled path, and sdk-v4-cases.json pins for a variable
         // leaf, the evaluation that reaches one fails. Other flags keep working.

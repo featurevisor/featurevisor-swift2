@@ -321,8 +321,8 @@ private func conditionIsMatchedThrowing(
 }
 
 /// An attribute compared with what `valueFrom` reads, apart from comparisons with a literal so
-/// theirs stays as it was. Only another attribute is read from the context alone. Variables need
-/// the dependency session.
+/// theirs stays as it was. Only another attribute is read from the context alone. A variable
+/// needs the dependency session, which an evaluation opens before it gets here.
 @inline(never)
 private func attributesAreMatched(_ condition: ConditionPredicate, _ from: ConditionSource, context: Context) throws -> Bool {
     guard case .attribute(let other) = from else { return false }

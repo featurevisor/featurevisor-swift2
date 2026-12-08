@@ -123,9 +123,6 @@ public enum ConditionSource: Codable, Equatable, Sendable {
     /// A global variable, or a feature's variable when `feature` is given, read through its
     /// getter, with its compiled path.
     case variable(feature: FeatureKey? = nil, variable: VariableKey, path: [VariableConditionPathPart]? = nil)
-    /// What a package's reader, such as `input`, answers for a path. Only a package's own
-    /// conditions read it.
-    case reader(String, path: String)
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: ConditionKey.self)
@@ -136,9 +133,6 @@ public enum ConditionSource: Codable, Equatable, Sendable {
             self = .attribute(attribute)
         } else if let variable = try fields.decodeIfPresent(String.self, forKey: ConditionKey("variable")) {
             self = .variable(variable: variable, path: path)
-        } else if fields.allKeys.count == 1, let key = fields.allKeys.first,
-                  let readerPath = try? fields.decode(String.self, forKey: key) {
-            self = .reader(key.stringValue, path: readerPath)
         } else {
             throw DecodingError.dataCorrupted(DecodingError.Context(
                 codingPath: decoder.codingPath,
@@ -156,8 +150,6 @@ public enum ConditionSource: Codable, Equatable, Sendable {
             try fields.encodeIfPresent(feature, forKey: ConditionKey("feature"))
             try fields.encode(variable, forKey: ConditionKey("variable"))
             try fields.encodeIfPresent(path, forKey: ConditionKey("path"))
-        case .reader(let name, let path):
-            try fields.encode(path, forKey: ConditionKey(name))
         }
     }
 }

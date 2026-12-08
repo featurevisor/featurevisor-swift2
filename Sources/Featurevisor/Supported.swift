@@ -243,9 +243,9 @@ func findUnsupportedCondition(_ condition: Condition) -> String? {
         // evaluation that reaches it instead.
         return findUnsupportedCondition(raw, readers: nil)
     case .predicate(let predicate):
-        return unsupportedComparison(predicate.operator, predicate.valueFrom)
+        return isKnownOperator(predicate.operator) ? nil : "operator \(predicate.operator)"
     case .variable(let variable):
-        return unsupportedComparison(variable.operator, variable.valueFrom)
+        return isKnownOperator(variable.operator) ? nil : "operator \(variable.operator)"
     case .and(let items), .or(let items), .not(let items), .list(let items):
         for item in items {
             if let found = findUnsupportedCondition(item) { return found }
@@ -254,13 +254,6 @@ func findUnsupportedCondition(_ condition: Condition) -> String? {
     case .all, .null, .invalid, .feature, .invalidToken:
         return nil
     }
-}
-
-/// A comparison in a datafile reads no package's reader.
-private func unsupportedComparison(_ op: String, _ from: ConditionSource?) -> String? {
-    if !isKnownOperator(op) { return "operator \(op)" }
-    if case .reader(let name, _)? = from { return "valueFrom \(name)" }
-    return nil
 }
 
 /// The warning for conditions with a construct this SDK does not know. `entityKey` and
