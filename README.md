@@ -123,7 +123,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. A package evaluation's scope is the exception: its conditions answer in one dependency session, so call it only from the body it is passed to, one call at a time. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
+`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. A package evaluation's scope is the exception: its conditions answer in one dependency session, so call it only from the body it is passed to, one call at a time. It is not `Sendable`, so the Swift 6 language mode keeps it out of other tasks. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
 
 ## Context
 
@@ -1107,6 +1107,7 @@ Both library products share the package tag `v4.1.0`. SwiftPM does not declare t
 
 - `Condition` has a new case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. This is a breaking change shipped in a minor release: a `switch` over `Condition` with no `default` no longer compiles until it handles `.unsupported`.
 - Comparisons read their other side through `valueFrom`, as `ConditionPredicate.valueFrom` and `VariableCondition.valueFrom`, each a `ConditionSource`.
+- `PackageEvaluationScope` is no longer `Sendable`, so the compiler holds a package to calling a scope only from the body it is passed to. In the Swift 6 language mode, a package that keeps a scope in a `Sendable` type, or uses it from a `Task`, an actor or a `@Sendable` closure, no longer compiles, and a Dispatch closure that captures it warns. This is a breaking change in a minor release, on purpose.
 
 ## License
 

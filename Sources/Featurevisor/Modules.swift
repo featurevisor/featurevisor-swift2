@@ -66,9 +66,10 @@ public struct PackageEvaluationRequest: Sendable {
 
 /// What a package evaluation's body reads with. Its conditions answer in one dependency
 /// session, which is not safe to use from several threads or tasks at once, so call a scope
-/// only from the body it is passed to, one call at a time. Separate package evaluations are
-/// safe from concurrent callers.
-public struct PackageEvaluationScope: Sendable {
+/// only from the body it is passed to, one call at a time. It is not `Sendable`, so the Swift 6
+/// language mode keeps it out of other tasks, actors and `@Sendable` closures. Separate package
+/// evaluations are safe from concurrent callers.
+public struct PackageEvaluationScope {
     /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
     public let context: Context
     private let match: @Sendable (AnyValue, [String: ConditionReader]) -> Bool
