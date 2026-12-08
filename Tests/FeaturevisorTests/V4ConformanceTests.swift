@@ -17,7 +17,7 @@ final class V4ConformanceTests: XCTestCase {
 
     func testV9RequiredFeatureGroups() throws {
         let fixture = try v3Fixture()
-        XCTAssertEqual(fixture["version"] as? Int, 15)
+        XCTAssertEqual(fixture["version"] as? Int, 16)
         let inputs = fixture["requiredFeatureGroupInputs"] as! [[String: Bool]]
         for group in fixture["requiredFeatureGroups"] as! [[String: Any]] {
             let requirements = group["requirements"]!
