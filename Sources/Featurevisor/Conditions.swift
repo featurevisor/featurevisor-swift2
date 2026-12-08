@@ -403,6 +403,10 @@ func _allConditionsAreMatched(
     }
 }
 
+/// Whether conditions match a context, reading attributes only. Conditions holding a construct
+/// this SDK does not know never match, even under `not`, as in an evaluation, where the
+/// definition's normalization checks them once instead.
 public func allConditionsAreMatched(_ condition: Condition, context: Context) -> Bool {
-    _allConditionsAreMatched(condition, context: context)
+    guard findUnsupportedCondition(condition) == nil else { return false }
+    return _allConditionsAreMatched(condition, context: context)
 }

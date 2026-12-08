@@ -124,6 +124,18 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).count, 1)
     }
 
+    func testThePublicMatcherFailsClosedToo() throws {
+        let conditions = try JSONDecoder().decode(
+            Condition.self,
+            from: Data(#"{"not":[{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}]}"#.utf8)
+        )
+        XCTAssertFalse(allConditionsAreMatched(conditions, context: ["country": .string("nl")]))
+        XCTAssertFalse(allConditionsAreMatched(conditions, context: ["country": .string("de")]))
+        let built = Condition.not([.predicate(ConditionPredicate(attribute: "country", operator: "equalsIgnoringCase", value: .string("NL")))])
+        XCTAssertFalse(allConditionsAreMatched(built, context: ["country": .string("de")]))
+        XCTAssertTrue(allConditionsAreMatched(.not([.predicate(ConditionPredicate(attribute: "country", operator: "equals", value: .string("nl")))]), context: ["country": .string("de")]))
+    }
+
     func testConditionsBuiltInCodeAreCheckedToo() throws {
         var datafile = DatafileContent(schemaVersion: "4", revision: "1", segments: [:], features: [:])
         datafile.features["subject"] = try JSONDecoder().decode(Feature.self, from: Data(#"""
