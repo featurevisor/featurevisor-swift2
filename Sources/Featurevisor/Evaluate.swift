@@ -821,9 +821,10 @@ private func variableConditionIsMatched(_ required: VariableCondition, options: 
     if let valueFrom = required.valueFrom {
         return try readIsMatched(value, operator: required.operator, valueFrom: ConditionRead(valueFrom), options: options)
     }
-    // A variable with no value has always compared as null with a literal. Through a path it is missing.
+    // A variable with no value has always compared as null with a literal, read whole, with no
+    // path or an empty one. Through a path into it, it is missing.
     return try options.dependencies.evaluationData.valueIsMatched(
-        value == nil && required.path == nil ? .null : value,
+        value == nil && required.path?.isEmpty != false ? .null : value,
         operator: required.operator,
         expected: required.value,
         regexFlags: required.regexFlags
