@@ -266,6 +266,24 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).map { $0.details["entityKey"] }, [.string("signUp"), .string("checkout")])
     }
 
+    func testAnEntryReportsEachConstructOnceWhateverConditionsHoldIt() throws {
+        let (api, diagnostics) = try package()
+        let options = MatchConditionsOptions(type: "schema", key: "signUp", readers: ["input": { _ in .string("a") }])
+        // Two conditions with the same construct, then one with another, then the first again.
+        for text in [
+            #"{"input":"email","operator":"equalsIgnoringCase","value":"a"}"#,
+            #"[{"input":"email","operator":"equalsIgnoringCase","value":"b"}]"#,
+            #"{"input":"email","operator":"equals","valueFrom":{"session":"email"}}"#,
+            #"{"input":"email","operator":"equalsIgnoringCase","value":"a"}"#,
+        ] {
+            XCTAssertFalse(api.matchConditions(.string(text), options: options), text)
+            XCTAssertFalse(api.matchConditions(try json(text), options: options), text)
+        }
+        XCTAssertEqual(unsupported(diagnostics).map { $0.details["construct"] }, [
+            .string("operator equalsIgnoringCase"), .string("valueFrom session"),
+        ])
+    }
+
     func testAPackageNeverForgetsWhatItReported() throws {
         let (api, diagnostics) = try package()
         let readers = MatchConditionsOptions(readers: ["input": { _ in .string("a") }])

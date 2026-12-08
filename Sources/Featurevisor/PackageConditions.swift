@@ -51,7 +51,6 @@ private func packageConditionsMatch(
     if let construct {
         let entry = options.entry
         options.dependencies.evaluationData.reportUnsupportedPackageConditions(
-            conditions,
             readers: readers,
             construct: construct,
             type: entry?.type ?? "package",
