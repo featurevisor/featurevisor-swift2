@@ -100,8 +100,10 @@ private func packageConditionsMatchParsed(
             for item in items where try !packageConditionsMatchParsed(item, options: options, readers: readers) { return true }
             return false
         }
-        // A leaf only a package knows, such as `input`, is read through the package's reader.
-        if let kind = leaf.keys.first(where: { readers[$0] != nil }) {
+        // A leaf only a package knows, such as `input`, is read through the package's reader. The
+        // unknown check leaves one reader's key per leaf, so walking the few readers finds it
+        // with fewer lookups than walking the leaf's keys.
+        if let kind = readers.keys.first(where: { leaf[$0] != nil }) {
             return try readerLeafIsMatched(leaf, kind: kind, readers: readers, options: options)
         }
         return false
