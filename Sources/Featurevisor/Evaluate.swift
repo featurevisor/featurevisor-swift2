@@ -327,6 +327,17 @@ private func evaluateFeature(_ options: EvaluateOptions) throws -> Evaluation {
     let reportDiagnostic = options.dependencies.reportDiagnostic
 
     var out = Evaluation(type: type, featureKey: featureKey, reason: .noMatch)
+    // A comparison reading a feature's variable that does not exist reads nothing, as a getter
+    // finds, before the feature's flag is evaluated, so a feature whose own conditions read one
+    // never evaluates itself again. Getters keep their order and reasons.
+    if type == .variable, options.dependencyOf != nil, let variableKey,
+       options.dependencies.stickyFeatures?[featureKey] == nil,
+       let feature = evaluationData.getFeature(featureKey), feature.variablesSchema?[variableKey] == nil {
+        out = Evaluation(type: type, featureKey: featureKey, reason: .variableNotFound)
+        out.variableKey = variableKey
+        reportEvaluationDiagnostic(options.dependencies, evaluation: out, message: "Variable schema not found", level: .warn)
+        return out
+    }
     if type != .flag {
             let flagEvaluation = try evaluate(EvaluateOptions(type: .flag, featureKey: featureKey, dependencies: options.dependencies))
 
@@ -829,10 +840,19 @@ private func variableConditionIsMatched(_ required: VariableCondition, options: 
 /// and segment references cannot turn into a match.
 struct InvalidSelector: Error {}
 
-/// A known comparison written wrongly, such as with a path that is not compiled or an operator
-/// that is not text, which no build writes.
-private struct MalformedCondition: LocalizedError {
-    var errorDescription: String? { "Malformed condition" }
+/// A variable's path left as text, which no build writes, so a comparison holding one fails the
+/// evaluation, as in JavaScript.
+private struct UncompiledPath: LocalizedError {
+    var errorDescription: String? { "Variable requirement path must be compiled" }
+}
+
+/// Whether a known comparison written wrongly holds a variable's path left as text, of its own
+/// or in what its `valueFrom` reads.
+private func holdsUncompiledPath(_ raw: AnyValue) -> Bool {
+    guard case .object(let fields) = raw else { return false }
+    if case .string? = fields["path"] { return true }
+    if case .object(let from)? = fields["valueFrom"], case .string? = from["path"] { return true }
+    return false
 }
 
 /// Whether conditions read attributes only, on both sides, which needs no dependency session.
@@ -862,8 +882,12 @@ func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> 
     case .null: return false
     case .invalid: throw InvalidSelector()
     // Normalization turned every construct this SDK does not know into `.invalid`, so what is
-    // left is a known shape written wrongly, which fails the evaluation, as an uncompiled path does.
-    case .unsupported: throw MalformedCondition()
+    // left is a known shape written wrongly, such as one with no operator or a group whose value
+    // is not a list. It does not match, so the next rule is tried and `not` around it matches.
+    // Only a path left as text fails the evaluation.
+    case .unsupported(let raw):
+        if holdsUncompiledPath(raw) { throw UncompiledPath() }
+        return false
     case .predicate(let predicate):
         // Only a variable on the other side needs the dependency session. Attributes on either
         // side are read from the context alone.

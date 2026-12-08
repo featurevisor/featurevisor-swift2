@@ -3,8 +3,9 @@ import XCTest
 @testable import Featurevisor
 
 /// Runs conformance/conditions-value-from.json: comparisons whose other side is read through
-/// `valueFrom`, conditions this SDK does not know failing closed, and updates applied after the
-/// first evaluations. Each datafile is decoded as an application decodes one, so a construct
+/// `valueFrom`, conditions this SDK does not know failing closed, updates applied after the
+/// first evaluations, and malformed comparisons, which do not match and never fail the
+/// evaluation. Each datafile is decoded as an application decodes one, so a construct
 /// written for a newer release must not fail the datafile.
 final class ConditionsValueFromConformanceTests: XCTestCase {
     private struct Fixture: Decodable {
@@ -18,6 +19,9 @@ final class ConditionsValueFromConformanceTests: XCTestCase {
             let diagnostics: [ExpectedDiagnostic]?
             /// Datafiles applied in turn after the first evaluations, each followed by two more.
             let updates: [Update]?
+            /// Codes of warnings the case accepts any number of times, or not at all, since
+            /// whether to warn is each SDK's choice.
+            let tolerated: [String]?
         }
         struct Update: Decodable {
             let datafile: DatafileContent
@@ -37,11 +41,11 @@ final class ConditionsValueFromConformanceTests: XCTestCase {
     func testEveryCase() throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/conditions-value-from.json"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
-        XCTAssertEqual(fixture.version, 2)
+        XCTAssertEqual(fixture.version, 3)
         XCTAssertEqual(Set(fixture.cases.map(\.name)).count, fixture.cases.count, "every case named once")
         XCTAssertEqual(
             Dictionary(grouping: fixture.cases, by: \.group).mapValues(\.count),
-            ["unsupported": 11, "attribute": 46, "variable": 10, "feature": 10, "known": 5, "update": 6]
+            ["unsupported": 11, "attribute": 46, "variable": 10, "feature": 10, "known": 5, "update": 6, "malformed": 24]
         )
         XCTAssertEqual(fixture.cases.reduce(0) { $0 + ($1.updates?.count ?? 0) }, 13)
 
@@ -88,10 +92,14 @@ final class ConditionsValueFromConformanceTests: XCTestCase {
                     XCTAssertNotNil(actual.details["construct"]?.asString(), "\(name): details.construct")
                 }
                 // Any other warning or error would let a case expecting a flag off pass for the
-                // wrong reason, except the error a step expecting reason error is about.
+                // wrong reason, except the error a step expecting reason error is about and the
+                // warnings the case tolerates.
                 let allowsError = expected["reason"] == .string("error")
+                let tolerated = Set(testCase.tolerated ?? [])
                 let others = reported.filter { diagnostic in
-                    diagnostic.code != "condition_unsupported" && !(allowsError && diagnostic.level == .error)
+                    diagnostic.code != "condition_unsupported"
+                        && !(allowsError && diagnostic.level == .error)
+                        && !(diagnostic.level == .warn && tolerated.contains(diagnostic.code))
                 }
                 XCTAssertTrue(others.isEmpty, "\(name): other diagnostics \(others.map(\.code))")
             }

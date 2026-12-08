@@ -149,8 +149,10 @@ final class UnsupportedConditionsTests: XCTestCase {
     }
 
     func testAKnownComparisonWrittenWronglyStillLoads() throws {
-        // As JavaScript does for an uncompiled path, and sdk-v4-cases.json pins for a variable
-        // leaf, the evaluation that reaches one fails. Other flags keep working.
+        // A comparison written wrongly does not match, so `not` around it matches, as
+        // conditions-value-from.json pins. An uncompiled path is the exception: as in JavaScript,
+        // and as sdk-v4-cases.json pins for a variable leaf, the evaluation that reaches one
+        // fails. Other flags keep working.
         let datafile = """
         {"schemaVersion":"4","revision":"1","segments":{},
          "features":{
@@ -166,8 +168,11 @@ final class UnsupportedConditionsTests: XCTestCase {
         let (f, diagnostics) = instance(datafile)
         defer { f.close() }
         let context: Context = ["cartTotal": .int(5), "country": .string("de")]
-        for key in ["path", "operator", "text"] {
-            XCTAssertEqual(f.evaluateFlag(key, context: context).reason, .error, key)
+        XCTAssertEqual(f.evaluateFlag("path", context: context).reason, .error)
+        for key in ["operator", "text"] {
+            let evaluation = f.evaluateFlag(key, context: context)
+            XCTAssertEqual(evaluation.reason, .rule, key)
+            XCTAssertEqual(evaluation.enabled, true, key)
         }
         XCTAssertTrue(f.isEnabled("healthy", context))
         XCTAssertEqual(unsupported(diagnostics).count, 0)
