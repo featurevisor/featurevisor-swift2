@@ -208,7 +208,13 @@ func valueIsMatchedThrowing(
         let found = candidates.contains { candidate in values.contains { anyValueEquals($0, candidate) } }
         return op == "includesAny" ? found : !found
     case "notIncludes":
+        // It looks for one value, so a list or an object on the other side never matches, whatever
+        // the list holds, as with includes.
         guard let attr, let expected else { return false }
+        switch expected {
+        case .array, .object: return false
+        default: break
+        }
         if case .array(let values) = attr { return !values.contains(where: { anyValueEquals($0, expected) }) }
         return false
     case "in":
