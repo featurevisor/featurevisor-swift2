@@ -284,14 +284,83 @@ final class UnsupportedConditionsTests: XCTestCase {
         ])
     }
 
-    func testAPackageNeverForgetsWhatItReported() throws {
+    func testAPackageStartsOverWhatItReportedAtTheBound() throws {
         let (api, diagnostics) = try package()
         let readers = MatchConditionsOptions(readers: ["input": { _ in .string("a") }])
         for index in 0..<1_500 {
             XCTAssertFalse(api.matchConditions(try json(#"{"input":"a","operator":"equals","value":"a","note\#(index)":1}"#), options: readers))
         }
-        XCTAssertFalse(api.matchConditions(try json(#"{"input":"a","operator":"equals","value":"a","note0":1}"#), options: readers))
+        // Every construct not seen before reports, past the bound too.
         XCTAssertEqual(unsupported(diagnostics).count, 1_500)
+        // The memory started over at 1,000, so the first construct reports once more, and only once.
+        for _ in 0..<3 {
+            XCTAssertFalse(api.matchConditions(try json(#"{"input":"a","operator":"equals","value":"a","note0":1}"#), options: readers))
+        }
+        XCTAssertEqual(unsupported(diagnostics).count, 1_501)
+    }
+
+    func testReportsStartOverAtTheirBoundAndRepeatAtMostOncePerCycle() throws {
+        let reported = ConcurrencyBox<[String]>([])
+        let provider = InstanceEvaluationDataProvider(
+            datafile: DatafileContent(schemaVersion: "4", revision: "1", segments: [:], features: [:]),
+            reportDiagnostic: { diagnostic in reported.mutate { $0.append(diagnostic.details["construct"]?.asString() ?? "") } }
+        )
+        let bound = InstanceEvaluationDataProvider.unsupportedPackageConditionsBound
+        XCTAssertEqual(bound, 1_000)
+        func report(_ construct: String) {
+            provider.reportUnsupportedPackageConditions(readers: ["input": { _ in nil }], construct: construct, type: "schema", key: "signUp")
+        }
+        for _ in 0..<3 { report("operator repeated") }
+        for index in 1..<bound {
+            report("operator \(index)")
+            report("operator repeated")
+        }
+        XCTAssertEqual(reported.value.count, bound)
+        XCTAssertEqual(provider.getUnsupportedPackageConditionsCount(), bound)
+        // At the bound a construct not seen before still reports, and the memory starts over.
+        report("operator new")
+        XCTAssertEqual(reported.value.last, "operator new")
+        XCTAssertEqual(provider.getUnsupportedPackageConditionsCount(), 1)
+        // So the repeated construct reports once in this cycle, never on every call.
+        for _ in 0..<5 { report("operator repeated") }
+        XCTAssertEqual(reported.value.filter { $0 == "operator repeated" }.count, 2)
+        // Cycle after cycle, more constructs than the bound each report once, repeats inside a
+        // cycle never do, and the memory never holds more than the bound.
+        for index in 0..<(bound * 3) {
+            let before = reported.value.count
+            report("cycle \(index % (bound + 7))")
+            report("cycle \(index % (bound + 7))")
+            XCTAssertEqual(reported.value.count - before, 1)
+            XCTAssertLessThanOrEqual(provider.getUnsupportedPackageConditionsCount(), bound)
+        }
+    }
+
+    func testTheTextCacheStartsOverAtItsBound() throws {
+        let (api, diagnostics) = try package()
+        let bound = parsedConditionsBound
+        XCTAssertEqual(bound, 1_024)
+        let input: ConditionReader = { _ in .string("a") }
+        // Texts a package makes up at run time.
+        for index in 0..<(bound * 2 + 10) {
+            XCTAssertTrue(api.matchConditions(.string(#"{"attribute":"country","operator":"notEquals","value":"\#(index)"}"#)))
+            XCTAssertLessThanOrEqual(parsedConditionsCount(), bound)
+        }
+        // One text with readers of many names.
+        let text = AnyValue.string(#"{"input":"a","operator":"equals","value":"a"}"#)
+        for index in 0..<(bound + 10) {
+            XCTAssertFalse(api.matchConditions(text, options: MatchConditionsOptions(readers: ["r\(index)": input])))
+            XCTAssertTrue(api.matchConditions(text, options: MatchConditionsOptions(readers: ["input": input, "r\(index)": input])))
+            XCTAssertLessThanOrEqual(parsedConditionsCount(), bound)
+        }
+        // A text the cache let go of is checked again, and still reports once per set of readers.
+        let future = AnyValue.string(#"{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}"#)
+        let before = unsupported(diagnostics).count
+        XCTAssertFalse(api.matchConditions(future, options: MatchConditionsOptions(type: "schema", key: "again")))
+        for index in 0..<(bound + 10) {
+            _ = api.matchConditions(.string(#"{"attribute":"country","operator":"notEquals","value":"\#(index)"}"#))
+        }
+        XCTAssertFalse(api.matchConditions(future, options: MatchConditionsOptions(type: "schema", key: "again")))
+        XCTAssertEqual(unsupported(diagnostics).count - before, 1)
     }
 
     func testAPackageReportsOnceFromManyThreads() throws {

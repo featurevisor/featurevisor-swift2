@@ -392,16 +392,22 @@ private func pathParts(_ value: AnyValue) -> [VariableConditionPathPart]? {
     return parts
 }
 
-/// Conditions written as text, parsed, with what the unknown check found in them for each set of
-/// reader names, "" for nothing, since the check depends on nothing else. Guarded by its lock.
-private final class ParsedText: @unchecked Sendable {
-    let conditions: AnyValue
-    var checked: [String: String] = [:]
-    init(_ conditions: AnyValue) { self.conditions = conditions }
+/// Conditions written as text, and the names of the readers they were checked with.
+private struct CheckedText: Hashable {
+    let text: String
+    let readers: String
 }
 
+/// Text conditions, parsed, with the first construct they hold that nobody knows, for each set of
+/// reader names, since the check depends on nothing else. One lookup finds both. Guarded by its
+/// lock, and bounded, since text a package makes up at run time could otherwise grow it with every
+/// call: at the bound it starts over, which only costs parsing and checking again.
 private let parsedConditionsLock = FeaturevisorLock()
-nonisolated(unsafe) private var parsedConditionsCache: [String: ParsedText] = [:]
+let parsedConditionsBound = 1024
+nonisolated(unsafe) private var parsedConditionsCache: [CheckedText: (conditions: AnyValue, construct: String?)] = [:]
+
+/// How many texts and sets of readers the parse cache holds, for tests.
+func parsedConditionsCount() -> Int { parsedConditionsLock.withLock { parsedConditionsCache.count } }
 
 private enum ParsedConditions {
     /// The conditions, and the first construct they hold that nobody knows.
@@ -422,27 +428,21 @@ private func firstVisibleScalar(_ text: String) -> Unicode.Scalar? {
     return text.unicodeScalars.first(where: { !CharacterSet.whitespacesAndNewlines.contains($0) })
 }
 
-/// Conditions written as JSON text, as Core writes them by default, parsed and checked once.
-/// Only text that starts like JSON is parsed, so a bare segment key stays a key. Letting the
-/// texts go at the bound only costs checking them again: what was reported stays reported.
+/// Conditions written as JSON text, as Core writes them by default, parsed and checked once for
+/// each set of readers. Only text that starts like JSON is parsed, so a bare segment key stays a key.
 private func parsedConditions(_ text: String, readers: [String: ConditionReader]) -> ParsedConditions {
     guard let first = firstVisibleScalar(text), first == "{" || first == "[" || first == "\"" else { return .notJSON }
-    let names = readerNames(readers)
-    if let (parsed, checked) = parsedConditionsLock.withLock({ parsedConditionsCache[text].map { ($0, $0.checked[names]) } }) {
-        if let checked { return .parsed(parsed.conditions, checked.isEmpty ? nil : checked) }
-        let found = findUnsupportedCondition(parsed.conditions, readers: readers)
-        parsedConditionsLock.withLock { parsed.checked[names] = found ?? "" }
-        return .parsed(parsed.conditions, found)
+    let key = CheckedText(text: text, readers: readerNames(readers))
+    if let cached = parsedConditionsLock.withLock({ parsedConditionsCache[key] }) {
+        return .parsed(cached.conditions, cached.construct)
     }
     let conditions: AnyValue
     do { conditions = try JSONDecoder().decode(AnyValue.self, from: Data(text.utf8)) }
     catch { return .failed(error) }
     let found = findUnsupportedCondition(conditions, readers: readers)
-    let parsed = ParsedText(conditions)
-    parsed.checked[names] = found ?? ""
     parsedConditionsLock.withLock {
-        if parsedConditionsCache.count >= 1024 { parsedConditionsCache.removeAll() }
-        parsedConditionsCache[text] = parsed
+        if parsedConditionsCache.count >= parsedConditionsBound { parsedConditionsCache.removeAll() }
+        parsedConditionsCache[key] = (conditions, found)
     }
     return .parsed(conditions, found)
 }

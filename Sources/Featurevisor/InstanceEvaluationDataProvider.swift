@@ -20,10 +20,11 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     private var regexCache: [String: NSRegularExpression] = [:]
     /// What packages have reported holding a construct this SDK or their readers do not know, by
     /// the entry, the readers' names and the construct, so each is reported once for this
-    /// datafile under its own entry, and never again while the datafile stays. The conditions
-    /// themselves are never kept, so conditions a package builds at run time cannot grow it with
-    /// every call.
+    /// datafile under its own entry. The conditions themselves are never kept, and at its bound it
+    /// starts over, so entries a package makes up at run time cannot grow it with every call: a
+    /// construct reports again at most once each time round, and one not seen before always does.
     private var unsupportedPackageConditions: Set<UnsupportedPackageConditions> = []
+    static let unsupportedPackageConditionsBound = 1000
     private let lock = FeaturevisorLock()
 
     /// `derivesDependencyIndex` false skips what deriving a dependency index from `previous`
@@ -221,7 +222,8 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     }
 
     /// Reports a package's conditions holding a construct this SDK or the package's readers do
-    /// not know, once for each entry, set of reader names and construct while this datafile stays.
+    /// not know, once for each entry, set of reader names and construct while this datafile stays,
+    /// and once more each time the memory of what was reported starts over at its bound.
     func reportUnsupportedPackageConditions(
         readers: [String: ConditionReader],
         construct: String,
@@ -229,13 +231,26 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
         key: String?
     ) {
         let found = UnsupportedPackageConditions(type: type, key: key, readers: readers.keys.sorted(), construct: construct)
-        guard lock.withLock({ unsupportedPackageConditions.insert(found).inserted }) else { return }
+        let isNew = lock.withLock { () -> Bool in
+            // What was reported is found with one lookup.
+            guard !unsupportedPackageConditions.contains(found) else { return false }
+            if unsupportedPackageConditions.count >= Self.unsupportedPackageConditionsBound {
+                unsupportedPackageConditions.removeAll()
+            }
+            unsupportedPackageConditions.insert(found)
+            return true
+        }
+        guard isNew else { return }
         reportDiagnostic(unsupportedConditionDiagnostic(
             entityType: type,
             entityKey: key,
             construct: construct,
             featurevisorVersion: featurevisorVersion
         ))
+    }
+
+    func getUnsupportedPackageConditionsCount() -> Int {
+        lock.withLock { unsupportedPackageConditions.count }
     }
 
     func getCachedRegexCount() -> Int {
