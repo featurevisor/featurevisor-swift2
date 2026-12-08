@@ -18,6 +18,8 @@ private func anyValueEquals(_ lhs: AnyValue, _ rhs: AnyValue) -> Bool {
 /// An attribute of the context, with dots into objects, or nil when it is missing, which differs
 /// from a null value.
 func resolvePath(_ context: Context, _ path: String) -> AnyValue? {
+    // Most names have no dot, and need no split.
+    guard path.utf8.contains(UInt8(ascii: ".")) else { return context[path] }
     let parts = path.split(separator: ".").map(String.init)
     guard let first = parts.first else { return nil }
     var cursor = context[first]
