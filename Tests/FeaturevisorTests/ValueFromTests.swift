@@ -95,6 +95,15 @@ final class ValueFromTests: XCTestCase {
         XCTAssertFalse(f.isEnabled("subject", ["country": .string("nl")]))
     }
 
+    func testALiteralVariableLeafWithAnEmptyPathReadsNoValueAsMissing() throws {
+        // Only a leaf with no path compares no value as null. An empty path walks nowhere and finds nothing.
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try datafile(#"{"variable":"missing","path":[],"operator":"isNull"}"#), logLevel: .fatal))
+        defer { f.close() }
+        XCTAssertFalse(f.isEnabled("subject"))
+        f.setDatafile(try datafile(#"{"variable":"missing","path":[],"operator":"notExists"}"#), replace: true)
+        XCTAssertTrue(f.isEnabled("subject"))
+    }
+
     func testOperatorsThatTakeNoValueAndPatternsNeverCompareWithARead() throws {
         let variables = #"{"pattern":{"type":"string","defaultValue":".*"}}"#
         let context: Context = ["left": .string("x"), "other": .string(".*"), "empty": .string("")]

@@ -124,6 +124,23 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).count, 1)
     }
 
+    func testSchemaTwoNamesTheDatafilesRelease() throws {
+        let (f, diagnostics) = instance("""
+        {"schemaVersion":"2","revision":"1","featurevisorVersion":"4.99.0","segments":{},
+         "features":{"subject":{"key":"subject","bucketBy":"userId","traffic":[
+           {"key":"subject","segments":"*","percentage":100000,"allocation":[]}],
+           "force":[{"conditions":[{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}],"enabled":false}]}}}
+        """)
+        defer { f.close() }
+        XCTAssertEqual(unsupported(diagnostics).map(\.details), [[
+            "entityType": .string("feature"),
+            "entityKey": .string("subject"),
+            "construct": .string("operator equalsIgnoringCase"),
+            "featurevisorVersion": .string("4.99.0"),
+        ]])
+        XCTAssertTrue(f.isEnabled("subject", ["country": .string("nl")]))
+    }
+
     func testAReaderSourceInADatafileIsUnsupported() throws {
         let raw = #"{"attribute":"confirm","operator":"equals","valueFrom":{"input":"password"}}"#
         let decoded = try JSONDecoder().decode(Condition.self, from: Data(raw.utf8))
