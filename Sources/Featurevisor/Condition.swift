@@ -12,9 +12,11 @@ public indirect enum Condition: Codable, Equatable, Sendable {
     case or([Condition])
     case not([Condition])
     case list([Condition])
-    /// An object written for a newer release, kept as it was written: a comparison of a kind, with
-    /// a key, an operator or a `valueFrom` source this SDK does not know. Its whole conditions
-    /// block does not match, even under `not`, and reports `condition_unsupported`.
+    /// An object kept as it was written. Written for a newer release, with a comparison of a kind,
+    /// a key, an operator or a `valueFrom` source this SDK does not know, its whole conditions
+    /// block does not match, even under `not`, and reports `condition_unsupported`. A known shape
+    /// written wrongly, such as with a path that is not compiled, fails the evaluation that
+    /// reaches it.
     case unsupported(AnyValue)
 
     private enum CodingKeys: String, CodingKey {
@@ -35,28 +37,37 @@ public indirect enum Condition: Codable, Equatable, Sendable {
         }
 
         if let fields = try? decoder.container(keyedBy: ConditionKey.self) {
-            // Every key is looked at, so nothing a newer release writes is dropped silently.
-            if unsupportedConstruct(in: fields, readers: nil) != nil {
+            // Every key is looked at, so nothing a newer release writes is dropped silently. A
+            // shape this SDK does not know is kept as written, so only its own conditions fail
+            // closed. A known one written wrongly, such as an uncompiled path, is kept too, and
+            // fails the evaluation that reaches it. Either way the datafile still loads.
+            do {
+                guard unsupportedConstruct(in: fields, readers: nil) == nil else { throw ConditionUnsupported() }
+                self = try Condition(known: fields)
+            } catch {
                 self = .unsupported(try container.decode(AnyValue.self))
-                return
-            }
-            if fields.contains(ConditionKey("and")) {
-                self = .and(try fields.decode([Condition].self, forKey: ConditionKey("and")))
-            } else if fields.contains(ConditionKey("or")) {
-                self = .or(try fields.decode([Condition].self, forKey: ConditionKey("or")))
-            } else if fields.contains(ConditionKey("not")) {
-                self = .not(try fields.decode([Condition].self, forKey: ConditionKey("not")))
-            } else if fields.contains(ConditionKey("attribute")) {
-                self = .predicate(try ConditionPredicate(fields: fields))
-            } else if fields.contains(ConditionKey("variable")) {
-                self = .variable(try VariableCondition(fields: fields))
-            } else {
-                self = .feature(try FeatureCondition(fields: fields))
             }
             return
         }
 
         self = .list(try container.decode([Condition].self))
+    }
+
+    /// An object whose keys the unknown check has passed, decoded into its case.
+    private init(known fields: KeyedDecodingContainer<ConditionKey>) throws {
+        if fields.contains(ConditionKey("and")) {
+            self = .and(try fields.decode([Condition].self, forKey: ConditionKey("and")))
+        } else if fields.contains(ConditionKey("or")) {
+            self = .or(try fields.decode([Condition].self, forKey: ConditionKey("or")))
+        } else if fields.contains(ConditionKey("not")) {
+            self = .not(try fields.decode([Condition].self, forKey: ConditionKey("not")))
+        } else if fields.contains(ConditionKey("attribute")) {
+            self = .predicate(try ConditionPredicate(fields: fields))
+        } else if fields.contains(ConditionKey("variable")) {
+            self = .variable(try VariableCondition(fields: fields))
+        } else {
+            self = .feature(try FeatureCondition(fields: fields))
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -100,6 +111,8 @@ public indirect enum Condition: Codable, Equatable, Sendable {
         }
     }
 }
+
+private struct ConditionUnsupported: Error {}
 
 /// Where one side of a comparison is read: what a comparison's `valueFrom` names instead of a
 /// literal `value`, such as `{ "attribute": "billingCountry" }` or

@@ -239,7 +239,9 @@ func findUnsupportedCondition(_ conditions: AnyValue, readers: [String: Conditio
 func findUnsupportedCondition(_ condition: Condition) -> String? {
     switch condition {
     case .unsupported(let raw):
-        return findUnsupportedCondition(raw, readers: nil) ?? "comparison"
+        // Nil for a known shape written wrongly, such as an uncompiled path, which fails the
+        // evaluation that reaches it instead.
+        return findUnsupportedCondition(raw, readers: nil)
     case .predicate(let predicate):
         return unsupportedComparison(predicate.operator, predicate.valueFrom)
     case .variable(let variable):

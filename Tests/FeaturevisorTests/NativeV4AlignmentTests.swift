@@ -94,7 +94,12 @@ final class NativeV4AlignmentTests: XCTestCase {
     }
 
     func testIgnoredUnreleasedFieldsDoNotDecodeOrEvaluate() throws {
-        XCTAssertThrowsError(try datafile(features: ["subject": feature(["feature": "available", "variable": "copy", "path": "not compiled", "operator": "notNull"])]))
+        // An uncompiled path decodes, kept as written, and fails the evaluation that reaches it.
+        let uncompiled = createFeaturevisor(FeaturevisorOptions(datafile: try datafile(
+            features: ["subject": feature(["feature": "available", "variable": "copy", "path": "not compiled", "operator": "notNull"])]
+        ), logLevel: .fatal))
+        XCTAssertEqual(uncompiled.evaluateFlag("subject").reason, .error)
+        uncompiled.close()
         let f = createFeaturevisor(FeaturevisorOptions(datafile: try datafile(
             features: ["subject": feature().merging(["required": ["missing"], "requiredVariables": "malformed ignored field"], uniquingKeysWith: { _, new in new })],
             variables: ["subject": ["type": "boolean", "defaultValue": true, "requiredVariables": ["invalid": true]]]

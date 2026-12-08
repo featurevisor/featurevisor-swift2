@@ -124,6 +124,38 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertEqual(unsupported(diagnostics).count, 1)
     }
 
+    func testAKnownComparisonWrittenWronglyStillLoads() throws {
+        // As JavaScript does for an uncompiled path, and sdk-v4-cases.json pins for a variable
+        // leaf, the evaluation that reaches one fails. Other flags keep working.
+        let datafile = """
+        {"schemaVersion":"4","revision":"1","segments":{},
+         "features":{
+           "path":{"bucketBy":"userId","traffic":[
+             {"key":"path","conditions":{"not":[{"attribute":"cartTotal","operator":"lessThan","valueFrom":{"variable":"threshold","path":"a.b"}}]},"percentage":100000}]},
+           "operator":{"bucketBy":"userId","traffic":[
+             {"key":"operator","conditions":[{"not":[{"attribute":"country","operator":5,"value":"nl"}]}],"percentage":100000}]},
+           "text":{"bucketBy":"userId","traffic":[
+             {"key":"text","conditions":"{\\"not\\":[{\\"feature\\":\\"healthy\\",\\"enabled\\":\\"yes\\"}]}","percentage":100000}]},
+           "healthy":{"bucketBy":"userId","traffic":[{"key":"all","conditions":"*","percentage":100000}]}},
+         "variables":{"threshold":{"type":"object","defaultValue":{"a":{"b":10}}}}}
+        """
+        let (f, diagnostics) = instance(datafile)
+        defer { f.close() }
+        let context: Context = ["cartTotal": .int(5), "country": .string("de")]
+        for key in ["path", "operator", "text"] {
+            XCTAssertEqual(f.evaluateFlag(key, context: context).reason, .error, key)
+        }
+        XCTAssertTrue(f.isEnabled("healthy", context))
+        XCTAssertEqual(unsupported(diagnostics).count, 0)
+        XCTAssertFalse(diagnostics.value.contains { $0.code == "conditions_parse_error" })
+        // Written back as it was read.
+        let loaded = try DatafileContent.fromJSON(datafile)
+        let written = try loaded.toJSON()
+        XCTAssertTrue(written.contains(#""operator":5"#), written)
+        XCTAssertTrue(written.contains(#""path":"a.b""#), written)
+        XCTAssertEqual(try DatafileContent.fromJSON(written), loaded)
+    }
+
     func testThePublicMatcherFailsClosedToo() throws {
         let conditions = try JSONDecoder().decode(
             Condition.self,

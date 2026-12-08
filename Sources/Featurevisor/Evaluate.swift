@@ -819,6 +819,12 @@ private func variableConditionIsMatched(_ required: VariableCondition, options: 
 /// and segment references cannot turn into a match.
 struct InvalidSelector: Error {}
 
+/// A known comparison written wrongly, such as with a path that is not compiled or an operator
+/// that is not text, which no build writes.
+private struct MalformedCondition: LocalizedError {
+    var errorDescription: String? { "Malformed condition" }
+}
+
 /// Whether conditions read attributes only, on both sides, which needs no dependency session.
 func attributeOnlyCondition(_ condition: Condition) -> Bool {
     switch condition {
@@ -846,7 +852,10 @@ func matchCondition(_ condition: Condition, options: EvaluateOptions) throws -> 
     switch condition {
     case .all: return true
     case .null: return false
-    case .invalid, .unsupported: throw InvalidSelector()
+    case .invalid: throw InvalidSelector()
+    // Normalization turned every construct this SDK does not know into `.invalid`, so what is
+    // left is a known shape written wrongly, which fails the evaluation, as an uncompiled path does.
+    case .unsupported: throw MalformedCondition()
     case .predicate(let predicate):
         switch predicate.valueFrom {
         case nil, .attribute?:
