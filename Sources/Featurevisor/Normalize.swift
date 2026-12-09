@@ -59,23 +59,56 @@ func segmentCondition(_ value: GroupSegment) -> Condition {
 struct EntityNormalizer {
     let entityType: String
     let entityKey: String
-    var errors: [FeaturevisorDiagnostic] = []
+    /// The datafile's, for `condition_unsupported`.
+    var featurevisorVersion: String? = nil
+    private var parseErrors: [FeaturevisorDiagnostic] = []
+    /// The first construct this SDK does not know, in any of the entity's conditions.
+    private var unsupported: String?
     // Dependency extraction is silent and may share parses within one index build.
     // Reader normalization keeps its own entity diagnostics and lazy publication.
     var silentConditionParser: ((String) -> Condition)? = nil
 
+    init(entityType: String, entityKey: String, featurevisorVersion: String? = nil, silentConditionParser: ((String) -> Condition)? = nil) {
+        self.entityType = entityType
+        self.entityKey = entityKey
+        self.featurevisorVersion = featurevisorVersion
+        self.silentConditionParser = silentConditionParser
+    }
+
+    /// Parse errors, then one `condition_unsupported` for the whole entity.
+    var errors: [FeaturevisorDiagnostic] {
+        guard let unsupported else { return parseErrors }
+        return parseErrors + [unsupportedConditionDiagnostic(
+            entityType: entityType,
+            entityKey: entityKey,
+            construct: unsupported,
+            featurevisorVersion: featurevisorVersion
+        )]
+    }
+
+    /// Conditions as they are matched. Text is parsed, and a block holding a construct this SDK
+    /// does not know becomes `.invalid`, so it never matches, even under `not`.
     mutating func parse(_ value: Condition) -> Condition {
-        guard case .invalidToken(let raw) = value, isStringifiedCondition(raw) else { return value }
-        if let silentConditionParser { return silentConditionParser(raw) }
-        do { return try JSONDecoder().decode(Condition.self, from: Data(raw.utf8)) }
-        catch {
-            errors.append(FeaturevisorDiagnostic(
-                level: .error, code: "conditions_parse_error", message: "Error parsing conditions",
-                originalError: String(describing: error),
-                details: ["conditions": .string(raw), "entityType": .string(entityType), "entityKey": .string(entityKey)]
-            ))
-            return .invalid
+        let parsed: Condition
+        if case .invalidToken(let raw) = value, isStringifiedCondition(raw) {
+            // The dependency index reads what conditions refer to, known or not, and reports nothing.
+            if let silentConditionParser { return silentConditionParser(raw) }
+            do { parsed = try JSONDecoder().decode(Condition.self, from: Data(raw.utf8)) }
+            catch {
+                parseErrors.append(FeaturevisorDiagnostic(
+                    level: .error, code: "conditions_parse_error", message: "Error parsing conditions",
+                    originalError: String(describing: error),
+                    details: ["conditions": .string(raw), "entityType": .string(entityType), "entityKey": .string(entityKey)]
+                ))
+                return .invalid
+            }
+        } else {
+            if silentConditionParser != nil { return value }
+            parsed = value
         }
+        guard let found = findUnsupportedCondition(parsed) else { return parsed }
+        if unsupported == nil { unsupported = found }
+        return .invalid
     }
 
     mutating func select<T: Selectable>(_ value: T, legacy: Bool = false) -> T {
@@ -145,19 +178,20 @@ func normalizeLegacyDatafile(_ datafile: DatafileContent) -> (DatafileContent, [
     guard datafile.schemaVersion == "2" else { return (datafile, []) }
     var result = datafile
     var errors: [FeaturevisorDiagnostic] = []
+    let version = datafile.featurevisorVersion
     result.features = datafile.features.mapValues { $0 }
     for (key, value) in datafile.features {
-        var normalizer = EntityNormalizer(entityType: "feature", entityKey: key)
+        var normalizer = EntityNormalizer(entityType: "feature", entityKey: key, featurevisorVersion: version)
         result.features[key] = normalizer.feature(value, legacy: true)
         errors += normalizer.errors
     }
     for (key, value) in datafile.segments {
-        var normalizer = EntityNormalizer(entityType: "segment", entityKey: key)
+        var normalizer = EntityNormalizer(entityType: "segment", entityKey: key, featurevisorVersion: version)
         result.segments[key] = normalizer.segment(value, legacy: true)
         errors += normalizer.errors
     }
     for (key, value) in datafile.variables ?? [:] {
-        var normalizer = EntityNormalizer(entityType: "variable", entityKey: key)
+        var normalizer = EntityNormalizer(entityType: "variable", entityKey: key, featurevisorVersion: version)
         result.variables?[key] = normalizer.variable(value, legacy: true)
         errors += normalizer.errors
     }

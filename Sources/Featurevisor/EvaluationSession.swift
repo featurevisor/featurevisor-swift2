@@ -50,7 +50,8 @@ public struct DependencyEntry: Codable, Hashable, Sendable {
 enum DependencyOperand: Sendable {
     case flag(Bool)
     case variation(VariationValue?)
-    case variable(VariableValue)
+    /// Nil when the variable has no value, which differs from null.
+    case variable(VariableValue?)
 }
 
 struct RequirementCycleError: LocalizedError {

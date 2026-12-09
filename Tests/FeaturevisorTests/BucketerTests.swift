@@ -1,7 +1,32 @@
+import Foundation
 import XCTest
 @testable import Featurevisor
 
 final class BucketerTests: XCTestCase {
+    /// conformance/sdk-v3.json `bucketedNumbers`: keys of every length remainder and script,
+    /// hashed as UTF-8 with seed 1, and the bucketed number each gives.
+    func testPortableBucketedNumbers() throws {
+        struct Fixture: Decodable {
+            struct Case: Decodable {
+                let bucketKey: String
+                // Unsigned, so a hash above 2^31 decodes where Int has 32 bits, as on watchOS.
+                let hash: UInt32
+                let bucketedNumber: Int
+            }
+            let version: Int
+            let bucketedNumbers: [Case]
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-v3.json"))
+        let fixture = try JSONDecoder().decode(Fixture.self, from: data)
+        XCTAssertEqual(fixture.version, 16)
+        XCTAssertEqual(fixture.bucketedNumbers.count, 18)
+        for testCase in fixture.bucketedNumbers {
+            let key = testCase.bucketKey
+            XCTAssertEqual(murmurhash3(key, seed: 1), testCase.hash, "hash of \(key.debugDescription)")
+            XCTAssertEqual(getBucketedNumber(key), testCase.bucketedNumber, "bucketed number of \(key.debugDescription)")
+        }
+    }
+
     func testBucketedNumberRange() {
         let value = getBucketedNumber("123.test")
         XCTAssertGreaterThanOrEqual(value, 0)

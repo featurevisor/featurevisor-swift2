@@ -59,6 +59,44 @@ final class UnifiedSegmentTests: XCTestCase {
         XCTAssertFalse(command.runSegmentTest(segmentKey: "cycle", test: cyclic, segmentsByKey: [:], options: options).ok)
     }
 
+    func testPreflightFollowsWhatValueFromReads() throws {
+        let command = TestCommand()
+        // Two attributes need nothing from the datafile.
+        let abroad: [String: Any] = [
+            "_segments": ["abroad": ["conditions": ["attribute": "shipping", "operator": "notEquals", "valueFrom": ["attribute": "billing"]]]],
+            "assertions": [
+                ["context": ["shipping": "nl", "billing": "de"], "expectedToMatch": true],
+                ["context": ["billing": "de"], "expectedToMatch": false],
+            ],
+        ]
+        XCTAssertTrue(command.runSegmentTest(segmentKey: "abroad", test: abroad, segmentsByKey: [:], options: CLIOptions()).ok)
+
+        // A feature's variable or a global variable on the other side must be in the selected datafile.
+        let definitions: [String: Any] = [
+            "express": ["conditions": ["attribute": "cartTotal", "operator": "greaterThanOrEquals", "valueFrom": ["feature": "shipping", "variable": "minimumOrder"]]],
+            "bulk": ["conditions": ["attribute": "quantity", "operator": "greaterThan", "valueFrom": ["variable": "bulkQuantity"]]],
+        ]
+        let assertions: [[String: Any]] = [["environment": "production", "context": ["cartTotal": 3000, "quantity": 20], "expectedToMatch": true]]
+        let empty = [command.datafileCacheKey("production"): try datafile()]
+        for (segment, missing) in [("express", #"feature "shipping""#), ("bulk", #"global variable "bulkQuantity""#)] {
+            let result = command.runSegmentTest(segmentKey: segment, test: ["_segments": definitions, "assertions": assertions], segmentsByKey: [:], options: CLIOptions(), datafileCache: empty)
+            XCTAssertFalse(result.ok, segment)
+            XCTAssertTrue(result.reports.flatMap(\.messages).contains { $0.contains(missing) }, "\(result.reports)")
+        }
+        let selected = [command.datafileCacheKey("production"): try datafile([
+            "features": ["shipping": [
+                "bucketBy": "userId",
+                "variablesSchema": ["minimumOrder": ["type": "integer", "defaultValue": 2500]],
+                "traffic": [["key": "all", "conditions": "*", "percentage": 100000]],
+            ]],
+            "variables": ["bulkQuantity": ["type": "integer", "defaultValue": 10]],
+        ])]
+        for segment in ["express", "bulk"] {
+            let result = command.runSegmentTest(segmentKey: segment, test: ["_segments": definitions, "assertions": assertions], segmentsByKey: [:], options: CLIOptions(), datafileCache: selected)
+            XCTAssertTrue(result.ok, "\(segment): \(result.reports)")
+        }
+    }
+
     func testSelectedTargetSpecializationWinsAndSyntheticGatesDoNotCover() throws {
         let selected = try datafile([
             "segments": ["eligible": ["conditions": "*"]],

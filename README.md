@@ -67,7 +67,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
 Add the package with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.1.0")
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0")
 ```
 
 Then add the product to your target:
@@ -123,7 +123,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
+`Featurevisor`, its children and the OpenFeature provider are safe to use from concurrent callers. A package evaluation's scope is the exception: its conditions answer in one dependency session, so call it only from the body it is passed to, one call at a time. It is not `Sendable`, so the Swift 6 language mode keeps it out of other tasks. Module, diagnostic and event callbacks are `@Sendable`, so synchronize any mutable state they capture. Callbacks can call the instance again.
 
 ## Context
 
@@ -476,13 +476,21 @@ let f = createFeaturevisor(
 f.setLogLevel(.debug)
 ```
 
+The Swift SDK does not report `condition_read_missing`, the optional `.debug` diagnostic for a comparison that [reads its other side](https://featurevisor.com/docs/conditions/#compare-with-another-value) and finds nothing on one side.
+
 Every diagnostic has a `level`, a `code`, a `message` and a `details` dictionary. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. `module`, `moduleName` and `originalError` say where an error came from, when known.
 
 ### Evaluation errors
 
 `conditions_parse_error` is an `.error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `setDatafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
+Replacing an entity, either in a full replacement or a partial merge, allows its diagnostic to fire again. Retained entities do not repeat it.
+
 The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `setDatafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `.conditionsUnmet`.
+
+A comparison written wrongly, which lint refuses and Core never writes, does not match and never fails the evaluation: the next rule is tried, and `not` around it matches. Examples are a comparison with no `operator` or one that is not text, a feature leaf whose `enabled` is not true or false or whose `variation` is not text, a group whose value is not a list, a fraction in a variable's path, and a read of a variable that does not exist, which reports `variable_not_found`. A variable path left as text, which no build writes, still fails the evaluation.
+
+`condition_unsupported` is a `.warn` diagnostic for conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know. Its `details` contain `entityType`, `entityKey`, `construct`, naming what the SDK did not know, and the datafile's `featurevisorVersion`. It fires once per definition and datafile, and a package's conditions, such as a schema's, report it too, once for each entry, set of readers and construct. The SDK remembers up to 1,000 of these reports and then starts over, so a construct can report once more after that, but never on every call. The whole conditions block that holds the construct evaluates to `false`, even under `not`, as a parse failure does, and a datafile holding it still decodes. Upgrade the SDK, or keep the construct out of the datafile with [`engines`](https://featurevisor.com/docs/targets/#applications-on-older-sdks) on its target.
 
 Dependency cycles fail the whole evaluation with reason `.error`. SDK evaluation errors return the ordinary `false` or `nil` result, and other entities keep working.
 
@@ -606,7 +614,7 @@ f.removeModule("audit")
 A package, such as [schemas](#schemas), reads the datafile through the `FeaturevisorModuleApi` `setup` receives:
 
 - `getEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `getEntryKeys(section)` lists a section's keys.
-- `matchConditions(_:context:options:)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`.
+- `matchConditions(_:context:options:)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ "input": "email" }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
 - `evaluate(PackageEvaluationRequest(type:key:context:)) { scope in ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with type `.entry` and `entry` naming the package's type and key, and the conditions the closure answers with `scope.matchConditions(_:readers:)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, with `dependencyOf.type` `.entry` and `dependencyOf.entry` naming the package's entry. The API holds the instance weakly, so keep the instance for as long as a module uses it.
@@ -887,7 +895,7 @@ Closing more than once does nothing more. An evaluation already in progress fini
 The package exposes `FeaturevisorOpenFeature` as a separate library product using OpenFeature Swift 0.7.0. Targets using it should declare both package dependencies:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.1.0"),
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0"),
 .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.0"))
 ```
 
@@ -1078,7 +1086,7 @@ To check runtime command selection against an already built Node.js monorepo:
 ```bash
 swift build
 node scripts/test-runtime-commands.mjs ../featurevisor .build/debug/featurevisor
-bash scripts/test-release.sh 4.1.0
+bash scripts/test-release.sh 4.2.0
 ```
 
 These checks create temporary flat, environment and sets projects without changing the monorepo or downloading packages.
@@ -1095,7 +1103,13 @@ To verify the public products from clean consumer packages:
 ./scripts/verify-consumers.sh
 ```
 
-Both library products share the package tag `v4.1.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.1.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
+Both library products share the package tag `v4.2.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.2.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
+
+### Release notes for 4.2.0
+
+- `Condition` has a new case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. This is a breaking change shipped in a minor release: a `switch` over `Condition` with no `default` no longer compiles until it handles `.unsupported`.
+- Comparisons read their other side through `valueFrom`, as `ConditionPredicate.valueFrom` and `VariableCondition.valueFrom`, each a `ConditionSource`.
+- `PackageEvaluationScope` is no longer `Sendable`, so the compiler holds a package to calling a scope only from the body it is passed to. In the Swift 6 language mode, a package that keeps a scope in a `Sendable` type, or uses it from a `Task`, an actor or a `@Sendable` closure, no longer compiles, and a Dispatch closure that captures it warns. This is a breaking change in a minor release, on purpose.
 
 ## License
 

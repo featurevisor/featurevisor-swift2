@@ -15,7 +15,11 @@ private func anyValueEquals(_ lhs: AnyValue, _ rhs: AnyValue) -> Bool {
     }
 }
 
-private func resolvePath(_ context: Context, _ path: String) -> AnyValue? {
+/// An attribute of the context, with dots into objects, or nil when it is missing, which differs
+/// from a null value.
+func resolvePath(_ context: Context, _ path: String) -> AnyValue? {
+    // Most names have no dot, and need no split.
+    guard path.utf8.contains(UInt8(ascii: ".")) else { return context[path] }
     let parts = path.split(separator: ".").map(String.init)
     guard let first = parts.first else { return nil }
     var cursor = context[first]
@@ -204,7 +208,13 @@ func valueIsMatchedThrowing(
         let found = candidates.contains { candidate in values.contains { anyValueEquals($0, candidate) } }
         return op == "includesAny" ? found : !found
     case "notIncludes":
+        // It looks for one value, so a list or an object on the other side never matches, whatever
+        // the list holds, as with includes.
         guard let attr, let expected else { return false }
+        switch expected {
+        case .array, .object: return false
+        default: break
+        }
         if case .array(let values) = attr { return !values.contains(where: { anyValueEquals($0, expected) }) }
         return false
     case "in":
@@ -280,18 +290,52 @@ func valueIsMatchedThrowing(
     }
 }
 
+/// Operators that match when only the other side of a comparison is missing.
+private let negativeOperators: Set<String> = [
+    "notEquals", "notIn", "notIncludes", "notIncludesAny", "notContains", "semverNotEquals",
+]
+
+/// Operators that take no value, which never compare with a read.
+private let unaryOperators: Set<String> = ["exists", "notExists", "isNull", "notNull", "empty", "notEmpty"]
+
+/// Compares two reads, the left side and what `valueFrom` reads, where nil is missing. A missing
+/// side follows one safe rule: no operator matches a missing left side, and with only the other
+/// side missing, each negative operator matches as the complement of its positive one. Patterns
+/// are never read, and operators that take no value never compare with a read.
+func readsAreMatched(_ value: AnyValue?, _ other: AnyValue?, operator op: String) throws -> Bool {
+    guard let value, op != "matches", op != "notMatches", !unaryOperators.contains(op) else { return false }
+    guard let other else { return negativeOperators.contains(op) }
+    return try valueIsMatchedThrowing(value, operator: op, expected: other, getRegex: noPatterns)
+}
+
+/// Patterns return before a read is compared, so no regular expression is ever asked for.
+private func noPatterns(_ pattern: String, _ flags: String?) throws -> NSRegularExpression {
+    throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "A read is never a pattern"])
+}
+
 private func conditionIsMatchedThrowing(
     _ condition: ConditionPredicate,
     context: Context,
     getRegex: FeaturevisorRegexProvider
 ) throws -> Bool {
-    try valueIsMatchedThrowing(
+    if let from = condition.valueFrom { return try attributesAreMatched(condition, from, context: context) }
+    return try valueIsMatchedThrowing(
         resolvePath(context, condition.attribute),
         operator: condition.operator,
         expected: condition.value,
         regexFlags: condition.regexFlags,
         getRegex: getRegex
     )
+}
+
+/// An attribute compared with what `valueFrom` reads, apart from comparisons with a literal so
+/// theirs stays as it was. Only another attribute is read from the context alone. A variable
+/// needs the dependency session, which an evaluation opens before it gets here.
+@inline(never)
+private func attributesAreMatched(_ condition: ConditionPredicate, _ from: ConditionSource, context: Context) throws -> Bool {
+    guard case .attribute(let other) = from else { return false }
+    let value = resolvePath(context, condition.attribute)
+    return try readsAreMatched(value, value == nil ? nil : resolvePath(context, other), operator: condition.operator)
 }
 
 func conditionIsMatched(_ condition: ConditionPredicate, context: Context) -> Bool {
@@ -321,6 +365,31 @@ private func hasExplicitTimezone(_ value: String) -> Bool {
     ) != nil
 }
 
+/// One comparison against a context. One that cannot be answered, such as with an invalid
+/// pattern, reports `condition_match_error` and does not match.
+func comparisonIsMatched(
+    _ predicate: ConditionPredicate,
+    context: Context,
+    reportDiagnostic: FeaturevisorDiagnosticHandler?,
+    getRegex: FeaturevisorRegexProvider
+) -> Bool {
+    do {
+        return try conditionIsMatchedThrowing(predicate, context: context, getRegex: getRegex)
+    } catch {
+        reportDiagnostic?(FeaturevisorDiagnostic(
+            level: .warn,
+            code: "condition_match_error",
+            message: error.localizedDescription,
+            originalError: String(describing: error),
+            details: [
+                "condition": .string(String(describing: predicate)),
+                "context": .object(context),
+            ]
+        ))
+        return false
+    }
+}
+
 func _allConditionsAreMatched(
     _ condition: Condition,
     context: Context,
@@ -330,24 +399,10 @@ func _allConditionsAreMatched(
     switch condition {
     case .all:
         return true
-    case .null, .invalid, .feature, .variable, .invalidToken:
+    case .null, .invalid, .feature, .variable, .invalidToken, .unsupported:
         return false
     case .predicate(let predicate):
-        do {
-            return try conditionIsMatchedThrowing(predicate, context: context, getRegex: getRegex)
-        } catch {
-            reportDiagnostic?(FeaturevisorDiagnostic(
-                level: .warn,
-                code: "condition_match_error",
-                message: error.localizedDescription,
-                originalError: String(describing: error),
-                details: [
-                    "condition": .string(String(describing: predicate)),
-                    "context": .object(context),
-                ]
-            ))
-            return false
-        }
+        return comparisonIsMatched(predicate, context: context, reportDiagnostic: reportDiagnostic, getRegex: getRegex)
     case .and(let list):
         return !list.isEmpty && list.allSatisfy {
             _allConditionsAreMatched($0, context: context, reportDiagnostic: reportDiagnostic, getRegex: getRegex)
@@ -367,6 +422,10 @@ func _allConditionsAreMatched(
     }
 }
 
+/// Whether conditions match a context, reading attributes only. Conditions holding a construct
+/// this SDK does not know never match, even under `not`, as in an evaluation, where the
+/// definition's normalization checks them once instead.
 public func allConditionsAreMatched(_ condition: Condition, context: Context) -> Bool {
-    _allConditionsAreMatched(condition, context: context)
+    guard findUnsupportedCondition(condition) == nil else { return false }
+    return _allConditionsAreMatched(condition, context: context)
 }

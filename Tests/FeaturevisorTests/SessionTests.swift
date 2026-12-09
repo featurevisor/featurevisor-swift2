@@ -325,7 +325,7 @@ final class SessionTests: XCTestCase {
 
     func testSignedZeroContextsWithOneRequesterDoNotShareMemo() throws {
         let reads = ConcurrencyBox(0)
-        let values = ConcurrencyBox<[AnyValue]>([])
+        let values = ConcurrencyBox<[AnyValue?]>([])
         let module = FeaturevisorModule(name: "signed-zero-direct", beforeEvaluation: { options in
             guard options.variableKey == "root" else { return options }
             let identity = DependencyOf(type: .variable, variableKey: "leaf")

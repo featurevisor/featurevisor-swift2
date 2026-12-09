@@ -45,12 +45,19 @@ func preflightSegmentReferences(_ key: String, datafile: DatafileContent, defini
         } else if let list = raw as? [Any] {
             for item in list { walk(item, legacyFeatures: legacyFeatures) }
         } else if let object = raw as? [String: Any] {
-            if let variable = object["variable"] as? String { pending.append((nil, object["feature"] as? String, variable)) }
-            else if let feature = object["feature"] as? String { pending.append((nil, feature, nil)) }
-            else if object["attribute"] == nil {
+            if !read(object) && object["attribute"] == nil {
                 for name in ["and", "or", "not"] { if let children = object[name] { walk(children, legacyFeatures: legacyFeatures) } }
             }
+            // A comparison's other side can read a global variable or a feature's variable too.
+            if let from = object["valueFrom"] as? [String: Any], !(from["attribute"] is String) { _ = read(from) }
         }
+    }
+    /// Adds the feature or variable one side of a comparison reads, and says whether it reads one.
+    func read(_ side: [String: Any]) -> Bool {
+        if let variable = side["variable"] as? String { pending.append((nil, side["feature"] as? String, variable)) }
+        else if let feature = side["feature"] as? String { pending.append((nil, feature, nil)) }
+        else { return false }
+        return true
     }
     func selectors(_ entry: [String: Any]) {
         walk(entry["conditions"])

@@ -230,9 +230,11 @@ public struct VariableCondition: Codable, Equatable, Sendable {
     public var `operator`: String
     public var value: AnyValue?
     public var regexFlags: String?
+    /// Where the other side is read instead of `value`, such as an attribute or another variable.
+    public var valueFrom: ConditionSource?
 
     private enum CodingKeys: String, CodingKey {
-        case feature, variable, path, `operator`, value, regexFlags
+        case feature, variable, path, `operator`, value, regexFlags, valueFrom
     }
 
     public init(
@@ -241,7 +243,8 @@ public struct VariableCondition: Codable, Equatable, Sendable {
         path: [VariableConditionPathPart]? = nil,
         operator op: String,
         value: AnyValue? = nil,
-        regexFlags: String? = nil
+        regexFlags: String? = nil,
+        valueFrom: ConditionSource? = nil
     ) {
         self.feature = feature
         self.variable = variable
@@ -249,18 +252,22 @@ public struct VariableCondition: Codable, Equatable, Sendable {
         self.operator = op
         self.value = value
         self.regexFlags = regexFlags
+        self.valueFrom = valueFrom
     }
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        feature = try container.decodeIfPresent(String.self, forKey: .feature)
-        variable = try container.decode(String.self, forKey: .variable)
-        path = try container.decodeIfPresent([VariableConditionPathPart].self, forKey: .path)
-        `operator` = try container.decode(String.self, forKey: .operator)
-        value = container.contains(.value)
-            ? (try container.decodeIfPresent(AnyValue.self, forKey: .value) ?? .null)
-            : nil
-        regexFlags = try container.decodeIfPresent(String.self, forKey: .regexFlags)
+        try self.init(fields: decoder.container(keyedBy: ConditionKey.self))
+    }
+
+    /// From the container a condition was checked in, so each object is opened once.
+    init(fields: KeyedDecodingContainer<ConditionKey>) throws {
+        feature = try fields.decodeIfPresent(String.self, forKey: ConditionKey("feature"))
+        variable = try fields.decode(String.self, forKey: ConditionKey("variable"))
+        path = try fields.decodeIfPresent([VariableConditionPathPart].self, forKey: ConditionKey("path"))
+        `operator` = try fields.decode(String.self, forKey: ConditionKey("operator"))
+        value = try decodedValue(fields)
+        regexFlags = try fields.decodeIfPresent(String.self, forKey: ConditionKey("regexFlags"))
+        valueFrom = try fields.decodeIfPresent(ConditionSource.self, forKey: ConditionKey("valueFrom"))
     }
 }
 
