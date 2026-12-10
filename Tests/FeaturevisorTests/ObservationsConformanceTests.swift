@@ -12,6 +12,7 @@ final class ObservationsConformanceTests: XCTestCase {
     private static let known: [String: Set<String>] = [
         "beforeEvaluation": ["context", "throwFor", "featureKey"],
         "afterEvaluation": ["type", "set"],
+        "bucketKey": ["throws"],
         "observeEvaluation": ["throws"],
     ]
     private static let settable: Set<String> = ["enabled", "reason", "details", "variationValue", "variableValue"]
@@ -81,6 +82,9 @@ final class ObservationsConformanceTests: XCTestCase {
                 }
                 return changed
             }
+        }
+        if spec["bucketKey"]?.asObject()?["throws"] == .bool(true) {
+            module.bucketKey = { _ in throw ModuleError() }
         }
         if spec["observeEvaluation"]?.asObject()?["throws"] == .bool(true) {
             module.observeEvaluation = { _, _ in throw ModuleError() }
@@ -259,7 +263,8 @@ final class ObservationsConformanceTests: XCTestCase {
         XCTAssertThrowsError(try Self.module(["beforeEvaluation": .object(["skip": .bool(true)])], index: 0))
         XCTAssertThrowsError(try Self.module(["observeEvaluation": .object(["slow": .bool(true)])], index: 0))
         XCTAssertThrowsError(try Self.module(["afterEvaluation": .object(["type": .string("flag"), "set": .object(["ruleKey": .string("x")])])], index: 0))
-        XCTAssertThrowsError(try Self.module(["bucketKey": .object([:])], index: 0))
+        XCTAssertThrowsError(try Self.module(["bucketKey": .object(["returns": .string("x")])], index: 0))
+        XCTAssertThrowsError(try Self.module(["bucketValue": .object(["throws": .bool(true)])], index: 0))
     }
 }
 
