@@ -115,7 +115,7 @@ public struct EvaluateOptions: Sendable {
 func beforeModules(_ options: EvaluateOptions) throws -> EvaluateOptions {
     let session = options.dependencies.session
     var updated = options
-    for module in updated.dependencies.modulesManager.getEvaluationModules() {
+    for module in options.dependencies.modulesManager.getEvaluationModules() {
         if let before = module.beforeEvaluation {
             let previousData = updated.dependencies.evaluationData
             let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
@@ -165,7 +165,8 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
            let defaultVariable = named.dependencies.defaultVariableValue {
             evaluation.variableValue = defaultVariable
         }
-        membership = named.dependencies.modulesManager.getMembership()
+        // The instance's own modules, from the options the call began with, whatever a module's options hold.
+        membership = options.dependencies.modulesManager.getMembership()
         for module in membership.evaluation {
             guard let after = module.afterEvaluation else { continue }
             hooked = true
@@ -178,7 +179,7 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
         session.endRoot()
         options.dependencies.stickySource?.clear()
     }
-    let observers = hooked ? named.dependencies.modulesManager.getObservers() : membership.observers
+    let observers = hooked ? options.dependencies.modulesManager.getObservers() : membership.observers
     if !observers.isEmpty {
         observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
     }
@@ -196,7 +197,7 @@ private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: E
         options.dependencies.stickySource?.clear()
     }
     guard options.dependencyOf == nil || !isDependencyFailure(error) else { return evaluation }
-    let observers = named.dependencies.modulesManager.getObservers()
+    let observers = options.dependencies.modulesManager.getObservers()
     if !observers.isEmpty {
         observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
     }
