@@ -292,14 +292,21 @@ public struct FeaturevisorModule: Sendable {
 
     public var name: String?
     public var setup: (@Sendable (FeaturevisorModuleApi) -> Void)?
-    /// Runs before every evaluation, a package's included, and may change its options. An
-    /// error it throws fails the evaluation, and none of the phase's changes apply.
+    /// Runs before every evaluation, a package's included, and may change its options by
+    /// returning changed ones, a new context included. What it gets is its own copy, so the
+    /// other evaluations of a call never see a change it makes. An error it throws fails the
+    /// evaluation, and none of the phase's changes apply.
     public var beforeEvaluation: (@Sendable (EvaluateOptions) throws -> EvaluateOptions)?
-    public var bucketKey: (@Sendable (ConfigureBucketKeyOptions) -> String)?
-    public var bucketValue: (@Sendable (ConfigureBucketValueOptions) -> Int)?
+    /// Changes the key a feature's users are bucketed by. An error it throws fails the evaluation,
+    /// which skips `afterEvaluation` and keeps the call's default.
+    public var bucketKey: (@Sendable (ConfigureBucketKeyOptions) throws -> String)?
+    /// Changes the bucket a user falls in, from 0 to 100,000. An error it throws fails the
+    /// evaluation as one `bucketKey` throws does.
+    public var bucketValue: (@Sendable (ConfigureBucketValueOptions) throws -> Int)?
     /// Runs after every evaluation that completes, a package's included, in registration
-    /// order, and may replace it. Check `type` before changing one. An error it throws fails
-    /// the evaluation.
+    /// order, and may replace it by returning another, its own copy changed or a new one. A new
+    /// one that names no feature, global variable or entry keeps the key of what was evaluated.
+    /// Check `type` before changing one. An error it throws fails the evaluation.
     public var afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) throws -> Evaluation)?
     /// Sees every evaluation the caller gets, errors included, once each, after
     /// `afterEvaluation` and after the evaluation's dependency session has ended, so an
@@ -314,8 +321,8 @@ public struct FeaturevisorModule: Sendable {
         name: String? = nil,
         setup: (@Sendable (FeaturevisorModuleApi) -> Void)? = nil,
         beforeEvaluation: (@Sendable (EvaluateOptions) throws -> EvaluateOptions)? = nil,
-        bucketKey: (@Sendable (ConfigureBucketKeyOptions) -> String)? = nil,
-        bucketValue: (@Sendable (ConfigureBucketValueOptions) -> Int)? = nil,
+        bucketKey: (@Sendable (ConfigureBucketKeyOptions) throws -> String)? = nil,
+        bucketValue: (@Sendable (ConfigureBucketValueOptions) throws -> Int)? = nil,
         afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) throws -> Evaluation)? = nil,
         observeEvaluation: (@Sendable (Evaluation, ObserveEvaluationOptions) throws -> Void)? = nil,
         close: (@Sendable () throws -> Void)? = nil

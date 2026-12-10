@@ -323,11 +323,11 @@ public final class Featurevisor: @unchecked Sendable {
                     body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
                     return
                 }
-                self.readPackage(request, module: module, body)
+                self.readPackage(request, body)
             },
             evaluate: { [weak self] request, body in
                 guard let self else { return answerWithoutModules(request, body) }
-                return self.answerPackage(request, module: module, body)
+                return self.answerPackage(request, body)
             }
         )
     }
@@ -343,7 +343,6 @@ public final class Featurevisor: @unchecked Sendable {
     /// the body's result is returned, nothing answers, and nothing is observed.
     private func readPackage(
         _ request: PackageEvaluationRequest,
-        module: FeaturevisorModule,
         _ body: (PackageEvaluationScope) -> Void
     ) {
         let options = packageOptions(request)
@@ -378,7 +377,7 @@ public final class Featurevisor: @unchecked Sendable {
                 return matched
             } catch {
                 session.clearFatal()
-                self?.reportPackageError(error, type: request.type, key: request.key, module: module)
+                self?.reportPackageError(error, type: request.type, key: request.key)
                 return false
             }
         })
@@ -389,7 +388,6 @@ public final class Featurevisor: @unchecked Sendable {
     /// in any phase, is kept, and the evaluation answers `.error` with it.
     private func answerPackage(
         _ request: PackageEvaluationRequest,
-        module: FeaturevisorModule,
         _ body: (PackageAnswerScope) throws -> PackageAnswer
     ) -> Evaluation {
         let options = packageOptions(request)
@@ -416,6 +414,8 @@ public final class Featurevisor: @unchecked Sendable {
                 guard let after = module.afterEvaluation else { continue }
                 observers = nil
                 evaluation = try after(evaluation, scope.options)
+                // A new evaluation keeps the entry's key, before the next module or an observer sees it.
+                evaluation.keepKey(of: options)
             }
         } catch {
             observers = nil
@@ -443,18 +443,18 @@ public final class Featurevisor: @unchecked Sendable {
         return evaluation
     }
 
-    private func reportPackageError(_ error: Error, type: String, key: String?, module: FeaturevisorModule) {
+    /// A package's condition that could not be answered, reported by the instance, as JavaScript
+    /// reports it, so every subscriber hears it, the calling module's own included.
+    private func reportPackageError(_ error: Error, type: String, key: String?) {
         var details: [String: AnyValue] = ["type": .string(type)]
         if let key { details["key"] = .string(key) }
-        var diagnostic = FeaturevisorDiagnostic(
+        reportDiagnostic(FeaturevisorDiagnostic(
             level: .error,
             code: "evaluation_error",
             message: "matchConditions failed",
-            originalError: String(describing: error),
+            originalError: errorText(error),
             details: details
-        )
-        if let name = module.name { diagnostic.module = name }
-        reportDiagnostic(diagnostic, sourceModule: module)
+        ))
     }
 
     /// A package's conditions, answered in one dependency session of their own,
@@ -485,17 +485,7 @@ public final class Featurevisor: @unchecked Sendable {
             try session.throwIfFatal()
             return matched
         } catch {
-            var details: [String: AnyValue] = ["type": .string(type)]
-            if let key = options.key { details["key"] = .string(key) }
-            var diagnostic = FeaturevisorDiagnostic(
-                level: .error,
-                code: "evaluation_error",
-                message: "matchConditions failed",
-                originalError: String(describing: error),
-                details: details
-            )
-            if let name = module.name { diagnostic.module = name }
-            reportDiagnostic(diagnostic, sourceModule: module)
+            reportPackageError(error, type: type, key: options.key)
             return false
         }
     }

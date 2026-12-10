@@ -407,6 +407,19 @@ public struct Evaluation: Codable, Sendable {
         get { storage.fields.error }
         set { ensureUnique(); storage.fields.error = newValue }
     }
+
+    /// Names an evaluation a module returned new, without the feature, global variable or entry it
+    /// read, after what was evaluated, so it keeps its key before the next module or an observer
+    /// sees it. One that names any keeps it.
+    mutating func keepKey(of options: EvaluateOptions) {
+        if options.type == .entry {
+            if storage.fields.entry == nil { entry = options.entry }
+        } else if options.globalVariable {
+            if storage.fields.key == nil { variableKey = options.variableKey }
+        } else if storage.fields.featureKey == nil {
+            featureKey = options.featureKey
+        }
+    }
 }
 
 public struct OverrideOptions: Sendable {

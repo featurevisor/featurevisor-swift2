@@ -147,30 +147,38 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
         return evaluationFailed(error, options: options, named: options, ownsRoot: ownsRoot)
     }
     var evaluation: Evaluation
-    // The observers as the after phase found them, kept while no afterEvaluation runs, since
-    // nothing else runs between there and observing. A hook that ran may have changed them.
-    let membership: ModuleMembership
-    var hooked = false
     do {
         session.updateCurrent(DependencyOf(named))
 
         evaluation = try evaluate(named)
         try session.throwIfFatal()
-        if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
-           let defaultVariation = named.dependencies.defaultVariationValue {
-            evaluation.variationValue = defaultVariation
-        }
-        if evaluation.type == .variable, evaluation.variableValue == nil,
-           !(evaluation.reason == .conditionsUnmet && evaluation.globalVariable?.compose != nil),
-           let defaultVariable = named.dependencies.defaultVariableValue {
-            evaluation.variableValue = defaultVariable
-        }
+    } catch {
+        // A failure while evaluating, such as a bucket key hook's, skips afterEvaluation and keeps
+        // the call's default, as a completed evaluation does. A dependency's fails the whole call.
+        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot, keepsDefault: !isDependencyFailure(error))
+    }
+    if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
+       let defaultVariation = named.dependencies.defaultVariationValue {
+        evaluation.variationValue = defaultVariation
+    }
+    if evaluation.type == .variable, evaluation.variableValue == nil,
+       !(evaluation.reason == .conditionsUnmet && evaluation.globalVariable?.compose != nil),
+       let defaultVariable = named.dependencies.defaultVariableValue {
+        evaluation.variableValue = defaultVariable
+    }
+    // The observers as the after phase found them, kept while no afterEvaluation runs, since
+    // nothing else runs between there and observing. A hook that ran may have changed them.
+    let membership: ModuleMembership
+    var hooked = false
+    do {
         // The instance's own modules, from the options the call began with, whatever a module's options hold.
         membership = options.dependencies.modulesManager.getMembership()
         for module in membership.evaluation {
             guard let after = module.afterEvaluation else { continue }
             hooked = true
             evaluation = try after(evaluation, named)
+            // A new evaluation keeps the key, before the next module or an observer sees it.
+            evaluation.keepKey(of: named)
         }
     } catch {
         return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot)
@@ -190,8 +198,14 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
 /// once its session has ended, observed unless it is a dependency whose failure fails the
 /// evaluation that asked for it, which is seen through that one.
 @inline(never)
-private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool) -> Evaluation {
-    let evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool, keepsDefault: Bool = false) -> Evaluation {
+    var evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+    // A feature's variation or variable that failed while evaluating answers the call's default,
+    // as JavaScript's does. A global variable's getter applies it itself.
+    if keepsDefault, !named.globalVariable {
+        if named.type == .variation, let value = named.dependencies.defaultVariationValue { evaluation.variationValue = value }
+        if named.type == .variable, let value = named.dependencies.defaultVariableValue { evaluation.variableValue = value }
+    }
     if ownsRoot {
         options.dependencies.session.endRoot()
         options.dependencies.stickySource?.clear()
@@ -316,8 +330,10 @@ func evaluate(_ options: EvaluateOptions) throws -> Evaluation {
     return try evaluateFeature(options)
 }
 
+/// The bucket key and value of a feature, through every module's `bucketKey` and `bucketValue`. An
+/// error a hook throws fails the evaluation.
 @inline(never)
-private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (String, Int) {
+private func bucketFeature(_ feature: Feature, options: EvaluateOptions) throws -> (String, Int) {
     let featureKey = options.featureKey
     let context = options.dependencies.context
     let modulesManager = options.dependencies.modulesManager
@@ -325,7 +341,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         var bucketKey = rawBucketKey
         for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketKey {
-                bucketKey = transform(ConfigureBucketKeyOptions(
+                bucketKey = try transform(ConfigureBucketKeyOptions(
                     featureKey: featureKey,
                     context: context,
                     bucketBy: feature.bucketBy,
@@ -337,7 +353,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         var bucketValue = getBucketedNumber(bucketKey)
         for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketValue {
-                bucketValue = transform(ConfigureBucketValueOptions(
+                bucketValue = try transform(ConfigureBucketValueOptions(
                     featureKey: featureKey,
                     bucketKey: bucketKey,
                     context: context,
@@ -388,7 +404,7 @@ private func evaluateFeatureFlag(_ options: EvaluateOptions) throws -> Evaluatio
         out.enabled = false
         return out
     }
-    let (bucketKey, bucketValue) = bucketFeature(feature, options: options)
+    let (bucketKey, bucketValue) = try bucketFeature(feature, options: options)
     out.bucketKey = bucketKey
     out.bucketValue = bucketValue
     for traffic in feature.traffic {
@@ -567,7 +583,7 @@ private func evaluateFeature(_ options: EvaluateOptions) throws -> Evaluation {
 
 
 
-        let (bucketKey, bucketValue) = bucketFeature(feature, options: options)
+        let (bucketKey, bucketValue) = try bucketFeature(feature, options: options)
         let matchedTraffic = try feature.traffic.first { traffic in
             guard let conditions = traffic.conditions else { return false }
             return try conditionsAreMatched(conditions, options: options)
@@ -1083,17 +1099,19 @@ private func evaluateGlobalVariable(_ variableKey: VariableKey, options: Evaluat
             case .variable(let value): return value ?? .null
             }
         }
+        // A composition that cannot be read fails whoever reads the variable, as a dependency failure
+        // does: a variable composing it fails too, and the call that began the session reports it once.
         switch compose {
         case .alias(let key):
-            guard !key.isEmpty else { throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid composition source"]) }
+            guard !key.isEmpty else { throw RequirementEvaluationError(message: "Invalid composition source") }
             initialValue = try read(nil, key)
         case .members(let entries):
-            guard !entries.isEmpty else { throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empty composition"]) }
+            guard !entries.isEmpty else { throw RequirementEvaluationError(message: "Empty composition") }
             var value: [String: AnyValue] = [:]
             for entry in entries {
                 guard !entry.key.isEmpty, !unsafeMutationKeysForRequirements.contains(entry.key),
                       entry.feature != nil || entry.variable != nil else {
-                    throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid composition property"])
+                    throw RequirementEvaluationError(message: "Invalid composition property")
                 }
                 value[entry.key] = try read(entry.feature, entry.variable, variation: entry.variation == true)
             }
