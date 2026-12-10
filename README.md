@@ -1074,6 +1074,8 @@ Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID value
 
 <!-- FEATUREVISOR_DOCS_END -->
 
+Each release's notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 <a id="getting-aggregate-evaluations"></a>
 
 <a id="getting-evaluations"></a>
@@ -1117,34 +1119,6 @@ To verify the public products from clean consumer packages:
 ```
 
 Both library products share the package tag `v4.3.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.3.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
-
-### Release notes for 4.3.0
-
-- Every evaluation runs four phases once each: `beforeEvaluation`, the evaluation, `afterEvaluation` and the new `observeEvaluation`, which sees what the caller gets with where it came from, `.application`, `.dependency` or `.bulk`, in `ObserveEvaluationOptions`, which has a public initializer for testing an observer. An error it throws reports `module_observer_error` once per module and datafile.
-- `beforeEvaluation` and `afterEvaluation` may throw, which fails the evaluation. A closure passed to `FeaturevisorModule` compiles as before. Code that calls a module's hook itself, or keeps one in a variable of the old function type, needs `try` or the throwing type.
-- `Evaluation` gained `key`, the entry it read, `entry` and `details` for a package's evaluation, and `typeName`. A package's evaluation writes its own type as `type`, such as `schema`, and `key` names the entry, so what is written reads back equal.
-- `EvaluationReason` has a new case, `.package`, a package's own reason as its text, and reasons compare by their text. It reads any text, where text naming none of its cases read as nil or failed to decode before, and a package's answer naming one of its cases is that case. This is a breaking change in a minor release: a `switch` over `EvaluationReason` with no `default` no longer compiles until it handles `.package`.
-- The module API's `evaluate` was renamed `read`, unchanged, and a new `evaluate` answers for a package's entry with a `PackageAnswer`, through `afterEvaluation` and `observeEvaluation`, returning an `Evaluation`. Its closure gets a `PackageAnswerScope`, whose `matchConditions` throws once a condition has failed the answer. A package written for the old `evaluate` no longer compiles, and `FeaturevisorModuleApi`'s initializer takes the old closure as `read:`. This ships in a minor release, on purpose, and the schemas package is part of this package, so it upgrades with the SDK. `afterEvaluation` now sees package evaluations, so a module that changes every evaluation without checking its type changes those too.
-- A schema validation answers through the new `evaluate`, so modules observe it, and its result follows what `afterEvaluation` returns. A mutation whose condition fails, such as one reading a dependency cycle, fails the value closed with one `refineError`, where before it failed only itself, and nothing is worded for the issues the value no longer reports.
-- A failed evaluation is named as a successful one would be: its `key` and `featureKey` name the feature a module's `beforeEvaluation` redirected to, where they named the feature asked for before, and observers get the context the modules left.
-- A dependency read twice by the same evaluation is evaluated once whatever the context holds. A context with a NaN, an infinity, or values nested more than 64 deep or more than 4,096 in all made it evaluate, and reach `afterEvaluation`, twice before. A context is compared by its storage first, so a large one costs a dependency read no more than a small one. Two evaluations that read the same dependency each get it evaluated and observed, since a module may answer each of them differently. The memo is off for a read when anything changes meanwhile, on another thread or from a module, such as a module added or removed, the datafile, the context or sticky values. Then the dependency is evaluated and observed twice, and the answers stay right.
-- `getFeatureEvaluations` evaluates a variation only for a feature with variations, as JavaScript does, so modules see no variation evaluation of a feature without them, and no `no_variations` warning is reported for one. A feature without variations no longer has a `variation` in the result, where a default variation appeared before.
-- An evaluation's `error` gives an error a module throws as it describes itself.
-- An error a module throws fails the evaluation. A trap in a module, such as an index out of range or a failed precondition, ends the process, since Swift cannot catch one.
-- A module is added before its setup runs, so it takes part in evaluations its own setup triggers. JavaScript registers a module after its setup. A `FeaturevisorModule` is a value, so changing one's hooks after `add` changes nothing.
-- When an `afterEvaluation` returns an evaluation with a changed `featureKey`, `key` follows it, since `key` is computed from `featureKey`. JavaScript keeps the key it set before.
-- A module's `bucketKey` and `bucketValue` may throw, as its other hooks do. A closure passed to `FeaturevisorModule` compiles as before. The evaluation fails while evaluating, so it skips `afterEvaluation`, reports one `evaluation_error`, even for a variation or a variable whose flag failed, and keeps the call's default variation or variable value, which a failed evaluation never had before.
-- A new `Evaluation` a module's `afterEvaluation` returns without a `featureKey`, a global variable's `variableKey` or a package's `entry` gets the one that was evaluated, so its `key` stays for the modules after it, observers and the caller.
-- A condition that fails in the module API's `read` or `matchConditions` reports `evaluation_error` to every diagnostic subscriber, the calling module's own included, with no `module`, as a failed `evaluate` does, and its `originalError` is the error's message. Before, the calling module's own subscription never heard it.
-- A global variable whose composition cannot be read, such as one composing a reserved key, fails whoever reads it, as a dependency cycle does: a variable composing it answers `.error` with one `evaluation_error`, where it composed `null` before.
-- A failed variation or variable returns the call's default whatever failed: a module's `beforeEvaluation` or `afterEvaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it with reason `.error`. Before, a failure in `beforeEvaluation`, `afterEvaluation` or a dependency, such as a cycle, returned `nil`, and so did a global variable's detailed evaluation.
-- The OpenFeature provider maps a reason a module sets as text, such as `.package("rule")`, as the SDK's own case, which it equals.
-
-### Release notes for 4.2.0
-
-- `Condition` has a new case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. This is a breaking change shipped in a minor release: a `switch` over `Condition` with no `default` no longer compiles until it handles `.unsupported`.
-- Comparisons read their other side through `valueFrom`, as `ConditionPredicate.valueFrom` and `VariableCondition.valueFrom`, each a `ConditionSource`.
-- `PackageEvaluationScope` is no longer `Sendable`, so the compiler holds a package to calling a scope only from the body it is passed to. In the Swift 6 language mode, a package that keeps a scope in a `Sendable` type, or uses it from a `Task`, an actor or a `@Sendable` closure, no longer compiles, and a Dispatch closure that captures it warns. This is a breaking change in a minor release, on purpose.
 
 ## License
 
