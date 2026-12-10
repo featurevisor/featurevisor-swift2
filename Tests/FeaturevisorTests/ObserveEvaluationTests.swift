@@ -154,6 +154,26 @@ final class ObserveEvaluationTests: XCTestCase {
         XCTAssertEqual(count("evaluation_error", diagnostics), 1)
     }
 
+    /// The memo compares every value a context can hold, so a dependency read twice is observed once
+    /// whatever the context holds. JSON has no NaN or infinity, so no fixture can pin this.
+    func testObservesADependencyReadTwiceOnceWhateverTheContextHolds() throws {
+        var deep: AnyValue = .int(1)
+        for _ in 0..<100 { deep = .array([deep]) }
+        let values: [(String, AnyValue)] = [
+            ("nan", .double(.nan)), ("infinity", .double(-.infinity)), ("negative zero", .double(-0.0)),
+            ("deep", deep), ("wide", .array(Array(repeating: .string("x"), count: 5000))),
+        ]
+        for (name, value) in values {
+            let seen = ConcurrencyBox<[Seen]>([])
+            let (f, _, _) = try setup([observer(seen)], context: ["userId": .string("user-1"), "input": value])
+
+            // `de` fails the first rule after it read `paid`, and the second reads it again.
+            XCTAssertTrue(f.isEnabled("twice", ["country": .string("de")]), name)
+
+            XCTAssertEqual(seen.value.map(\.description), ["flag paid rule dependency", "flag twice rule application"], name)
+        }
+    }
+
     func testSeesBulkReadsAsBulkAChildsIncludedAndAChildsOtherReadsAsApplication() throws {
         let seen = ConcurrencyBox<[Seen]>([])
         let (f, _, _) = try setup([observer(seen)])
