@@ -153,9 +153,9 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
         evaluation = try evaluate(named)
         try session.throwIfFatal()
     } catch {
-        // A failure while evaluating, such as a bucket key hook's, skips afterEvaluation and keeps
-        // the call's default, as a completed evaluation does. A dependency's fails the whole call.
-        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot, keepsDefault: !isDependencyFailure(error))
+        // A failure while evaluating, such as a bucket key hook's, skips afterEvaluation. The call's
+        // default applies, as it does to a completed evaluation. A dependency's fails the whole call.
+        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot)
     }
     if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
        let defaultVariation = named.dependencies.defaultVariationValue {
@@ -198,14 +198,12 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
 /// once its session has ended, observed unless it is a dependency whose failure fails the
 /// evaluation that asked for it, which is seen through that one.
 @inline(never)
-private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool, keepsDefault: Bool = false) -> Evaluation {
+private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool) -> Evaluation {
     var evaluation = evaluationFailure(error, options: named, report: ownsRoot)
-    // A feature's variation or variable that failed while evaluating answers the call's default,
-    // as JavaScript's does. A global variable's getter applies it itself.
-    if keepsDefault, !named.globalVariable {
-        if named.type == .variation, let value = named.dependencies.defaultVariationValue { evaluation.variationValue = value }
-        if named.type == .variable, let value = named.dependencies.defaultVariableValue { evaluation.variableValue = value }
-    }
+    // A failed variation or variable answers the call's default, whatever failed and a global
+    // variable included. A dependency never has the caller's default, since its options carry none.
+    if named.type == .variation, let value = named.dependencies.defaultVariationValue { evaluation.variationValue = value }
+    if named.type == .variable, let value = named.dependencies.defaultVariableValue { evaluation.variableValue = value }
     if ownsRoot {
         options.dependencies.session.endRoot()
         options.dependencies.stickySource?.clear()

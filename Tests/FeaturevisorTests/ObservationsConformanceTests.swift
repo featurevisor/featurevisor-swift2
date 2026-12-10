@@ -11,7 +11,7 @@ final class ObservationsConformanceTests: XCTestCase {
     /// The phases and parts of a module the fixture can describe, which the runner builds.
     private static let known: [String: Set<String>] = [
         "beforeEvaluation": ["context", "throwFor", "featureKey"],
-        "afterEvaluation": ["type", "set"],
+        "afterEvaluation": ["type", "set", "throwFor"],
         "bucketKey": ["throws"],
         "observeEvaluation": ["throws"],
     ]
@@ -32,10 +32,10 @@ final class ObservationsConformanceTests: XCTestCase {
         options.type == .entry ? options.entry?.type ?? "entry" : options.type.rawValue
     }
 
-    /// The key an evaluation's options name: the feature's, or a package entry's, and none for a global variable.
+    /// The key an evaluation's options name: the feature's, a package entry's, or a global variable's.
     private static func keyOf(_ options: EvaluateOptions) -> String? {
         if options.type == .entry { return options.entry?.key }
-        return options.globalVariable ? nil : options.featureKey
+        return options.globalVariable ? options.variableKey : options.featureKey
     }
 
     /// A module that behaves as the fixture describes it. Every part is read before the case adds any module.
@@ -66,10 +66,15 @@ final class ObservationsConformanceTests: XCTestCase {
         }
         if let after = spec["afterEvaluation"]?.asObject() {
             let type = after["type"]?.asString()
+            let throwFor = after["throwFor"]?.asObject()
             let set = after["set"]?.asObject() ?? [:]
             for field in set.keys where !settable.contains(field) { throw Refused("the runner cannot set \(field)") }
             module.afterEvaluation = { evaluation, _ in
-                guard evaluation.typeName == type else { return evaluation }
+                if let throwFor, throwFor["type"]?.asString() == evaluation.typeName,
+                   throwFor["key"]?.asString() == evaluation.key {
+                    throw ModuleError()
+                }
+                guard let type, evaluation.typeName == type else { return evaluation }
                 var changed = evaluation
                 for (field, value) in set {
                     switch field {
@@ -180,6 +185,12 @@ final class ObservationsConformanceTests: XCTestCase {
                 let method = call["method"]?.asString() ?? ""
                 let args = call["args"]?.asArray() ?? []
                 let child = call["child"]?.asObject().map { f.spawn($0) }
+                // A getter's options come after its keys and its context, which args may leave out.
+                let options = OverrideOptions(
+                    defaultVariationValue: call["options"]?.asObject()?["defaultVariationValue"]?.asString(),
+                    defaultVariableValue: call["options"]?.asObject()?["defaultVariableValue"]
+                )
+                let context = args.compactMap { $0.asObject() }.first ?? [:]
                 var value: AnyValue?
                 switch method {
                 case "setDatafile":
@@ -192,14 +203,14 @@ final class ObservationsConformanceTests: XCTestCase {
                     value = .bool(child?.isEnabled(key) ?? f.isEnabled(key))
                 case "getVariation":
                     let key = args[0].asString()!
-                    value = (child?.getVariation(key) ?? f.getVariation(key)).map(AnyValue.string) ?? .null
+                    value = (child?.getVariation(key, context, options) ?? f.getVariation(key, context, options)).map(AnyValue.string) ?? .null
                 case "getVariable":
                     if args.count > 1 {
                         let (feature, variable) = (args[0].asString()!, args[1].asString()!)
-                        value = (child.map { $0.getVariable(feature, variable) } ?? f.getVariable(feature, variable)) ?? .null
+                        value = (child.map { $0.getVariable(feature, variable, context, options) } ?? f.getVariable(feature, variable, context, options)) ?? .null
                     } else {
                         let key = args[0].asString()!
-                        value = (child.map { $0.getVariable(key) } ?? f.getVariable(key)) ?? .null
+                        value = (child.map { $0.getVariable(key, context, options) } ?? f.getVariable(key, context, options)) ?? .null
                     }
                 case "getFeatureEvaluations":
                     let context = args.first?.asObject() ?? [:]

@@ -140,18 +140,19 @@ final class EvaluationContractLessonsTests: XCTestCase {
         }
     }
 
-    /// A dependency's failure, such as a cycle, fails the whole call, which keeps no default, as in
-    /// JavaScript.
-    func testADependencyFailureKeepsNoDefault() throws {
+    /// A dependency's failure, such as a cycle, fails the whole call, which answers the call's
+    /// default, as in JavaScript.
+    func testADependencyFailureAnswersTheCallsDefault() throws {
         let (seen, after) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
         let (f, _, diagnostics) = try setup([recorder(seen, after)])
 
-        XCTAssertNil(f.getVariation("cyclic", [:], OverrideOptions(defaultVariationValue: "fallback")))
-        XCTAssertNil(f.getVariable("cyclic", "limit", [:], OverrideOptions(defaultVariableValue: .int(9))))
+        XCTAssertEqual(f.getVariation("cyclic", [:], OverrideOptions(defaultVariationValue: "fallback")), "fallback")
+        XCTAssertEqual(f.getVariable("cyclic", "limit", [:], OverrideOptions(defaultVariableValue: .int(9))), .int(9))
+        XCTAssertNil(f.getVariation("cyclic"))
 
         XCTAssertEqual(after.value, [])
-        XCTAssertEqual(seen.value, ["variation cyclic error application", "variable cyclic error application"])
-        XCTAssertEqual(diagnostics.value, ["evaluation_error", "evaluation_error"])
+        XCTAssertEqual(seen.value, ["variation cyclic error application", "variable cyclic error application", "variation cyclic error application"])
+        XCTAssertEqual(diagnostics.value, ["evaluation_error", "evaluation_error", "evaluation_error"])
     }
 
     // MARK: A new evaluation a module returns
