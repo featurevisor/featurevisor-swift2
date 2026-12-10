@@ -261,7 +261,7 @@ let label = f.getVariable(
 )
 ```
 
-A default counts as given whenever it is set, so `.string("")`, `.int(0)`, `.bool(false)` and `.null` are all valid defaults.
+A default counts as given whenever it is set, so `.string("")`, `.int(0)`, `.bool(false)` and `.null` are all valid defaults. An evaluation that fails, such as when a [module](#modules)'s bucket key hook throws, answers the default too, unless a dependency it reads fails, such as a cycle, which fails the whole call.
 
 ## Evaluate everything at once
 
@@ -587,7 +587,9 @@ let audit = FeaturevisorModule(
 )
 ```
 
-`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. `afterEvaluation` runs only for an evaluation that completes, so one that failed skips it. Either may throw, which fails the evaluation with reason `.error` and one `evaluation_error`. When a `beforeEvaluation` throws, none of its phase's changes apply, so the failed evaluation is named as asked. A module without evaluation closures, such as a package's, costs evaluations nothing.
+`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. `afterEvaluation` runs only for an evaluation that completes, so one that failed skips it. Either may throw, which fails the evaluation with reason `.error` and one `evaluation_error`. When a `beforeEvaluation` throws, none of its phase's changes apply, so the failed evaluation is named as asked. `bucketKey` and `bucketValue` may throw too, which fails the evaluation while evaluating: it skips `afterEvaluation`, reports one `evaluation_error` even for a variation or a variable, which read their flag first, and keeps the call's default value. A module without evaluation closures, such as a package's, costs evaluations nothing.
+
+A module changes the options or the evaluation by returning them. What it gets is its own copy, its context included, so a change it does not return reaches no one, and the other evaluations of a call never see it. A new `Evaluation` it returns without a `featureKey`, a global variable's `variableKey` or a package's `entry` gets the one that was evaluated, so its `key` stays.
 
 They run for a package's evaluations too, such as a [schema](#schemas) validation, with type `.entry` and `entry` naming the schema, its `type` `schema` and its `key`, instead of a `featureKey`, so context `beforeEvaluation` adds reaches the schema's conditions too, and the evaluation's `typeName` is `schema`. A module that changes every evaluation in `afterEvaluation` changes the validation's answer too, so check `type` before changing one.
 
@@ -1128,6 +1130,11 @@ Both library products share the package tag `v4.2.0`. SwiftPM does not declare t
 - A dependency read twice by the same evaluation is evaluated once whatever the context holds. A context with a NaN, an infinity, or values nested more than 64 deep or more than 4,096 in all made it evaluate, and reach `afterEvaluation`, twice before. A context is compared by its storage first, so a large one costs a dependency read no more than a small one. Two evaluations that read the same dependency each get it evaluated and observed, since a module may answer each of them differently.
 - `getFeatureEvaluations` evaluates a variation only for a feature with variations, as JavaScript does, so modules see no variation evaluation of a feature without them, and no `no_variations` warning is reported for one. A feature without variations no longer has a `variation` in the result, where a default variation appeared before.
 - An evaluation's `error` gives an error a module throws as it describes itself.
+- A module's `bucketKey` and `bucketValue` may throw, as its other hooks do. A closure passed to `FeaturevisorModule` compiles as before. The evaluation fails while evaluating, so it skips `afterEvaluation`, reports one `evaluation_error`, even for a variation or a variable whose flag failed, and keeps the call's default variation or variable value, which a failed evaluation never had before.
+- A new `Evaluation` a module's `afterEvaluation` returns without a `featureKey`, a global variable's `variableKey` or a package's `entry` gets the one that was evaluated, so its `key` stays for the modules after it, observers and the caller.
+- A condition that fails in the module API's `read` or `matchConditions` reports `evaluation_error` to every diagnostic subscriber, the calling module's own included, with no `module`, as a failed `evaluate` does, and its `originalError` is the error's message. Before, the calling module's own subscription never heard it.
+- A global variable whose composition cannot be read, such as one composing a reserved key, fails whoever reads it, as a dependency cycle does: a variable composing it answers `.error` with one `evaluation_error`, where it composed `null` before.
+- The OpenFeature provider maps a reason a module sets as text, such as `.package("rule")`, as the SDK's own case, which it equals.
 
 ### Release notes for 4.2.0
 
