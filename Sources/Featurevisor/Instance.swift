@@ -390,37 +390,32 @@ public final class Featurevisor: @unchecked Sendable {
         let options = packageOptions(request)
         let session = options.dependencies.session
         let ownsRoot = session.beginRoot(options.dependencyOf!)
-        var named = options
+        // Holds the options after every beforeEvaluation, which apply whole or not at all.
         var state: PackageAnswerState?
         var evaluation: Evaluation
-        var observers: [FeaturevisorModule]?
+        // The observers as the after phase found them, kept while no afterEvaluation runs.
+        var observers: [ModuleObserver]?
         do {
-            named = try beforeModules(options)
-            let scope = PackageAnswerState(options: named)
+            let scope = PackageAnswerState(options: try beforeModules(options))
             state = scope
-            let answer = try body(PackageAnswerScope(context: named.dependencies.context, state: scope))
+            let answer = try body(PackageAnswerScope(context: scope.options.dependencies.context, state: scope))
             // A failed condition fails the answer whatever the body did with it.
             if let failure = scope.failure { throw failure }
             // An error is thrown, so it has its error and its diagnostic, and afterEvaluation never gets it.
-            if answer.reason == EvaluationReason.error.rawValue {
-                throw PackageAnswerError(type: request.type, key: request.key)
-            }
-            evaluation = Evaluation(type: .entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason))
-            evaluation.entry = options.entry
-            evaluation.details = answer.details
+            if answer.reason == "error" { throw PackageAnswerError(type: request.type, key: request.key) }
+            // A package's own reason, kept as its text: equality reads `.package("rule")` as `.rule`.
+            evaluation = Evaluation(entry: options.entry, reason: .package(answer.reason), details: answer.details)
             let membership = modulesManager.getMembership()
             observers = membership.observers
             for module in membership.evaluation {
                 guard let after = module.afterEvaluation else { continue }
                 observers = nil
-                evaluation = try after(evaluation, named)
+                evaluation = try after(evaluation, scope.options)
             }
         } catch {
             observers = nil
             let failure = state?.failure ?? error
-            evaluation = Evaluation(type: .entry, reason: .error)
-            evaluation.entry = options.entry
-            evaluation.error = errorText(failure)
+            evaluation = Evaluation(entry: options.entry, reason: .error, error: errorText(failure))
             var diagnostic = FeaturevisorDiagnostic(
                 level: .error,
                 code: "evaluation_error",
@@ -437,7 +432,9 @@ public final class Featurevisor: @unchecked Sendable {
         }
         let observing = observers ?? modulesManager.getObservers()
         if !observing.isEmpty {
-            observe(evaluation, by: observing, source: .application, context: named.dependencies.context, dependencies: options.dependencies)
+            // The context the modules left, or the one it began with when their phase failed.
+            let context = state?.options.dependencies.context ?? options.dependencies.context
+            observe(evaluation, by: observing, source: .application, context: context, dependencies: options.dependencies)
         }
         return evaluation
     }

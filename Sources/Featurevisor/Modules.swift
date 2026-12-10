@@ -183,17 +183,13 @@ func answerWithoutModules(
     _ request: PackageEvaluationRequest,
     _ body: (PackageAnswerScope) throws -> PackageAnswer
 ) -> Evaluation {
-    var evaluation: Evaluation
+    let entry = DependencyEntry(type: request.type, key: request.key)
     do {
         let answer = try body(PackageAnswerScope(context: request.context) { _, _ in false })
-        evaluation = Evaluation(type: .entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason))
-        evaluation.details = answer.details
+        return Evaluation(entry: entry, reason: .package(answer.reason), details: answer.details)
     } catch {
-        evaluation = Evaluation(type: .entry, reason: .error)
-        evaluation.error = errorText(error)
+        return Evaluation(entry: entry, reason: .error, error: errorText(error))
     }
-    evaluation.entry = DependencyEntry(type: request.type, key: request.key)
-    return evaluation
 }
 
 public struct FeaturevisorModuleApi: Sendable {
@@ -340,15 +336,29 @@ public struct FeaturevisorModule: Sendable {
     }
 }
 
+/// A module's `observeEvaluation`, with what reporting its failure needs. Observing iterates these
+/// rather than the modules, whose many closures a copy of each would retain and release.
+final class ModuleObserver: Sendable {
+    let id: UUID
+    let name: String?
+    let observe: @Sendable (Evaluation, ObserveEvaluationOptions) throws -> Void
+
+    init(_ module: FeaturevisorModule, _ observe: @escaping @Sendable (Evaluation, ObserveEvaluationOptions) throws -> Void) {
+        id = module.id
+        name = module.name
+        self.observe = observe
+    }
+}
+
 /// The modules evaluations run, read once per phase: those with an evaluation hook, and
 /// those that observe. Built when modules change, so a getter with neither checks two counts.
 final class ModuleMembership: Sendable {
     let evaluation: [FeaturevisorModule]
-    let observers: [FeaturevisorModule]
+    let observers: [ModuleObserver]
 
     init(_ modules: [FeaturevisorModule]) {
         evaluation = modules.filter(\.takesPartInEvaluations)
-        observers = modules.filter { $0.observeEvaluation != nil }
+        observers = modules.compactMap { module in module.observeEvaluation.map { ModuleObserver(module, $0) } }
     }
 }
 
@@ -449,7 +459,7 @@ final class ModulesManager: @unchecked Sendable {
     }
 
     /// The modules that observe, read where observing begins.
-    func getObservers() -> [FeaturevisorModule] {
+    func getObservers() -> [ModuleObserver] {
         lock.withLock { membership.observers }
     }
 

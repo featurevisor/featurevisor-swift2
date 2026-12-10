@@ -261,6 +261,15 @@ public struct Evaluation: Codable, Sendable {
         storage = EvaluationStorage(EvaluationFields(type: type, featureKey: featureKey, reason: reason))
     }
 
+    /// A package's evaluation of its entry, built whole.
+    init(entry: DependencyEntry?, reason: EvaluationReason, details: AnyValue? = nil, error: String? = nil) {
+        var fields = EvaluationFields(type: .entry, reason: reason)
+        fields.entry = entry
+        fields.details = details
+        fields.error = error
+        storage = EvaluationStorage(fields)
+    }
+
     public init(from decoder: Decoder) throws {
         storage = EvaluationStorage(try EvaluationFields(from: decoder))
     }

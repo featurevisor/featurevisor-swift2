@@ -137,16 +137,21 @@ func beforeModules(_ options: EvaluateOptions) throws -> EvaluateOptions {
 func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
     let session = options.dependencies.session
     let ownsRoot = session.beginRoot(DependencyOf(options))
-    // The options after every beforeEvaluation, which name a failed evaluation as a
-    // successful one would be, and give observers the context the modules left.
-    var named = options
-    var evaluation: Evaluation
-    // The observers as the after phase found them, kept while no afterEvaluation runs, since
-    // nothing else runs between there and observing. Nil reads them again when observing begins.
-    var observers: [FeaturevisorModule]?
-    var observed = true
+    // The options after every beforeEvaluation, which name the evaluation, and give observers the
+    // context the modules left. The phase applies whole or not at all, so a failure in it names
+    // the evaluation as asked.
+    let named: EvaluateOptions
     do {
         named = try beforeModules(options)
+    } catch {
+        return evaluationFailed(error, options: options, named: options, ownsRoot: ownsRoot)
+    }
+    var evaluation: Evaluation
+    // The observers as the after phase found them, kept while no afterEvaluation runs, since
+    // nothing else runs between there and observing. A hook that ran may have changed them.
+    let membership: ModuleMembership
+    var hooked = false
+    do {
         session.updateCurrent(DependencyOf(named))
 
         evaluation = try evaluate(named)
@@ -160,28 +165,40 @@ func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
            let defaultVariable = named.dependencies.defaultVariableValue {
             evaluation.variableValue = defaultVariable
         }
-        let membership = named.dependencies.modulesManager.getMembership()
-        observers = membership.observers
+        membership = named.dependencies.modulesManager.getMembership()
         for module in membership.evaluation {
             guard let after = module.afterEvaluation else { continue }
-            observers = nil
+            hooked = true
             evaluation = try after(evaluation, named)
         }
     } catch {
-        observers = nil
-        // A dependency whose failure fails the evaluation that asked for it is seen through that one.
-        observed = options.dependencyOf == nil || !isDependencyFailure(error)
-        evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot)
     }
     if ownsRoot {
         session.endRoot()
         options.dependencies.stickySource?.clear()
     }
-    if observed {
-        let observing = observers ?? named.dependencies.modulesManager.getObservers()
-        if !observing.isEmpty {
-            observe(evaluation, by: observing, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
-        }
+    let observers = hooked ? named.dependencies.modulesManager.getObservers() : membership.observers
+    if !observers.isEmpty {
+        observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
+    }
+    return evaluation
+}
+
+/// A failed evaluation, named by `named`, the options after every `beforeEvaluation` that applied,
+/// once its session has ended, observed unless it is a dependency whose failure fails the
+/// evaluation that asked for it, which is seen through that one.
+@inline(never)
+private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool) -> Evaluation {
+    let evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+    if ownsRoot {
+        options.dependencies.session.endRoot()
+        options.dependencies.stickySource?.clear()
+    }
+    guard options.dependencyOf == nil || !isDependencyFailure(error) else { return evaluation }
+    let observers = named.dependencies.modulesManager.getObservers()
+    if !observers.isEmpty {
+        observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
     }
     return evaluation
 }
@@ -208,16 +225,15 @@ func isDependencyFailure(_ error: Error) -> Bool {
 @inline(never)
 func observe(
     _ evaluation: Evaluation,
-    by observers: [FeaturevisorModule],
+    by observers: [ModuleObserver],
     source: ObserveEvaluationOptions.Source,
     context: Context,
     dependencies: EvaluateDependencies
 ) {
     let options = ObserveEvaluationOptions(source: source, context: context)
     for module in observers {
-        guard let observeEvaluation = module.observeEvaluation else { continue }
         do {
-            try observeEvaluation(evaluation, options)
+            try module.observe(evaluation, options)
         } catch {
             guard dependencies.evaluationData.recordObserverFailure(module.id) else { continue }
             var details: [String: AnyValue] = ["type": .string(evaluation.typeName)]
