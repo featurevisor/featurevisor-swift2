@@ -254,8 +254,14 @@ public final class FeaturevisorOpenFeatureProvider: FeatureProvider, @unchecked 
         return metadata
     }
 
+    /// The SDK's own case for a reason a module set as text, such as `.package("rule")`, so a
+    /// `switch` reads it as equality does.
+    private func known(_ value: EvaluationReason) -> EvaluationReason {
+        EvaluationReason(rawValue: value.rawValue) ?? value
+    }
+
     private func reason(_ value: EvaluationReason) -> String {
-        switch value {
+        switch known(value) {
         case .featureNotFound, .variableNotFound, .noVariations, .error: return Reason.error.rawValue
         case .variableComposed, .forced, .sticky, .rule, .variableOverrideVariation, .variableOverrideRule: return Reason.targetingMatch.rawValue
         case .allocated: return Reason.split.rawValue
@@ -265,7 +271,7 @@ public final class FeaturevisorOpenFeatureProvider: FeatureProvider, @unchecked 
     }
 
     private func errorCode(_ value: EvaluationReason) -> ErrorCode? {
-        switch value {
+        switch known(value) {
         case .featureNotFound, .variableNotFound, .noVariations: return .flagNotFound
         case .error: return .general
         default: return nil
@@ -274,7 +280,7 @@ public final class FeaturevisorOpenFeatureProvider: FeatureProvider, @unchecked 
 
     private func errorMessage(_ evaluation: Evaluation) -> String {
         if let error = evaluation.error { return error }
-        switch evaluation.reason {
+        switch known(evaluation.reason) {
         case .featureNotFound: return "Feature \"\(evaluation.featureKey ?? "")\" was not found"
         case .variableNotFound: return "Variable \"\(evaluation.variableKey ?? "")\" was not found for feature \"\(evaluation.featureKey ?? "")\""
         case .noVariations: return "Feature \"\(evaluation.featureKey ?? "")\" has no variations"
