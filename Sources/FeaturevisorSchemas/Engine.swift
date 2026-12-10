@@ -1,6 +1,12 @@
 import Featurevisor
 import Foundation
 
+/// Set once a condition fails a schema's evaluation, which then answers `.error`, so the walk
+/// words no more issues: the caller never gets them, and nothing of the application's runs on them.
+final class Halt {
+    var conditionFailed = false
+}
+
 /// One validation: where issues go and how they are worded.
 final class Run {
     let schema: String
@@ -16,24 +22,30 @@ final class Run {
     var depth = 0
     /// Answers conditions in the schema's package evaluation, with the context its modules leave.
     let match: Matcher
+    /// Says when a condition failed the schema's evaluation, in a validation that answers through it.
+    let halt: Halt?
 
     init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?,
-         match: @escaping Matcher, trial: Bool = false) {
+         match: @escaping Matcher, trial: Bool = false, halt: Halt? = nil) {
         self.schema = schema
         self.sources = sources
         self.translate = translate
         self.match = match
         self.trial = trial
+        self.halt = halt
     }
 
+    /// Whether a condition failed the evaluation, after which nothing is worded.
+    var halted: Bool { halt?.conditionFailed == true }
+
     func trialRun() -> Run {
-        let run = Run(schema: schema, sources: sources, translate: translate, match: match, trial: true)
+        let run = Run(schema: schema, sources: sources, translate: translate, match: match, trial: true, halt: halt)
         run.depth = depth
         return run
     }
 
     func untranslated() -> Run {
-        Run(schema: schema, sources: sources, translate: nil, match: match)
+        Run(schema: schema, sources: sources, translate: nil, match: match, halt: halt)
     }
 }
 
@@ -78,7 +90,8 @@ enum Engine {
     static func report(_ run: Run, _ at: Position, _ code: IssueCode, _ params: [String: AnyValue], own: String? = nil) {
         run.failed = true
         if shapeCodes.contains(code) { run.shapes.append(at.path) }
-        if run.trial { return }
+        // Once a condition failed the evaluation, the value fails closed and these issues are dropped.
+        if run.trial || run.halted { return }
         var params = params
         // The field's title, so a message can say `{title} is required`.
         if let title = at.lookup.title { params["title"] = .string(title) }
@@ -89,7 +102,7 @@ enum Engine {
     /// Hands each issue from an index on to the instance's `message`, the last step of its wording,
     /// once mutations have named theirs, so a translator sees `mutation` too.
     static func translate(_ run: Run, from: Int = 0) {
-        guard let translate = run.translate, from < run.issues.count else { return }
+        guard let translate = run.translate, from < run.issues.count, !run.halted else { return }
         for index in from..<run.issues.count {
             if let message = translate(run.issues[index], run.sources.info) {
                 run.issues[index] = run.issues[index].with(message: message)
