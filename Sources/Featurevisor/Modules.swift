@@ -186,7 +186,9 @@ func answerWithoutModules(
     let entry = DependencyEntry(type: request.type, key: request.key)
     do {
         let answer = try body(PackageAnswerScope(context: request.context) { _, _ in false })
-        return Evaluation(entry: entry, reason: .package(answer.reason), details: answer.details)
+        // An answer of `error` fails as a thrown one, as it does with an instance.
+        if answer.reason == "error" { throw PackageAnswerError(type: request.type, key: request.key) }
+        return Evaluation(entry: entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason), details: answer.details)
     } catch {
         return Evaluation(entry: entry, reason: .error, error: errorText(error))
     }

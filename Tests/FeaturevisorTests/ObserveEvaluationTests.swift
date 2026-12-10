@@ -36,6 +36,9 @@ final class ObserveEvaluationTests: XCTestCase {
         },
         "loop": { "hash": "f5", "bucketBy": "userId", "traffic": [{ "key": "self", "conditions": [{ "feature": "loop" }], "percentage": 100000 }] },
         "looping": { "hash": "f6", "bucketBy": "userId", "traffic": [{ "key": "loops", "conditions": [{ "feature": "loop" }], "percentage": 100000 }] },
+        "b": { "hash": "f8", "bucketBy": "userId", "traffic": [{ "key": "r", "conditions": [{ "feature": "paid" }], "percentage": 100000 }] },
+        "c": { "hash": "f9", "bucketBy": "userId", "traffic": [{ "key": "r", "conditions": [{ "feature": "paid" }], "percentage": 100000 }] },
+        "a": { "hash": "f10", "bucketBy": "userId", "traffic": [{ "key": "r", "conditions": [{ "feature": "b" }, { "feature": "c" }], "percentage": 100000 }] },
         "twice": {
           "hash": "f7", "bucketBy": "userId",
           "traffic": [
@@ -172,6 +175,22 @@ final class ObserveEvaluationTests: XCTestCase {
 
             XCTAssertEqual(seen.value.map(\.description), ["flag paid rule dependency", "flag twice rule application"], name)
         }
+    }
+
+    /// The memo is keyed by the evaluation that reads a dependency, since a module may answer a
+    /// shared dependency differently for each, so two evaluations that read it in one session each
+    /// get it evaluated and observed, as in JavaScript.
+    func testObservesADependencyOnceForEachEvaluationThatReadsIt() throws {
+        let seen = ConcurrencyBox<[Seen]>([])
+        let (f, _, _) = try setup([observer(seen)])
+
+        XCTAssertTrue(f.isEnabled("a"))
+
+        XCTAssertEqual(seen.value.map(\.description), [
+            "flag paid rule dependency", "flag b rule dependency",
+            "flag paid rule dependency", "flag c rule dependency",
+            "flag a rule application",
+        ])
     }
 
     func testSeesBulkReadsAsBulkAChildsIncludedAndAChildsOtherReadsAsApplication() throws {
@@ -633,6 +652,45 @@ final class ObserveEvaluationTests: XCTestCase {
         XCTAssertEqual(diagnostics.value, ["evaluation_error"])
     }
 
+    func testAnAnswerNamingOneOfTheSDKsReasonsIsThatReasonSoASwitchMatchesIt() throws {
+        let (_, api, _) = try setup()
+
+        let evaluation = api.evaluate(PackageEvaluationRequest(type: "test", key: "first")) { _ in
+            PackageAnswer(reason: "feature_not_found")
+        }
+
+        guard case .featureNotFound = evaluation.reason else {
+            return XCTFail("a switch does not match \(evaluation.reason)")
+        }
+        let own = api.evaluate(PackageEvaluationRequest(type: "test", key: "first")) { _ in PackageAnswer(reason: "answered") }
+        guard case .package("answered") = own.reason else { return XCTFail("\(own.reason)") }
+    }
+
+    func testAFailedPackageEvaluationsDiagnosticReachesTheCallingModuleToo() throws {
+        let heard = ConcurrencyBox<[FeaturevisorDiagnostic]>([])
+        let (_, api, diagnostics) = try setup()
+        api.onDiagnostic({ diagnostic in heard.mutate { $0.append(diagnostic) } }, options: FeaturevisorModuleDiagnosticOptions(logLevel: .error))
+
+        let evaluation = api.evaluate(PackageEvaluationRequest(type: "test", key: "first")) { _ in throw Failure("body failed") }
+
+        XCTAssertEqual(evaluation.reason, .error)
+        XCTAssertEqual(diagnostics.value, ["evaluation_error"])
+        XCTAssertEqual(heard.value.map(\.code), ["evaluation_error"])
+        XCTAssertNil(heard.value.first?.module)
+    }
+
+    func testAnAPIWithNoInstanceAnswersAnErrorAsAThrownOne() {
+        let api = FeaturevisorModuleApi(getRevision: { "stub" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
+
+        let evaluation = api.evaluate(PackageEvaluationRequest(type: "test", key: "first")) { _ in
+            PackageAnswer(reason: "error", details: .object([:]))
+        }
+
+        XCTAssertEqual(evaluation.reason, .error)
+        XCTAssertTrue(evaluation.error?.contains("Throw the error instead") ?? false, evaluation.error ?? "no error")
+        XCTAssertNil(evaluation.details)
+    }
+
     func testAnAPIWithNoInstanceAnswersWithoutModules() {
         let api = FeaturevisorModuleApi(getRevision: { "stub" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
 
@@ -701,6 +759,18 @@ final class ObserveEvaluationTests: XCTestCase {
             XCTAssertNil(decoded.entry)
             XCTAssertEqual(try JSONDecoder().decode(AnyValue.self, from: JSONEncoder().encode(decoded)), wire)
         }
+    }
+
+    func testAnEntryEvaluationWithoutAnEntryReadsBackEqual() throws {
+        let evaluation = Evaluation(type: .entry, reason: .package("answered"))
+
+        let data = try JSONEncoder().encode(evaluation)
+        let decoded = try JSONDecoder().decode(Evaluation.self, from: data)
+
+        XCTAssertEqual(decoded.type, .entry)
+        XCTAssertNil(decoded.entry)
+        XCTAssertNil(decoded.key)
+        XCTAssertEqual(try JSONDecoder().decode(AnyValue.self, from: JSONEncoder().encode(decoded)), try JSONDecoder().decode(AnyValue.self, from: data))
     }
 
     func testReasonsAreTheSDKsOwnOrAPackagesByTheirText() {

@@ -19,9 +19,9 @@ final class ObservationsConformanceTests: XCTestCase {
     private func fixture() throws -> [String: AnyValue] {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-observations.json"))
         let fixture = try JSONDecoder().decode([String: AnyValue].self, from: data)
-        // An unknown kind or version is refused before any case runs.
+        // An unknown kind or version fails before any case runs, so a fixture that grows is never skipped.
         guard fixture["kind"] == .string("featurevisor.sdk-observations"), fixture["schemaVersion"] == .int(1) else {
-            throw XCTSkip("unsupported fixture")
+            throw Refused("unsupported fixture: kind \(String(describing: fixture["kind"])), version \(String(describing: fixture["schemaVersion"]))")
         }
         return fixture
     }

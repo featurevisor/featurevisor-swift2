@@ -36,27 +36,18 @@ public enum EvaluationReason: RawRepresentable, Codable, Hashable, Sendable {
     /// A package's own reason, such as a schema's `valid`, `invalid` or `schema_not_found`.
     case package(String)
 
+    /// The SDK's own reasons by their text, looked up once per reason a package answers.
+    private static let known: [String: EvaluationReason] = [
+        "feature_not_found": .featureNotFound, "disabled": .disabled, "conditions_unmet": .conditionsUnmet,
+        "variable_composed": .variableComposed, "no_variations": .noVariations, "variation_disabled": .variationDisabled,
+        "variable_not_found": .variableNotFound, "variable_default": .variableDefault, "variable_disabled": .variableDisabled,
+        "variable_override_variation": .variableOverrideVariation, "variable_override_rule": .variableOverrideRule,
+        "no_match": .noMatch, "forced": .forced, "sticky": .sticky, "rule": .rule, "allocated": .allocated, "error": .error,
+    ]
+
+    /// The SDK's own case for text that names one, so a `switch` matches it, and `.package` for any other.
     public init?(rawValue: String) {
-        switch rawValue {
-        case "feature_not_found": self = .featureNotFound
-        case "disabled": self = .disabled
-        case "conditions_unmet": self = .conditionsUnmet
-        case "variable_composed": self = .variableComposed
-        case "no_variations": self = .noVariations
-        case "variation_disabled": self = .variationDisabled
-        case "variable_not_found": self = .variableNotFound
-        case "variable_default": self = .variableDefault
-        case "variable_disabled": self = .variableDisabled
-        case "variable_override_variation": self = .variableOverrideVariation
-        case "variable_override_rule": self = .variableOverrideRule
-        case "no_match": self = .noMatch
-        case "forced": self = .forced
-        case "sticky": self = .sticky
-        case "rule": self = .rule
-        case "allocated": self = .allocated
-        case "error": self = .error
-        default: self = .package(rawValue)
-        }
+        self = EvaluationReason.known[rawValue] ?? .package(rawValue)
     }
 
     public var rawValue: String {
@@ -181,12 +172,16 @@ extension EvaluationFields: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let typeName = try container.decode(String.self, forKey: .type)
+        let key = try container.decodeIfPresent(String.self, forKey: .key)
         if let type = EvaluationType(rawValue: typeName), type != .entry {
             self.type = type
         } else {
-            // Any other type is a package's, such as `schema`.
+            // Any other type is a package's, such as `schema`. `entry` itself is written by an
+            // evaluation of that type without one, whose `key`, if any, is its feature's or variable's.
             self.type = .entry
-            entry = DependencyEntry(type: typeName, key: try container.decodeIfPresent(String.self, forKey: .key))
+            if typeName != EvaluationType.entry.rawValue || (key != nil && !container.contains(.featureKey) && !container.contains(.variableKey)) {
+                entry = DependencyEntry(type: typeName, key: key)
+            }
         }
         featureKey = try container.decodeIfPresent(FeatureKey.self, forKey: .featureKey)
         reason = try container.decode(EvaluationReason.self, forKey: .reason)

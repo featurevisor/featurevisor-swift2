@@ -408,8 +408,8 @@ public final class Featurevisor: @unchecked Sendable {
             if let failure = scope.failure { throw failure }
             // An error is thrown, so it has its error and its diagnostic, and afterEvaluation never gets it.
             if answer.reason == "error" { throw PackageAnswerError(type: request.type, key: request.key) }
-            // A package's own reason, kept as its text: equality reads `.package("rule")` as `.rule`.
-            evaluation = Evaluation(entry: options.entry, reason: .package(answer.reason), details: answer.details)
+            // Text naming one of the SDK's own reasons is that reason, so a `switch` matches it.
+            evaluation = Evaluation(entry: options.entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason), details: answer.details)
             let membership = modulesManager.getMembership()
             observers = membership.observers
             for module in membership.evaluation {
@@ -421,15 +421,14 @@ public final class Featurevisor: @unchecked Sendable {
             observers = nil
             let failure = state?.failure ?? error
             evaluation = Evaluation(entry: options.entry, reason: .error, error: errorText(failure))
-            var diagnostic = FeaturevisorDiagnostic(
+            // Every subscriber hears it, the package's own module included, as in JavaScript.
+            reportDiagnostic(FeaturevisorDiagnostic(
                 level: .error,
                 code: "evaluation_error",
                 message: "Package evaluation failed",
                 originalError: errorText(failure),
                 details: ["type": .string(request.type), "key": .string(request.key)]
-            )
-            if let name = module.name { diagnostic.module = name }
-            reportDiagnostic(diagnostic, sourceModule: module)
+            ))
         }
         if ownsRoot {
             session.endRoot()
@@ -791,7 +790,7 @@ private func entryHash(_ entry: AnyValue) -> String? {
 }
 
 /// A package's body answered `error`, which it should throw instead.
-private struct PackageAnswerError: LocalizedError {
+struct PackageAnswerError: LocalizedError {
     let type: String
     let key: String
     var errorDescription: String? {
