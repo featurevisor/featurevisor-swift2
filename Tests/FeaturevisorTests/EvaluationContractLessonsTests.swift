@@ -350,6 +350,31 @@ final class EvaluationContractLessonsTests: XCTestCase {
         XCTAssertEqual(seen.value, ["flag paid rule dependency", "test entry on application"])
     }
 
+    /// A module's name is held while its setup runs, so a module of the name its setup adds, or a
+    /// diagnostic handler adds meanwhile, is refused as a duplicate and never sets up (JavaScript
+    /// `a4dc75d2`).
+    func testHoldsAModulesNameWhileItsSetupRunsSoNothingAddedMeanwhileCanTakeIt() throws {
+        let setups = ConcurrencyBox<[String]>([])
+        let instance = ConcurrencyBox<Featurevisor?>(nil)
+        let only: @Sendable (String) -> FeaturevisorModule = { name in
+            FeaturevisorModule(name: "only", setup: { _ in setups.mutate { $0.append(name) } })
+        }
+        let (f, _, diagnostics) = try setup(onDiagnostic: { diagnostic in
+            if diagnostic.code == "custom" { instance.value?.addModule(only("handler")) }
+        })
+        instance.value = f
+
+        let remove = f.addModule(FeaturevisorModule(name: "only", setup: { api in
+            setups.mutate { $0.append("first") }
+            instance.value?.addModule(only("second"))
+            api.reportDiagnostic(FeaturevisorDiagnostic(level: .error, code: "custom", message: "custom"))
+        }))
+
+        XCTAssertEqual(setups.value, ["first"])
+        XCTAssertEqual(diagnostics.value, ["duplicate_module", "custom", "duplicate_module"])
+        XCTAssertNotNil(remove)
+    }
+
     /// Eight threads adding modules of one name add one, and report the others as duplicates, even
     /// while the one added is still in its setup.
     func testOneModuleNameIsAddedOnceAcrossThreads() {
