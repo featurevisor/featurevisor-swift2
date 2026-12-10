@@ -354,12 +354,15 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(values.value, [.int(1), .int(2)])
     }
 
-    func testNonfiniteAndOversizedContextsBypassMemo() throws {
+    /// Whatever the context holds, a dependency read twice is evaluated once, so modules see it,
+    /// and observers observe it, once.
+    func testNonfiniteDeepAndWideContextsShareTheMemo() throws {
         var deeplyNested: AnyValue = .int(1)
-        for _ in 0..<65 { deeplyNested = .array([deeplyNested]) }
+        for _ in 0..<1_000 { deeplyNested = .array([deeplyNested]) }
         let cases: [(String, AnyValue)] = [
             ("nan", .double(.nan)),
             ("infinity", .double(.infinity)),
+            ("negative zero", .object(["number": .double(-0.0)])),
             ("deep", deeplyNested),
             ("wide", .array(Array(repeating: .int(1), count: 4096))),
         ]
@@ -379,9 +382,9 @@ final class SessionTests: XCTestCase {
                 logLevel: .fatal, modules: [module]
             ))
             XCTAssertEqual(sdk.getVariableInteger("root"), 1, name)
-            XCTAssertEqual(reads.value, 2, name)
+            XCTAssertEqual(reads.value, 1, name)
             XCTAssertEqual(session.value?.workCounts.keys, 2, name)
-            XCTAssertEqual(session.value?.workCounts.entries, 0, name)
+            XCTAssertEqual(session.value?.workCounts.entries, 1, name)
             sdk.close()
         }
     }

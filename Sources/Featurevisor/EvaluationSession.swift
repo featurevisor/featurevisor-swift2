@@ -111,57 +111,51 @@ private struct MemoInput {
     }
 }
 
-private struct ComparisonBudget {
-    static let maximumDepth = 64
-    static let maximumNodes = 4096
-
-    var remainingNodes = maximumNodes
-
-    mutating func visit(depth: Int) -> Bool {
-        guard depth <= Self.maximumDepth, remainingNodes > 0 else { return false }
-        remainingNodes -= 1
-        return true
-    }
-}
-
-// Synthesised AnyValue equality treats +0 and -0 alike. Preserve that
-// distinction. Unsupported, deep and oversized trees do not enter the memo.
-private func sameValue(
-    _ lhs: AnyValue, _ rhs: AnyValue, depth: Int, budget: inout ComparisonBudget
-) -> Bool {
-    guard budget.visit(depth: depth) else { return false }
-    switch (lhs, rhs) {
-    case (.string(let a), .string(let b)): return a == b
-    case (.int(let a), .int(let b)): return a == b
-    case (.double(let a), .double(let b)): return a.isFinite && b.isFinite && a.bitPattern == b.bitPattern
-    case (.bool(let a), .bool(let b)): return a == b
-    case (.null, .null): return true
-    case (.array(let a), .array(let b)):
-        guard a.count == b.count else { return false }
-        for (left, right) in zip(a, b) {
-            guard sameValue(left, right, depth: depth + 1, budget: &budget) else { return false }
-        }
-        return true
-    case (.object(let a), .object(let b)):
-        guard a.count == b.count else { return false }
-        for (key, value) in a {
-            guard let other = b[key],
-                  sameValue(value, other, depth: depth + 1, budget: &budget) else { return false }
-        }
-        return true
-    default: return false
-    }
-}
-
+/// Whether two contexts hold the same values, by what they hold, at any depth and size: doubles
+/// by their bits, so -0 differs from 0 and a NaN or an infinity equals itself. Were a context
+/// left out of the memo, a dependency read twice would be evaluated and observed twice. The
+/// walk keeps its own list rather than recursing, so a deep context cannot exhaust a stack.
 private func sameContext(_ lhs: Context, _ rhs: Context) -> Bool {
     guard lhs.count == rhs.count else { return false }
-    var budget = ComparisonBudget()
-    guard budget.visit(depth: 0) else { return false }
+    var pending: [(AnyValue, AnyValue)] = []
     for (key, value) in lhs {
-        guard let other = rhs[key],
-              sameValue(value, other, depth: 1, budget: &budget) else { return false }
+        guard let other = rhs[key], sameShallow(value, other, &pending) else { return false }
+    }
+    while let (left, right) = pending.popLast() {
+        switch (left, right) {
+        case (.array(let first), .array(let second)):
+            for index in first.indices where !sameShallow(first[index], second[index], &pending) { return false }
+        case (.object(let first), .object(let second)):
+            for (key, value) in first {
+                guard let other = second[key], sameShallow(value, other, &pending) else { return false }
+            }
+        default:
+            return false
+        }
     }
     return true
+}
+
+/// Compares two values' scalars, and their containers' sizes, leaving what the containers
+/// hold to compare later. An integer and a double are never the same, so they never share a memo entry.
+private func sameShallow(_ lhs: AnyValue, _ rhs: AnyValue, _ pending: inout [(AnyValue, AnyValue)]) -> Bool {
+    switch (lhs, rhs) {
+    case (.string(let first), .string(let second)): return first == second
+    case (.int(let first), .int(let second)): return first == second
+    case (.double(let first), .double(let second)): return first.bitPattern == second.bitPattern
+    case (.bool(let first), .bool(let second)): return first == second
+    case (.null, .null): return true
+    case (.array(let first), .array(let second)):
+        guard first.count == second.count else { return false }
+        if !first.isEmpty { pending.append((lhs, rhs)) }
+        return true
+    case (.object(let first), .object(let second)):
+        guard first.count == second.count else { return false }
+        if !first.isEmpty { pending.append((lhs, rhs)) }
+        return true
+    default:
+        return false
+    }
 }
 
 final class EvaluationSession: @unchecked Sendable {
