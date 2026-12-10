@@ -67,7 +67,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
 Add the package with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0")
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.3.0")
 ```
 
 Then add the product to your target:
@@ -908,7 +908,7 @@ Closing more than once does nothing more. An evaluation already in progress fini
 The package exposes `FeaturevisorOpenFeature` as a separate library product using OpenFeature Swift 0.7.0. Targets using it should declare both package dependencies:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0"),
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.3.0"),
 .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.0"))
 ```
 
@@ -1099,7 +1099,7 @@ To check runtime command selection against an already built Node.js monorepo:
 ```bash
 swift build
 node scripts/test-runtime-commands.mjs ../featurevisor .build/debug/featurevisor
-bash scripts/test-release.sh 4.2.0
+bash scripts/test-release.sh 4.3.0
 ```
 
 These checks create temporary flat, environment and sets projects without changing the monorepo or downloading packages.
@@ -1116,9 +1116,9 @@ To verify the public products from clean consumer packages:
 ./scripts/verify-consumers.sh
 ```
 
-Both library products share the package tag `v4.2.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.2.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
+Both library products share the package tag `v4.3.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.3.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
 
-### Release notes for the next release
+### Release notes for 4.3.0
 
 - Every evaluation runs four phases once each: `beforeEvaluation`, the evaluation, `afterEvaluation` and the new `observeEvaluation`, which sees what the caller gets with where it came from, `.application`, `.dependency` or `.bulk`, in `ObserveEvaluationOptions`, which has a public initializer for testing an observer. An error it throws reports `module_observer_error` once per module and datafile.
 - `beforeEvaluation` and `afterEvaluation` may throw, which fails the evaluation. A closure passed to `FeaturevisorModule` compiles as before. Code that calls a module's hook itself, or keeps one in a variable of the old function type, needs `try` or the throwing type.
