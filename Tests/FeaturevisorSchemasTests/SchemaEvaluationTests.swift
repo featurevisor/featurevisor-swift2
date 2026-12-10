@@ -104,6 +104,32 @@ final class SchemaEvaluationTests: XCTestCase {
         XCTAssertEqual(failed.issues.first?.path, [])
     }
 
+    /// A module that returns a new evaluation copied field by field, as the contract asks a module
+    /// to replace one rather than change it, keeps a validation's reason text, its entry and its
+    /// details, so the result is what it would have been. The Dart port lost the reason this way.
+    func testAModuleThatCopiesAValidationIntoANewEvaluationKeepsItsAnswer() throws {
+        let seen = Box<[Evaluation]>([])
+        let made = try make([
+            FeaturevisorModule(name: "copier", afterEvaluation: { evaluation, _ in
+                var copy = Evaluation(type: evaluation.type, featureKey: evaluation.featureKey, reason: evaluation.reason)
+                copy.entry = evaluation.entry
+                copy.details = evaluation.details
+                copy.error = evaluation.error
+                return copy
+            }),
+            schemaObserver(seen),
+        ])
+        defer { made.f.close() }
+
+        XCTAssertTrue(made.s.validate("signUp", try json(#"{"email":"ada@example.com"}"#)).isValid)
+        let invalid = made.s.validate("signUp", try json(#"{"email":"a","country":"US"}"#))
+        XCTAssertEqual(Set(invalid.issues.map(\.code)), [.minLength, .required])
+
+        XCTAssertEqual(seen.value.map(\.reason.rawValue), ["valid", "invalid"])
+        XCTAssertEqual(seen.value.map(\.key), ["signUp", "signUp"])
+        XCTAssertEqual(made.diagnostics.value, [])
+    }
+
     func testAMutationWhoseConditionFailsFailsTheValueClosedReportedOnce() throws {
         let seen = Box<[Evaluation]>([])
         let made = try make([schemaObserver(seen)], cyclic: true)

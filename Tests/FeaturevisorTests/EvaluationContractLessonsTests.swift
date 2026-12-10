@@ -239,4 +239,131 @@ final class EvaluationContractLessonsTests: XCTestCase {
         XCTAssertEqual(heard.value.map(\.originalError), ["Circular evaluation requirement", "Circular evaluation requirement"])
         XCTAssertEqual(heard.value.map(\.details), Array(repeating: ["type": .string("test"), "key": .string("entry")], count: 2))
     }
+
+    // MARK: Lessons of the other ports that already held
+
+    /// A module changes options and evaluations by returning them. What it gets is its own copy,
+    /// so a change it keeps reaches no one: the contract's rule that a module never writes into the
+    /// ones it gets (JavaScript `7bbb9503` and `0bd8f8ca`) holds by Swift's value semantics.
+    func testAModuleThatChangesWhatItGetsWithoutReturningItChangesNothing() throws {
+        let contexts = ConcurrencyBox<[String]>([])
+        let (f, _, _) = try setup([
+            FeaturevisorModule(
+                name: "keeper",
+                beforeEvaluation: { options in
+                    var mine = options
+                    mine.dependencies.context["region"] = .string("eu")
+                    mine.featureKey = "loop"
+                    _ = mine
+                    return options
+                },
+                afterEvaluation: { evaluation, _ in
+                    var mine = evaluation
+                    mine.enabled = false
+                    mine.reason = .error
+                    _ = mine
+                    return evaluation
+                },
+                observeEvaluation: { _, options in
+                    contexts.mutate { $0.append(options.context["region"]?.asString() ?? "none") }
+                }
+            ),
+        ])
+
+        let evaluations = f.getFeatureEvaluations([:], ["paid", "plain"])
+        let flag = f.evaluateFlag("paid")
+
+        XCTAssertEqual(evaluations["paid"]?.enabled, true)
+        XCTAssertEqual(flag.enabled, true)
+        XCTAssertEqual(flag.reason, .rule)
+        XCTAssertEqual(flag.key, "paid")
+        XCTAssertTrue(contexts.value.allSatisfy { $0 == "none" }, "\(contexts.value)")
+    }
+
+    /// A dependency that cannot be evaluated, such as one reading a variable at an unsafe path,
+    /// fails the call that asked for it with one `evaluation_error`, and is seen through it.
+    func testANestedRequirementThatFailsFailsTheCallOnceAndIsSeenThroughIt() throws {
+        let (seen, after) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
+        let (f, _, diagnostics) = try setup([recorder(seen, after)])
+
+        XCTAssertFalse(f.isEnabled("top"))
+
+        XCTAssertEqual(diagnostics.value, ["evaluation_error"])
+        XCTAssertEqual(seen.value, ["variable obj variable_default dependency", "flag top error application"])
+    }
+
+    /// Each phase reads the membership when it starts, so a module a diagnostic handler adds while
+    /// the evaluation runs, or one another module adds in `beforeEvaluation`, sees that evaluation
+    /// after and observes it.
+    func testAModuleAddedWhileAnEvaluationRunsSeesItAfterAndObservesIt() throws {
+        let (seen, after) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
+        let instance = ConcurrencyBox<Featurevisor?>(nil)
+        let late = recorder(seen, after, name: "late")
+        let (f, _, _) = try setup(level: .warn, onDiagnostic: { diagnostic in
+            if diagnostic.code == "deprecated_feature" { instance.value?.addModule(late) }
+        })
+        instance.value = f
+
+        XCTAssertTrue(f.isEnabled("old"))
+        XCTAssertEqual(after.value, ["flag old"])
+        XCTAssertEqual(seen.value, ["flag old rule application"])
+
+        let (seenToo, afterToo) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
+        let added = ConcurrencyBox(false)
+        let addedModule = recorder(seenToo, afterToo, name: "added")
+        f.addModule(FeaturevisorModule(name: "adder", beforeEvaluation: { options in
+            if !added.value {
+                added.value = true
+                instance.value?.addModule(addedModule)
+            }
+            return options
+        }))
+        XCTAssertTrue(f.isEnabled("paid"))
+        XCTAssertEqual(afterToo.value, ["flag paid"])
+        XCTAssertEqual(seenToo.value, ["flag paid rule application"])
+    }
+
+    /// Eight threads adding modules of one name add one, and report the others as duplicates, even
+    /// while the one added is still in its setup.
+    func testOneModuleNameIsAddedOnceAcrossThreads() {
+        let duplicates = ConcurrencyBox(0)
+        let f = createFeaturevisor(FeaturevisorOptions(logLevel: .error, onDiagnostic: { diagnostic in
+            if diagnostic.code == "duplicate_module" { duplicates.mutate { $0 += 1 } }
+        }))
+        defer { f.close() }
+        let added = ConcurrencyBox(0)
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            let module = FeaturevisorModule(name: "same", setup: { _ in usleep(2000) })
+            if f.addModule(module) != nil { added.mutate { $0 += 1 } }
+        }
+        XCTAssertEqual(added.value, 1)
+        XCTAssertEqual(duplicates.value, 7)
+    }
+
+    /// Merges into an instance's or a child's context from many threads all land.
+    func testContextMergesFromManyThreadsAllLand() {
+        let f = createFeaturevisor(FeaturevisorOptions(context: ["userId": .string("user-1")], logLevel: .fatal))
+        defer { f.close() }
+        let child = f.spawn(["child": .bool(true)])
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            f.setContext(["k\(index)": .int(index)])
+            child.setContext(["c\(index)": .int(index)])
+        }
+        let context = f.getContext()
+        XCTAssertEqual(context.count, 65)
+        XCTAssertEqual(child.getContext().keys.filter { $0.hasPrefix("c") && $0 != "child" }.count, 64)
+        XCTAssertEqual(context["k63"], .int(63))
+    }
+
+    /// A context of nothing still has a memo, so a dependency read twice in one evaluation is
+    /// observed once, as with any other context.
+    func testAnEmptyContextStillHasAMemo() throws {
+        let (seen, after) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
+        let (f, _, _) = try setup([recorder(seen, after)], context: [:])
+
+        XCTAssertTrue(f.isEnabled("twice"))
+
+        XCTAssertEqual(seen.value, ["flag paid rule dependency", "flag twice rule application"])
+        XCTAssertEqual(after.value, ["flag paid", "flag twice"])
+    }
 }
