@@ -34,6 +34,9 @@ public struct EvaluateDependencies: Sendable {
     public var defaultVariationValue: VariationValue?
     public var defaultVariableValue: VariableValue?
     var session: EvaluationSession
+    /// Set on the reads a bulk getter makes itself, which observers see as `bulk`. It goes down
+    /// the call, never on the instance, so another thread's read or an observer's own is not.
+    var bulk = false
 
     init(
         context: Context,
@@ -107,16 +110,17 @@ public struct EvaluateOptions: Sendable {
 
 /// Runs every module's `beforeEvaluation` in registration order, as a getter and a
 /// package evaluation do, keeping the session, the requester and what each module's
-/// options would otherwise lose.
-func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
+/// options would otherwise lose. The phase applies whole or not at all: when a module
+/// throws, the error goes up and the options the caller holds stay as they were.
+func beforeModules(_ options: EvaluateOptions) throws -> EvaluateOptions {
     let session = options.dependencies.session
     var updated = options
-    for module in updated.dependencies.modulesManager.getEvaluationModules() {
+    for module in options.dependencies.modulesManager.getEvaluationModules() {
         if let before = module.beforeEvaluation {
             let previousData = updated.dependencies.evaluationData
             let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
             let previousVariablesToken = updated.dependencies.stickyVariablesToken
-            updated = before(updated)
+            updated = try before(updated)
             updated.dependencies.session = session
             updated.dependencyOf = options.dependencyOf
             updated.dependencyPurpose = options.dependencyPurpose
@@ -133,33 +137,129 @@ func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
 func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
     let session = options.dependencies.session
     let ownsRoot = session.beginRoot(DependencyOf(options))
-    defer {
-        if ownsRoot {
-            session.endRoot()
-            options.dependencies.stickySource?.clear()
-        }
-    }
+    // The options after every beforeEvaluation, which name the evaluation, and give observers the
+    // context the modules left. The phase applies whole or not at all, so a failure in it names
+    // the evaluation as asked.
+    let named: EvaluateOptions
     do {
-        let updated = beforeModules(options)
-        session.updateCurrent(DependencyOf(updated))
-
-        var evaluation = try evaluate(updated)
-        try session.throwIfFatal()
-        if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
-           let defaultVariation = updated.dependencies.defaultVariationValue {
-            evaluation.variationValue = defaultVariation
-        }
-        if evaluation.type == .variable, evaluation.variableValue == nil,
-           !(evaluation.reason == .conditionsUnmet && evaluation.globalVariable?.compose != nil),
-           let defaultVariable = updated.dependencies.defaultVariableValue {
-            evaluation.variableValue = defaultVariable
-        }
-        for module in updated.dependencies.modulesManager.getEvaluationModules() {
-            if let after = module.afterEvaluation { evaluation = after(evaluation, updated) }
-        }
-        return evaluation
+        named = try beforeModules(options)
     } catch {
-        return evaluationFailure(error, options: options, report: ownsRoot)
+        return evaluationFailed(error, options: options, named: options, ownsRoot: ownsRoot)
+    }
+    var evaluation: Evaluation
+    do {
+        session.updateCurrent(DependencyOf(named))
+
+        evaluation = try evaluate(named)
+        try session.throwIfFatal()
+    } catch {
+        // A failure while evaluating, such as a bucket key hook's, skips afterEvaluation. The call's
+        // default applies, as it does to a completed evaluation. A dependency's fails the whole call.
+        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot)
+    }
+    if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
+       let defaultVariation = named.dependencies.defaultVariationValue {
+        evaluation.variationValue = defaultVariation
+    }
+    if evaluation.type == .variable, evaluation.variableValue == nil,
+       !(evaluation.reason == .conditionsUnmet && evaluation.globalVariable?.compose != nil),
+       let defaultVariable = named.dependencies.defaultVariableValue {
+        evaluation.variableValue = defaultVariable
+    }
+    // The observers as the after phase found them, kept while no afterEvaluation runs, since
+    // nothing else runs between there and observing. A hook that ran may have changed them.
+    let membership: ModuleMembership
+    var hooked = false
+    do {
+        // The instance's own modules, from the options the call began with, whatever a module's options hold.
+        membership = options.dependencies.modulesManager.getMembership()
+        for module in membership.evaluation {
+            guard let after = module.afterEvaluation else { continue }
+            hooked = true
+            evaluation = try after(evaluation, named)
+            // A new evaluation keeps the key, before the next module or an observer sees it.
+            evaluation.keepKey(of: named)
+        }
+    } catch {
+        return evaluationFailed(error, options: options, named: named, ownsRoot: ownsRoot)
+    }
+    if ownsRoot {
+        session.endRoot()
+        options.dependencies.stickySource?.clear()
+    }
+    let observers = hooked ? options.dependencies.modulesManager.getObservers() : membership.observers
+    if !observers.isEmpty {
+        observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
+    }
+    return evaluation
+}
+
+/// A failed evaluation, named by `named`, the options after every `beforeEvaluation` that applied,
+/// once its session has ended, observed unless it is a dependency whose failure fails the
+/// evaluation that asked for it, which is seen through that one.
+@inline(never)
+private func evaluationFailed(_ error: Error, options: EvaluateOptions, named: EvaluateOptions, ownsRoot: Bool) -> Evaluation {
+    var evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+    // A failed variation or variable answers the call's default, whatever failed and a global
+    // variable included. A dependency never has the caller's default, since its options carry none.
+    if named.type == .variation, let value = named.dependencies.defaultVariationValue { evaluation.variationValue = value }
+    if named.type == .variable, let value = named.dependencies.defaultVariableValue { evaluation.variableValue = value }
+    if ownsRoot {
+        options.dependencies.session.endRoot()
+        options.dependencies.stickySource?.clear()
+    }
+    guard options.dependencyOf == nil || !isDependencyFailure(error) else { return evaluation }
+    let observers = options.dependencies.modulesManager.getObservers()
+    if !observers.isEmpty {
+        observe(evaluation, by: observers, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
+    }
+    return evaluation
+}
+
+/// How the call began: asked by another evaluation, by a bulk getter, or by the application.
+/// Read from the options the call began with, which no module's options can change.
+func sourceOf(_ options: EvaluateOptions) -> ObserveEvaluationOptions.Source {
+    options.dependencyOf != nil ? .dependency : options.dependencies.bulk ? .bulk : .application
+}
+
+/// An error as an evaluation's `error` gives it: the localized description of the SDK's own
+/// errors and of an `NSError`, and how any other error, such as a module's, describes itself.
+func errorText(_ error: Error) -> String {
+    if error is LocalizedError || type(of: error) is NSError.Type { return error.localizedDescription }
+    return String(describing: error)
+}
+
+func isDependencyFailure(_ error: Error) -> Bool {
+    error is RequirementEvaluationError || error is RequirementCycleError
+}
+
+/// Hands an evaluation the caller gets to every observer, in registration order. An observer
+/// that throws changes nothing, and is reported once per module and datafile.
+@inline(never)
+func observe(
+    _ evaluation: Evaluation,
+    by observers: [ModuleObserver],
+    source: ObserveEvaluationOptions.Source,
+    context: Context,
+    dependencies: EvaluateDependencies
+) {
+    let options = ObserveEvaluationOptions(source: source, context: context)
+    for module in observers {
+        do {
+            try module.observe(evaluation, options)
+        } catch {
+            guard dependencies.evaluationData.recordObserverFailure(module.id) else { continue }
+            var details: [String: AnyValue] = ["type": .string(evaluation.typeName)]
+            if let key = evaluation.key { details["key"] = .string(key) }
+            dependencies.reportDiagnostic(FeaturevisorDiagnostic(
+                level: .error,
+                code: "module_observer_error",
+                message: "observeEvaluation failed",
+                moduleName: module.name,
+                originalError: errorText(error),
+                details: details
+            ))
+        }
     }
 }
 
@@ -177,9 +277,8 @@ private func evaluationFailure(_ error: Error, options: EvaluateOptions, report:
         reason: .error
     )
     evaluation.variableKey = options.variableKey
-    evaluation.error = error.localizedDescription
-    let dependencyFailure = error is RequirementEvaluationError || error is RequirementCycleError
-    if report || !dependencyFailure {
+    evaluation.error = errorText(error)
+    if report || !isDependencyFailure(error) {
         reportEvaluationDiagnostic(
             options.dependencies,
             evaluation: evaluation,
@@ -229,8 +328,10 @@ func evaluate(_ options: EvaluateOptions) throws -> Evaluation {
     return try evaluateFeature(options)
 }
 
+/// The bucket key and value of a feature, through every module's `bucketKey` and `bucketValue`. An
+/// error a hook throws fails the evaluation.
 @inline(never)
-private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (String, Int) {
+private func bucketFeature(_ feature: Feature, options: EvaluateOptions) throws -> (String, Int) {
     let featureKey = options.featureKey
     let context = options.dependencies.context
     let modulesManager = options.dependencies.modulesManager
@@ -238,7 +339,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         var bucketKey = rawBucketKey
         for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketKey {
-                bucketKey = transform(ConfigureBucketKeyOptions(
+                bucketKey = try transform(ConfigureBucketKeyOptions(
                     featureKey: featureKey,
                     context: context,
                     bucketBy: feature.bucketBy,
@@ -250,7 +351,7 @@ private func bucketFeature(_ feature: Feature, options: EvaluateOptions) -> (Str
         var bucketValue = getBucketedNumber(bucketKey)
         for module in modulesManager.getEvaluationModules() {
             if let transform = module.bucketValue {
-                bucketValue = transform(ConfigureBucketValueOptions(
+                bucketValue = try transform(ConfigureBucketValueOptions(
                     featureKey: featureKey,
                     bucketKey: bucketKey,
                     context: context,
@@ -301,7 +402,7 @@ private func evaluateFeatureFlag(_ options: EvaluateOptions) throws -> Evaluatio
         out.enabled = false
         return out
     }
-    let (bucketKey, bucketValue) = bucketFeature(feature, options: options)
+    let (bucketKey, bucketValue) = try bucketFeature(feature, options: options)
     out.bucketKey = bucketKey
     out.bucketValue = bucketValue
     for traffic in feature.traffic {
@@ -480,7 +581,7 @@ private func evaluateFeature(_ options: EvaluateOptions) throws -> Evaluation {
 
 
 
-        let (bucketKey, bucketValue) = bucketFeature(feature, options: options)
+        let (bucketKey, bucketValue) = try bucketFeature(feature, options: options)
         let matchedTraffic = try feature.traffic.first { traffic in
             guard let conditions = traffic.conditions else { return false }
             return try conditionsAreMatched(conditions, options: options)
@@ -996,17 +1097,19 @@ private func evaluateGlobalVariable(_ variableKey: VariableKey, options: Evaluat
             case .variable(let value): return value ?? .null
             }
         }
+        // A composition that cannot be read fails whoever reads the variable, as a dependency failure
+        // does: a variable composing it fails too, and the call that began the session reports it once.
         switch compose {
         case .alias(let key):
-            guard !key.isEmpty else { throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid composition source"]) }
+            guard !key.isEmpty else { throw RequirementEvaluationError(message: "Invalid composition source") }
             initialValue = try read(nil, key)
         case .members(let entries):
-            guard !entries.isEmpty else { throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Empty composition"]) }
+            guard !entries.isEmpty else { throw RequirementEvaluationError(message: "Empty composition") }
             var value: [String: AnyValue] = [:]
             for entry in entries {
                 guard !entry.key.isEmpty, !unsafeMutationKeysForRequirements.contains(entry.key),
                       entry.feature != nil || entry.variable != nil else {
-                    throw NSError(domain: "Featurevisor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid composition property"])
+                    throw RequirementEvaluationError(message: "Invalid composition property")
                 }
                 value[entry.key] = try read(entry.feature, entry.variable, variation: entry.variation == true)
             }

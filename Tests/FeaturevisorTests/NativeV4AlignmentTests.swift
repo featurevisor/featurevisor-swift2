@@ -352,15 +352,32 @@ final class NativeV4AlignmentTests: XCTestCase {
 
     func testOrdinarySourceErrorsCompleteWithNullRatherThanFailingComposition() throws {
         let f = createFeaturevisor(FeaturevisorOptions(datafile: try datafile(variables: [
-            "badComposition": ["type": "object", "compose": [["key": "constructor", "variable": "source"]]],
             "badProgram": ["type": "integer", "defaultValue": 0, "overrideProgram": [["key": "bad", "conditions": "*", "operations": [], "onMatch": 0, "onMiss": 0]]],
             "source": ["type": "integer", "defaultValue": 3],
-            "map": ["type": "object", "compose": [["key": "badComposition", "variable": "badComposition"], ["key": "badProgram", "variable": "badProgram"], ["key": "source", "variable": "source"]]],
+            "map": ["type": "object", "compose": [["key": "badProgram", "variable": "badProgram"], ["key": "source", "variable": "source"]]],
         ]), logLevel: .fatal))
         defer { f.close() }
-        XCTAssertEqual(f.evaluateVariable("badComposition").reason, .error)
-        XCTAssertEqual(f.getVariable("map"), .object(["badComposition": .null, "badProgram": .null, "source": .int(3)]))
+        XCTAssertEqual(f.getVariable("map"), .object(["badProgram": .null, "source": .int(3)]))
         XCTAssertEqual(f.evaluateVariable("map").reason, .variableComposed)
+    }
+
+    /// A composition that cannot be read fails whoever reads the variable, as a dependency failure
+    /// does, as in JavaScript: the variable composing it answers `.error`, reported once.
+    func testACompositionThatCannotBeReadFailsTheVariableComposingIt() throws {
+        let codes = ConcurrencyBox<[String]>([])
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try datafile(variables: [
+            "badComposition": ["type": "object", "compose": [["key": "constructor", "variable": "source"]]],
+            "source": ["type": "integer", "defaultValue": 3],
+            "map": ["type": "object", "compose": [["key": "badComposition", "variable": "badComposition"], ["key": "source", "variable": "source"]]],
+        ]), logLevel: .error, onDiagnostic: { diagnostic in codes.mutate { $0.append(diagnostic.code) } }))
+        defer { f.close() }
+        XCTAssertEqual(f.evaluateVariable("badComposition").reason, .error)
+        XCTAssertEqual(codes.value, ["evaluation_error"])
+        let map = f.evaluateVariable("map")
+        XCTAssertEqual(map.reason, .error)
+        XCTAssertEqual(map.error, "Invalid composition property")
+        XCTAssertNil(f.getVariable("map"))
+        XCTAssertEqual(codes.value, ["evaluation_error", "evaluation_error", "evaluation_error"])
     }
 
     func testCombinedDepthBoundAndCleanup() throws {

@@ -47,7 +47,7 @@ final class PackageConditionsConformanceTests: XCTestCase {
         }
 
         func match(_ conditions: AnyValue, key: String, readers: [String: ConditionReader], context: Context) -> Bool {
-            api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context)) { scope in
+            api.read(PackageEvaluationRequest(type: "schema", key: key, context: context)) { scope in
                 scope.matchConditions(conditions, readers: readers)
             }
         }

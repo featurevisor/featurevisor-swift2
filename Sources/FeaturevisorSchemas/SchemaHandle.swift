@@ -93,7 +93,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// `await` where the handle has one.
     public func validate(_ value: AnyValue, context: Context? = nil) -> ValidationResult {
         // The rules run in the schema's evaluation, and checks in code after it.
-        let (run, located) = evaluated(context) { run in (run, applyRules(value, run)) }
+        let (run, located) = answered(context, value)
         guard let located else { return ValidationResult(value: value, issues: run.issues) }
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: value, issues: run.issues) }
@@ -102,7 +102,7 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// Validates a value, waiting for every check in code. Cancelling the task cancels the checks.
     public func validate(_ value: AnyValue, context: Context? = nil) async throws -> ValidationResult {
-        let (run, located) = evaluated(context) { run in (run, applyRules(value, run)) }
+        let (run, located) = answered(context, value)
         guard let located else { return ValidationResult(value: value, issues: run.issues) }
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: value, issues: run.issues) }
@@ -140,34 +140,107 @@ public final class SchemaHandle: @unchecked Sendable {
         (try? JSON.encode(value)) ?? .null
     }
 
-    /// Runs the body with a run in the schema's package evaluation, so modules see it and
-    /// its conditions read the context they leave. A view's context comes first, with one
-    /// given to the call merged over it.
+    /// The context a call evaluates with: a view's, with one given to the call merged over it.
+    private func contextFor(_ given: Context?) -> Context? {
+        guard let own = view?.context else { return given }
+        return own.merging(given ?? [:]) { _, new in new }
+    }
+
+    private func newRun(_ context: Context, _ match: @escaping Matcher, halt: Halt? = nil) -> Run {
+        let info = MessageInfo { context }
+        return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
+                   translate: instanceOptions.translator, match: match, halt: halt)
+    }
+
+    /// Runs the body with a run in a read of the schema, so modules' `beforeEvaluation` sees it
+    /// and its conditions read the context they leave, for what answers nothing on its own.
     private func evaluated<T>(_ given: Context?, _ body: (Run) -> T) -> T {
-        var merged = given
-        if let own = view?.context { merged = own.merging(given ?? [:]) { _, new in new } }
-        return store.evaluate(key, context: merged) { context, match in
-            let info = MessageInfo { context }
-            return body(Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
-                            translate: instanceOptions.translator, match: match))
+        store.read(key, context: contextFor(given)) { context, match in body(newRun(context, match)) }
+    }
+
+    /// Validates a value against the schema's rules in the schema's evaluation, as an answer, so
+    /// modules see the validation through every phase and observers count it, and answers from
+    /// what comes back: `valid` drops the rules' issues, and an evaluation that failed, or
+    /// `invalid` with no issue to show, fails the value closed with one `refineError` at the
+    /// root, worded through the application's translator, since no value can be shown to meet
+    /// rules that could not be read.
+    private func answered(_ given: Context?, _ value: AnyValue) -> (run: Run, located: Located?) {
+        var run: Run?
+        var located: Located?
+        let evaluation = store.evaluate(key, context: contextFor(given)) { context, match, halt in
+            // The schema is resolved once per validation, and its hash taken from it.
+            let root = store.root(key)
+            let current = newRun(context, match, halt: halt)
+            run = current
+            located = applyRules(value, current, root)
+            return Self.answer(current, root)
         }
+        switch evaluation.reason.rawValue {
+        case "valid":
+            run?.issues.removeAll()
+        case "error":
+            return (closedRun(given, run), nil)
+        default:
+            if run?.issues.isEmpty != false { return (closedRun(given, run), nil) }
+        }
+        return (run!, located)
+    }
+
+    /// A run with one `refineError` at the root, for a value failed closed, worded as any other issue.
+    private func closedRun(_ given: Context?, _ failed: Run?) -> Run {
+        let run = failed.map { Run(schema: key, sources: $0.sources, translate: $0.translate, match: $0.match) }
+            ?? newRun(contextFor(given) ?? [:], { _, _ in false })
+        Engine.report(run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])), .refineError, [:])
+        Engine.translate(run)
+        return run
+    }
+
+    /// What a validation of the schema's rules answers for modules: its reason, and each issue by
+    /// its path, its code and its mutation, never a value or a message. A valid answer is shared.
+    private static func answer(_ run: Run, _ root: Store.Root?) -> PackageAnswer {
+        guard let root else {
+            return PackageAnswer(reason: "schema_not_found", details: details(run, hash: nil))
+        }
+        if run.issues.isEmpty { return PackageAnswer(reason: "valid", details: root.valid) }
+        return PackageAnswer(reason: "invalid", details: details(run, hash: JSON.string(root.node["hash"])))
+    }
+
+    private static func details(_ run: Run, hash: String?) -> AnyValue {
+        var issues: [AnyValue] = []
+        issues.reserveCapacity(run.issues.count)
+        for issue in run.issues {
+            var item: Node = [
+                "path": .array(issue.path.map { step in
+                    switch step {
+                    case .key(let key): return .string(key)
+                    case .index(let index): return .int(index)
+                    }
+                }),
+                "code": .string(issue.code.rawValue),
+            ]
+            if let mutation = issue.mutation { item["mutation"] = .string(mutation) }
+            issues.append(.object(item))
+        }
+        var details: Node = ["valid": .bool(issues.isEmpty), "issues": .array(issues)]
+        if let hash { details["hash"] = .string(hash) }
+        return .object(details)
     }
 
     /// Where this handle's field sits in its schema, or nil when the datafile lacks it.
     /// In a view, the fields around it read the view's values, with the value being
     /// validated in the field's place.
-    private func locate(_ value: AnyValue, _ run: Run) -> Located? {
-        guard let root = store.resolve(key) else { return nil }
+    private func locate(_ value: AnyValue, _ run: Run, _ root: Store.Root?) -> Located? {
+        guard let root else { return nil }
         if steps.isEmpty && view == nil {
-            return Located(validate: root.validate, node: .object(root.node), lookup: Messages.Lookup(mpath: [], scopes: []))
+            return Located(validate: root.validate, node: root.entry, lookup: Messages.Lookup(mpath: [], scopes: []))
         }
         if view == nil {
             // A field's node is kept until its schema changes.
-            let version = store.version(key)
+            let version = root.version
             if let compiled = lock.locked({ compiled }), compiled.version == version {
                 return Located(validate: compiled.validate, node: compiled.node, lookup: compiled.lookup)
             }
-            guard let field = Store.locate(store, .object(root.node), steps) else { return nil }
+            guard let field = Store.locate(store, root.entry, steps) else { return nil }
             let lookup = Messages.Lookup(mpath: field.mpath, scopes: field.scopes)
             let validate = Engine.compileNode(field.node, store)
             lock.locked { compiled = (version, validate, field.node, lookup) }
@@ -179,15 +252,15 @@ public final class SchemaHandle: @unchecked Sendable {
             from: view.from,
             adjust: Views.adjuster(run.match)
         )
-        guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
+        guard let field = Store.locate(store, root.entry, steps, walk: walk) else { return nil }
         return Located(validate: Engine.compileNode(field.node, store), node: field.node,
                        lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes))
     }
 
-    private func applyRules(_ value: AnyValue, _ run: Run) -> Located? {
-        guard let located = locate(value, run) else {
+    private func applyRules(_ value: AnyValue, _ run: Run, _ root: Store.Root?) -> Located? {
+        guard let located = locate(value, run, root) else {
             // A field the schema lacks is not a schema the datafile lacks.
-            if store.entry(key) == nil { store.reportMissing(key) }
+            if root == nil { store.reportMissing(key) }
             var params: [String: AnyValue] = ["schema": .string(key)]
             if !steps.isEmpty { params["field"] = .string(path) }
             Engine.report(run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])), .schemaNotFound, params)
@@ -443,8 +516,8 @@ public final class SchemaHandle: @unchecked Sendable {
         guard let view else {
             return Store.locate(store, .object(root.node), steps).map { ($0.node, $0.required) }
         }
-        // A view's mutations match in the schema's evaluation, with the view's context.
-        return store.evaluate(key, context: view.context) { _, match in
+        // A view's mutations match in a read of the schema, with the view's context.
+        return store.read(key, context: view.context) { _, match in
             let adjust = Views.adjuster(match)
             guard let field = Store.locate(store, .object(root.node), steps, walk: Store.Walk(value: view.values, from: view.from, adjust: adjust)) else { return nil }
             return (Views.resolveTree(field.node, field.value, adjust, store) ?? field.node, field.required)

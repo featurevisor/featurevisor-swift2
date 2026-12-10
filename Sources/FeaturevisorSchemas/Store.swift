@@ -12,7 +12,7 @@ final class Store: Resolver, @unchecked Sendable {
     let api: FeaturevisorModuleApi
     private let removeModule: FeaturevisorUnsubscribe?
     private let lock = NSLock()
-    private var compiled: [String: (entry: AnyValue, validate: Validator)] = [:]
+    private var compiled: [String: Root] = [:]
     /// What was reported for the datafile of `revision`, dropped when the revision changes.
     private var reported = Set<String>()
     private var revision: String?
@@ -132,17 +132,37 @@ final class Store: Resolver, @unchecked Sendable {
         entry(key)
     }
 
+    /// A schema as a validation reads it: its node, its validator, and what modules are told
+    /// of a value that meets its rules, which never changes for the entry, so it is built once.
+    struct Root {
+        let entry: AnyValue
+        let node: Node
+        let validate: Validator
+        /// The details of a valid answer: `valid`, the schema's `hash`, and no issues.
+        let valid: AnyValue
+
+        /// What changes when the schema does, as `version(_:)` reads it.
+        var version: AnyValue { node["hash"] ?? entry }
+    }
+
     /// The schema's node and validator, compiled once per entry. Compiling reads only the nodes
     /// of the schemas it references, so a schema that references itself compiles.
     func resolve(_ key: String) -> (node: Node, validate: Validator)? {
+        root(key).map { ($0.node, $0.validate) }
+    }
+
+    /// The schema, compiled once per entry, for a validation to resolve once.
+    func root(_ key: String) -> Root? {
         guard let node = entry(key) else { return nil }
         let entry = AnyValue.object(node)
         if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry) {
-            return (node, cached.validate)
+            return Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid)
         }
-        let validate = Engine.compileNode(entry, self)
-        lock.locked { compiled[key] = (entry, validate) }
-        return (node, validate)
+        var valid: Node = ["valid": .bool(true), "issues": .array([])]
+        if let hash = JSON.string(node["hash"]) { valid["hash"] = .string(hash) }
+        let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid))
+        lock.locked { compiled[key] = root }
+        return root
     }
 
     /// Whether a datafile still holds the entry a schema compiled from: by its hash, which Core writes, or else by value.
@@ -153,12 +173,32 @@ final class Store: Resolver, @unchecked Sendable {
         return first == second
     }
 
-    /// Runs the body in the schema's package evaluation, so modules see it as they see a
-    /// getter, and its conditions read the context they leave. Conditions read through
-    /// the SDK, so a segment means in a schema what it means in a flag.
-    func evaluate<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
-        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+    /// Runs the body in a read of the schema, as a getter runs a flag's: modules'
+    /// `beforeEvaluation` sees it, and its conditions read the context they leave. Conditions
+    /// read through the SDK, so a segment means in a schema what it means in a flag. Nothing
+    /// is observed, for what answers nothing on its own, such as a field's description.
+    func read<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
+        api.read(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
             body(scope.context) { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }
+        }
+    }
+
+    /// Runs the body in the schema's evaluation, through every module phase, as `read` does and
+    /// then `afterEvaluation` and `observeEvaluation`, so modules see the validation. The body
+    /// answers the reason and details. A condition that fails, such as one reading a dependency
+    /// cycle, makes the answer `.error`: its matcher answers false from then on, and `halt`
+    /// says so, so nothing of the application's words issues the caller never gets.
+    func evaluate(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher, _ halt: Halt) -> PackageAnswer) -> Evaluation {
+        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+            let halt = Halt()
+            return body(scope.context, { conditions, input in
+                do {
+                    return try scope.matchConditions(conditions, readers: ["input": input])
+                } catch {
+                    halt.conditionFailed = true
+                    return false
+                }
+            }, halt)
         }
     }
 

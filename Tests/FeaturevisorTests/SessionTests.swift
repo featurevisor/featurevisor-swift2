@@ -226,6 +226,60 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(reads.value, 19)
     }
 
+    /// Inside one session every context is a copy of one storage, so the memo compares it by
+    /// that storage first and walks only what differs: a large context costs a dependency read
+    /// no more than a small one, however often it is read.
+    func testALargeContextIsComparedByItsStorageNotItsValues() throws {
+        let variables: [String: [String: Any]] = [
+            "leaf": variable(),
+            "root": variable([requirement("leaf"), requirement("leaf"), requirement("leaf"), requirement("leaf")]),
+        ]
+        var nodes: [Int] = []
+        for size in [10, 100_000] {
+            let session = ConcurrencyBox<EvaluationSession?>(nil)
+            let module = FeaturevisorModule(name: "session", beforeEvaluation: { options in
+                if options.variableKey == "leaf" { session.value = options.dependencies.session }
+                return options
+            })
+            let sdk = createFeaturevisor(FeaturevisorOptions(
+                datafile: try datafile(variables),
+                context: ["big": .array((0..<size).map { .int($0) }), "nested": .object(["list": .array([.int(1), .int(2)])])],
+                logLevel: .fatal, modules: [module]
+            ))
+            XCTAssertEqual(sdk.getVariableInteger("root"), 1)
+            XCTAssertEqual(session.value?.workCounts.entries, 1)
+            nodes.append(try XCTUnwrap(session.value?.workCounts.nodes))
+            sdk.close()
+        }
+        XCTAssertEqual(nodes[0], nodes[1], "nodes compared for 10 and 100,000 values: \(nodes)")
+        XCTAssertLessThan(nodes[1], 50)
+    }
+
+    func testContextsAreComparedByTheirStorageThenWhatDiffersByValue() {
+        let big: AnyValue = .array((0..<10_000).map { .int($0) })
+        let base: Context = ["big": big, "nested": .object(["zero": .double(0), "nan": .double(.nan)])]
+        var nodes = 0
+
+        // A copy shares the storage, and a changed copy shares the big list it did not change.
+        XCTAssertTrue(sameContext(base, base, nodes: &nodes))
+        XCTAssertEqual(nodes, 0)
+        var changed = base
+        changed["region"] = .string("eu")
+        var other = base
+        other["region"] = .string("eu")
+        XCTAssertTrue(sameContext(changed, other, nodes: &nodes))
+        XCTAssertLessThan(nodes, 10)
+
+        // Equal values in storage of their own are walked, and compared by their bits.
+        nodes = 0
+        let rebuilt: Context = ["big": .array((0..<10_000).map { .int($0) }), "nested": .object(["zero": .double(0), "nan": .double(.nan)])]
+        XCTAssertTrue(sameContext(base, rebuilt, nodes: &nodes))
+        XCTAssertGreaterThan(nodes, 10_000)
+        var negative = rebuilt
+        negative["nested"] = .object(["zero": .double(-0.0), "nan": .double(.nan)])
+        XCTAssertFalse(sameContext(base, negative, nodes: &nodes))
+    }
+
     func testTwoNodePerLevelGraphMemoIsBoundedByEdges() throws {
         var variables: [String: [String: Any]] = ["leafA": variable(), "leafB": variable()]
         var left = "leafA"
@@ -354,12 +408,15 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(values.value, [.int(1), .int(2)])
     }
 
-    func testNonfiniteAndOversizedContextsBypassMemo() throws {
+    /// Whatever the context holds, a dependency read twice is evaluated once, so modules see it,
+    /// and observers observe it, once.
+    func testNonfiniteDeepAndWideContextsShareTheMemo() throws {
         var deeplyNested: AnyValue = .int(1)
-        for _ in 0..<65 { deeplyNested = .array([deeplyNested]) }
+        for _ in 0..<1_000 { deeplyNested = .array([deeplyNested]) }
         let cases: [(String, AnyValue)] = [
             ("nan", .double(.nan)),
             ("infinity", .double(.infinity)),
+            ("negative zero", .object(["number": .double(-0.0)])),
             ("deep", deeplyNested),
             ("wide", .array(Array(repeating: .int(1), count: 4096))),
         ]
@@ -379,9 +436,9 @@ final class SessionTests: XCTestCase {
                 logLevel: .fatal, modules: [module]
             ))
             XCTAssertEqual(sdk.getVariableInteger("root"), 1, name)
-            XCTAssertEqual(reads.value, 2, name)
+            XCTAssertEqual(reads.value, 1, name)
             XCTAssertEqual(session.value?.workCounts.keys, 2, name)
-            XCTAssertEqual(session.value?.workCounts.entries, 0, name)
+            XCTAssertEqual(session.value?.workCounts.entries, 1, name)
             sdk.close()
         }
     }

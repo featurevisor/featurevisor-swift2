@@ -45,6 +45,11 @@ public final class Featurevisor: @unchecked Sendable {
     private var stickyFeatures: StickyFeatures?
     private var stickyVariables: StickyVariables?
     private var stateGeneration: UInt64 = 0
+    /// The identity of the sticky maps an evaluation begins with. A session compares it only with
+    /// the tokens of maps a module puts in their place, which are new each time, and tells this
+    /// instance's maps before and after a setter by `stateGeneration`, so one identity serves every
+    /// evaluation, where a new random one cost each about 200 ns.
+    private let stickyToken = UUID()
 
     private var datafile: DatafileContent
     private var evaluationData: InstanceEvaluationDataProvider
@@ -313,28 +318,37 @@ public final class Featurevisor: @unchecked Sendable {
             matchConditions: { [weak self] conditions, context, options in
                 self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
             },
-            evaluate: { [weak self] request, body in
+            read: { [weak self] request, body in
                 guard let self else {
                     body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
                     return
                 }
-                self.evaluatePackage(request, module: module, body)
+                self.readPackage(request, body)
+            },
+            evaluate: { [weak self] request, body in
+                guard let self else { return answerWithoutModules(request, body) }
+                return self.answerPackage(request, body)
             }
         )
     }
 
-    /// A package's own entry, evaluated with the module phases a getter runs before evaluating.
-    private func evaluatePackage(
+    /// The options a package's evaluation of its own entry begins with, in a session of its own
+    /// whose requester is the entry.
+    private func packageOptions(_ request: PackageEvaluationRequest) -> EvaluateOptions {
+        let entry = DependencyEntry(type: request.type, key: request.key)
+        return EvaluateOptions(type: .entry, dependencies: dependencies(request.context), dependencyOf: DependencyOf(entry: entry), entry: entry)
+    }
+
+    /// A package's own entry, read with the module phases a getter runs before evaluating:
+    /// the body's result is returned, nothing answers, and nothing is observed.
+    private func readPackage(
         _ request: PackageEvaluationRequest,
-        module: FeaturevisorModule,
         _ body: (PackageEvaluationScope) -> Void
     ) {
-        let entry = DependencyEntry(type: request.type, key: request.key)
-        let identity = DependencyOf(entry: entry)
-        let options = EvaluateOptions(type: .entry, dependencies: dependencies(request.context), dependencyOf: identity, entry: entry)
+        let options = packageOptions(request)
         let session = options.dependencies.session
         // One session for every condition the package answers in this evaluation.
-        let ownsRoot = session.beginRoot(identity)
+        let ownsRoot = session.beginRoot(options.dependencyOf!)
         let stickySource = options.dependencies.stickySource
         defer {
             if ownsRoot {
@@ -342,7 +356,20 @@ public final class Featurevisor: @unchecked Sendable {
                 stickySource?.clear()
             }
         }
-        let evaluated = beforeModules(options)
+        let evaluated: EvaluateOptions
+        do {
+            evaluated = try beforeModules(options)
+        } catch {
+            // The read goes on with the options from before the phase.
+            evaluated = options
+            reportDiagnostic(FeaturevisorDiagnostic(
+                level: .error,
+                code: "evaluation_error",
+                message: "beforeEvaluation failed",
+                originalError: errorText(error),
+                details: ["type": .string(request.type), "key": .string(request.key)]
+            ))
+        }
         body(PackageEvaluationScope(context: evaluated.dependencies.context) { [weak self] conditions, readers in
             do {
                 let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
@@ -350,24 +377,84 @@ public final class Featurevisor: @unchecked Sendable {
                 return matched
             } catch {
                 session.clearFatal()
-                self?.reportPackageError(error, type: request.type, key: request.key, module: module)
+                self?.reportPackageError(error, type: request.type, key: request.key)
                 return false
             }
         })
     }
 
-    private func reportPackageError(_ error: Error, type: String, key: String?, module: FeaturevisorModule) {
+    /// A package's answer for its own entry, through every phase: `beforeEvaluation`, the body,
+    /// `afterEvaluation` and, once the session has ended, `observeEvaluation`. The first failure,
+    /// in any phase, is kept, and the evaluation answers `.error` with it.
+    private func answerPackage(
+        _ request: PackageEvaluationRequest,
+        _ body: (PackageAnswerScope) throws -> PackageAnswer
+    ) -> Evaluation {
+        let options = packageOptions(request)
+        let session = options.dependencies.session
+        let ownsRoot = session.beginRoot(options.dependencyOf!)
+        // Holds the options after every beforeEvaluation, which apply whole or not at all.
+        var state: PackageAnswerState?
+        var evaluation: Evaluation
+        // The observers as the after phase found them, kept while no afterEvaluation runs.
+        var observers: [ModuleObserver]?
+        do {
+            let scope = PackageAnswerState(options: try beforeModules(options))
+            state = scope
+            let answer = try body(PackageAnswerScope(context: scope.options.dependencies.context, state: scope))
+            // A failed condition fails the answer whatever the body did with it.
+            if let failure = scope.failure { throw failure }
+            // An error is thrown, so it has its error and its diagnostic, and afterEvaluation never gets it.
+            if answer.reason == "error" { throw PackageAnswerError(type: request.type, key: request.key) }
+            // Text naming one of the SDK's own reasons is that reason, so a `switch` matches it.
+            evaluation = Evaluation(entry: options.entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason), details: answer.details)
+            let membership = modulesManager.getMembership()
+            observers = membership.observers
+            for module in membership.evaluation {
+                guard let after = module.afterEvaluation else { continue }
+                observers = nil
+                evaluation = try after(evaluation, scope.options)
+                // A new evaluation keeps the entry's key, before the next module or an observer sees it.
+                evaluation.keepKey(of: options)
+            }
+        } catch {
+            observers = nil
+            let failure = state?.failure ?? error
+            evaluation = Evaluation(entry: options.entry, reason: .error, error: errorText(failure))
+            // Every subscriber hears it, the package's own module included, as in JavaScript.
+            reportDiagnostic(FeaturevisorDiagnostic(
+                level: .error,
+                code: "evaluation_error",
+                message: "Package evaluation failed",
+                originalError: errorText(failure),
+                details: ["type": .string(request.type), "key": .string(request.key)]
+            ))
+        }
+        if ownsRoot {
+            session.endRoot()
+            options.dependencies.stickySource?.clear()
+        }
+        let observing = observers ?? modulesManager.getObservers()
+        if !observing.isEmpty {
+            // The context the modules left, or the one it began with when their phase failed.
+            let context = state?.options.dependencies.context ?? options.dependencies.context
+            observe(evaluation, by: observing, source: .application, context: context, dependencies: options.dependencies)
+        }
+        return evaluation
+    }
+
+    /// A package's condition that could not be answered, reported by the instance, as JavaScript
+    /// reports it, so every subscriber hears it, the calling module's own included.
+    private func reportPackageError(_ error: Error, type: String, key: String?) {
         var details: [String: AnyValue] = ["type": .string(type)]
         if let key { details["key"] = .string(key) }
-        var diagnostic = FeaturevisorDiagnostic(
+        reportDiagnostic(FeaturevisorDiagnostic(
             level: .error,
             code: "evaluation_error",
             message: "matchConditions failed",
-            originalError: String(describing: error),
+            originalError: errorText(error),
             details: details
-        )
-        if let name = module.name { diagnostic.module = name }
-        reportDiagnostic(diagnostic, sourceModule: module)
+        ))
     }
 
     /// A package's conditions, answered in one dependency session of their own,
@@ -398,17 +485,7 @@ public final class Featurevisor: @unchecked Sendable {
             try session.throwIfFatal()
             return matched
         } catch {
-            var details: [String: AnyValue] = ["type": .string(type)]
-            if let key = options.key { details["key"] = .string(key) }
-            var diagnostic = FeaturevisorDiagnostic(
-                level: .error,
-                code: "evaluation_error",
-                message: "matchConditions failed",
-                originalError: String(describing: error),
-                details: details
-            )
-            if let name = module.name { diagnostic.module = name }
-            reportDiagnostic(diagnostic, sourceModule: module)
+            reportPackageError(error, type: type, key: options.key)
             return false
         }
     }
@@ -485,7 +562,7 @@ public final class Featurevisor: @unchecked Sendable {
         let source = options.stickySource ?? StickySourceHandle { [weak self] in
             self?.stickyState() ?? StickyStateSnapshot(features: nil, variables: nil, generation: "closed")
         }
-        return EvaluateDependencies(
+        var dependencies = EvaluateDependencies(
             context: snapshot.0,
             reportDiagnostic: { [weak self] diagnostic in
                 self?.reportDiagnostic(diagnostic)
@@ -499,8 +576,11 @@ public final class Featurevisor: @unchecked Sendable {
             defaultVariableValue: options.defaultVariableValue,
             stickySource: source,
             inheritedStickyFeatures: options.stickySource != nil || options.stickyFeatures == nil,
-            inheritedStickyVariables: options.stickySource != nil || options.stickyVariables == nil
+            inheritedStickyVariables: options.stickySource != nil || options.stickyVariables == nil,
+            stickyFeaturesToken: stickyToken
         )
+        dependencies.bulk = options.bulk
+        return dependencies
     }
 
     public func evaluateFlag(_ featureKey: FeatureKey, context: Context = [:], options: OverrideOptions = OverrideOptions()) -> Evaluation {
@@ -610,12 +690,16 @@ public final class Featurevisor: @unchecked Sendable {
         var result: EvaluatedFeatures = [:]
         let reader = reader()
         let targetKeys = featureKeys.isEmpty ? reader.getFeatureKeys() : featureKeys
+        // Its own reads, which observers see as bulk.
+        var read = options
+        read.bulk = true
         for key in targetKeys {
-            let enabled = isEnabled(key, context, options)
-            let variation = getVariation(key, context, options)
+            let enabled = isEnabled(key, context, read)
+            // A variation only for a feature that has them, as JavaScript reads it.
+            let variation = reader.hasVariations(key) ? getVariation(key, context, read) : nil
             var variables: [VariableKey: VariableValue] = [:]
             for variableKey in reader.getVariableKeys(key) {
-                if let value = getVariable(key, variableKey, context, options) {
+                if let value = getVariable(key, variableKey, context, read) {
                     variables[variableKey] = value
                 }
             }
@@ -628,7 +712,10 @@ public final class Featurevisor: @unchecked Sendable {
     public func getVariableEvaluations(_ context: Context = [:], _ variableKeys: [VariableKey] = [], _ options: OverrideOptions = OverrideOptions()) -> EvaluatedVariables {
         var result: EvaluatedVariables = [:]
         let keys = variableKeys.isEmpty ? reader().getGlobalVariableKeys() : variableKeys
-        for key in keys { if let value = getVariable(key, context, options) { result[key] = value } }
+        // Its own reads, which observers see as bulk.
+        var read = options
+        read.bulk = true
+        for key in keys { if let value = getVariable(key, context, read) { result[key] = value } }
         return result
     }
 }
@@ -690,6 +777,15 @@ func getChangedSections(previous: DatafileContent, next: DatafileContent) -> Any
 private func entryHash(_ entry: AnyValue) -> String? {
     if case .object(let fields) = entry, case .string(let hash)? = fields["hash"] { return hash }
     return nil
+}
+
+/// A package's body answered `error`, which it should throw instead.
+struct PackageAnswerError: LocalizedError {
+    let type: String
+    let key: String
+    var errorDescription: String? {
+        "The body of evaluate for \(type) \"\(key)\" answered error. Throw the error instead."
+    }
 }
 
 public func createFeaturevisor(_ options: FeaturevisorOptions = FeaturevisorOptions()) -> Featurevisor {

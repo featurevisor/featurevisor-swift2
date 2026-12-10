@@ -67,7 +67,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
 Add the package with Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0")
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.3.0")
 ```
 
 Then add the product to your target:
@@ -261,7 +261,7 @@ let label = f.getVariable(
 )
 ```
 
-A default counts as given whenever it is set, so `.string("")`, `.int(0)`, `.bool(false)` and `.null` are all valid defaults.
+A default counts as given whenever it is set, so `.string("")`, `.int(0)`, `.bool(false)` and `.null` are all valid defaults. A failed evaluation answers the default too, whatever failed: a [module](#modules)'s `beforeEvaluation` or `afterEvaluation`, the evaluation itself, such as a bucket key hook that throws, or a dependency it reads, such as a cycle. A global variable's included. The detailed evaluation carries the default with reason `.error`, so the getter, the detailed evaluation and observers agree. Without a default, a failed read is `nil`. A failed flag is `false`. A dependency never gets the caller's default.
 
 ## Evaluate everything at once
 
@@ -510,6 +510,7 @@ For `user-4`, `evaluateFlag` returns an `Evaluation` with these fields set:
 | Field         | Value               |
 | ------------- | ------------------- |
 | `type`        | `.flag`             |
+| `key`         | `"checkout"`        |
 | `featureKey`  | `"checkout"`        |
 | `reason`      | `.rule`             |
 | `bucketKey`   | `"user-4.checkout"` |
@@ -517,9 +518,9 @@ For `user-4`, `evaluateFlag` returns an `Evaluation` with these fields set:
 | `ruleKey`     | `"netherlands"`     |
 | `enabled`     | `true`              |
 
-Every evaluation has a type and a reason. The others are `nil` unless they apply:
+Every evaluation has a type, a `key` and a reason. `key` names the datafile entry it read: the feature's key, or the one a module's `beforeEvaluation` redirected to, a global variable's own key, or a package entry's key. The others are `nil` unless they apply:
 
-- `featureKey`, `nil` for global variables
+- `featureKey`, `nil` for global variables and package evaluations
 - `bucketKey` and `bucketValue`, from 0 to 100,000, and the `ruleKey` that matched
 - `enabled`, `variation` and `variationValue`
 - `variableKey`, `variableValue`, `variableSchema` and the `globalVariable` definition
@@ -527,6 +528,7 @@ Every evaluation has a type and a reason. The others are `nil` unless they apply
 - `variableOverridePaths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `error` when evaluation failed
+- `entry` and `details` for a package's evaluation, such as a [schema](#schemas) validation's, whose type is `.entry`: the package's type and the entry's key, and the package's answer. `typeName` names every evaluation's type as JavaScript does, `flag`, `variation`, `variable` or a package's own, and JSON writes it as `type`
 
 ### Evaluation reasons
 
@@ -552,6 +554,8 @@ Every evaluation has a type and a reason. The others are `nil` unless they apply
 | `.allocated`                 | Bucketing allocated the result                                                   |
 | `.error`                     | Evaluation failed. See `error`                                                   |
 
+A package's evaluation has its own reasons as `.package` with their text, such as a schema validation's `.package("valid")`, `.package("invalid")` and `.package("schema_not_found")`, and `.error` as every type has it. A package's answer that names one of the SDK's own reasons, and `EvaluationReason(rawValue:)` for any text, give the SDK's own case, so a `switch` matches it, and text that names none of them is a package's. Reasons compare by their text, so `.package("rule")` you build yourself equals `.rule`, but a `switch` or `if case .rule` does not match it, so build reasons from text with `EvaluationReason(rawValue:)`.
+
 ## Modules
 
 A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Pass the closures you need to `FeaturevisorModule`:
@@ -573,17 +577,25 @@ let audit = FeaturevisorModule(
         options.bucketValue
     },
     afterEvaluation: { evaluation, _ in evaluation },
+    observeEvaluation: { evaluation, options in
+        // options.source is .application, .dependency or .bulk
+        print(evaluation.typeName, evaluation.key ?? "", options.source)
+    },
     close: {
         // clean up when the instance closes
     }
 )
 ```
 
-`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. A module without evaluation closures, such as a package's, costs evaluations nothing.
+`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and `globalVariable` on the options says which kind a variable is. `afterEvaluation` runs only for an evaluation that completes, so one that failed skips it. Either may throw, which fails the evaluation with reason `.error` and one `evaluation_error`. The call's default value still applies to it. When a `beforeEvaluation` throws, none of its phase's changes apply, so the failed evaluation is named as asked. `bucketKey` and `bucketValue` may throw too, which fails the evaluation while evaluating: it skips `afterEvaluation`, reports one `evaluation_error` even for a variation or a variable, which read their flag first, and keeps the call's default value. A module without evaluation closures, such as a package's, costs evaluations nothing.
 
-`beforeEvaluation` also runs when a [schema](#schemas) validates, with type `.entry` and `entry` naming the schema, its `type` `schema` and its `key`, instead of a `featureKey`, so context it adds reaches the schema's conditions too. `afterEvaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+A module changes the options or the evaluation by returning them. What it gets is its own copy, its context included, so a change it does not return reaches no one, and the other evaluations of a call never see it. A new `Evaluation` it returns without a `featureKey`, a global variable's `variableKey` or a package's `entry` gets the one that was evaluated, so its `key` stays.
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+They run for a package's evaluations too, such as a [schema](#schemas) validation, with type `.entry` and `entry` naming the schema, its `type` `schema` and its `key`, instead of a `featureKey`, so context `beforeEvaluation` adds reaches the schema's conditions too, and the evaluation's `typeName` is `schema`. A module that changes every evaluation in `afterEvaluation` changes the validation's answer too, so check `type` before changing one.
+
+`observeEvaluation` sees every evaluation the caller gets, errors included, once each, after `afterEvaluation` and once the evaluation's dependency session has ended. It gets the evaluation as a value, the caller's own, so changing its copy changes nothing for anyone else. An error it throws is reported once per module and datafile as `module_observer_error`, at `.error`, while the modules after it still observe. `options.source` is `.application` for a getter, a child's or a package's method, `.dependency` for an evaluation another one asked for, observed before the one that asked, and `.bulk` for the reads `getFeatureEvaluations` and `getVariableEvaluations` make. A getter an observer or a module calls meanwhile, or another thread's, is its own read. `options.context` is the context after every `beforeEvaluation`. A dependency that failed is not observed, since its failure reaches the evaluation that asked for it.
+
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. The observe phase reads the membership when it starts too, so a module removed during `afterEvaluation` does not observe that evaluation. Adding or removing a module during a phase does not change the iteration already in progress.
 
 ### Dependency evaluations
 
@@ -615,7 +627,8 @@ A package, such as [schemas](#schemas), reads the datafile through the `Featurev
 
 - `getEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, and `getEntryKeys(section)` lists a section's keys.
 - `matchConditions(_:context:options:)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.readers` answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{ "input": "email" }`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
-- `evaluate(PackageEvaluationRequest(type:key:context:)) { scope in ... }` evaluates the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with type `.entry` and `entry` naming the package's type and key, and the conditions the closure answers with `scope.matchConditions(_:readers:)` read the context the modules leave, in one dependency session.
+- `evaluate(PackageEvaluationRequest(type:key:context:)) { scope in ... }` answers for the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with type `.entry` and `entry` naming the package's type and key, and the conditions the closure answers with `try scope.matchConditions(_:readers:)` read the context the modules leave, in one dependency session. The closure returns `PackageAnswer(reason:details:)`, and the evaluation built from it goes through `afterEvaluation` and is observed. Build the package's result from the evaluation that comes back. An error thrown in `beforeEvaluation`, in the closure or in `afterEvaluation`, or a condition that cannot be answered, such as a dependency cycle, answers `.error` with one `evaluation_error`, and `afterEvaluation` never sees it. Once a condition has failed, every later one throws the same error, so the closure cannot answer in part. A closure that answers `error` fails as one that throws, so throw the error instead.
+- `read(PackageEvaluationRequest(type:key:context:)) { scope in ... }` reads the entry the same way without answering for it, such as for a field's description, and returns the closure's result as it is. No `afterEvaluation` runs, nothing is observed, and a condition that cannot be answered fails only itself. It was named `evaluate` before.
 
 Feature and variable leaves reach modules as dependencies, with `dependencyOf.type` `.entry` and `dependencyOf.entry` naming the package's entry. The API holds the instance weakly, so keep the instance for as long as a module uses it.
 
@@ -666,7 +679,7 @@ if !result.isValid {
 - A value is an `AnyValue`, or anything `Encodable`, such as a `Codable` struct, whose optional properties left `nil` count as absent.
 - `s.isValid(key, value)` returns a boolean, and `s.parse(key, value)` returns the value or throws a `SchemaValidationError` with the issues.
 - `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags. `afterEvaluation` and `observeEvaluation` see it too, with reason `.package("valid")`, `.package("invalid")` or `.package("schema_not_found")`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `.error`, or `invalid` with no issues, fails it closed with one `refineError` at the root, worded through your translator like any other issue. A mutation whose condition cannot be answered, such as one reading a dependency cycle, fails the value closed. Checks in code run after the evaluation.
 - `s.keys` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
 
 A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once per key and datafile revision.
@@ -895,7 +908,7 @@ Closing more than once does nothing more. An evaluation already in progress fini
 The package exposes `FeaturevisorOpenFeature` as a separate library product using OpenFeature Swift 0.7.0. Targets using it should declare both package dependencies:
 
 ```swift
-.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.2.0"),
+.package(url: "https://github.com/featurevisor/featurevisor-swift2.git", from: "4.3.0"),
 .package(url: "https://github.com/open-feature/swift-sdk.git", .upToNextMinor(from: "0.7.0"))
 ```
 
@@ -1061,6 +1074,8 @@ Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID value
 
 <!-- FEATUREVISOR_DOCS_END -->
 
+Each release's notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 <a id="getting-aggregate-evaluations"></a>
 
 <a id="getting-evaluations"></a>
@@ -1086,7 +1101,7 @@ To check runtime command selection against an already built Node.js monorepo:
 ```bash
 swift build
 node scripts/test-runtime-commands.mjs ../featurevisor .build/debug/featurevisor
-bash scripts/test-release.sh 4.2.0
+bash scripts/test-release.sh 4.3.0
 ```
 
 These checks create temporary flat, environment and sets projects without changing the monorepo or downloading packages.
@@ -1103,13 +1118,7 @@ To verify the public products from clean consumer packages:
 ./scripts/verify-consumers.sh
 ```
 
-Both library products share the package tag `v4.2.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.2.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
-
-### Release notes for 4.2.0
-
-- `Condition` has a new case, `.unsupported`, which keeps conditions written for a newer release than this SDK as they were written. This is a breaking change shipped in a minor release: a `switch` over `Condition` with no `default` no longer compiles until it handles `.unsupported`.
-- Comparisons read their other side through `valueFrom`, as `ConditionPredicate.valueFrom` and `VariableCondition.valueFrom`, each a `ConditionSource`.
-- `PackageEvaluationScope` is no longer `Sendable`, so the compiler holds a package to calling a scope only from the body it is passed to. In the Swift 6 language mode, a package that keeps a scope in a `Sendable` type, or uses it from a `Task`, an actor or a `@Sendable` closure, no longer compiles, and a Dispatch closure that captures it warns. This is a breaking change in a minor release, on purpose.
+Both library products share the package tag `v4.3.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.3.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
 
 ## License
 

@@ -118,7 +118,7 @@ final class ModuleConditionsTests: XCTestCase {
         )
         let (api, _) = try setup([geo])
 
-        let result = api.evaluate(PackageEvaluationRequest(type: "schema", key: "signUp", context: ["country": .string("de")])) { scope in
+        let result = api.read(PackageEvaluationRequest(type: "schema", key: "signUp", context: ["country": .string("de")])) { scope in
             [
                 scope.context["country"]?.asString() ?? "",
                 String(scope.matchConditions(.string("dutch"))),

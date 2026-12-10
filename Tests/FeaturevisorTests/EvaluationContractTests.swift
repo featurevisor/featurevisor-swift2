@@ -34,6 +34,49 @@ final class EvaluationContractTests: XCTestCase {
         XCTAssertTrue(wire?["conditions"] is NSNull)
     }
 
+    func testFailedVariationOrVariableAnswersTheCallsDefaultWhateverFailed() throws {
+        let failing = FeaturevisorModule(
+            name: "failing",
+            beforeEvaluation: { options in
+                if options.type == .variable, options.globalVariable { throw DefaultsFailure() }
+                return options
+            },
+            afterEvaluation: { evaluation, _ in
+                if evaluation.type == .variation || evaluation.featureKey == "plain" { throw DefaultsFailure() }
+                return evaluation
+            }
+        )
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try datafile([
+            "plain": [
+                "bucketBy": "userId",
+                "variations": [["value": "control"], ["value": "treatment", "weight": 50]],
+                "variablesSchema": ["limit": ["type": "integer", "defaultValue": 1]],
+                "traffic": [["key": "all", "segments": "*", "percentage": 100000, "allocation": [["variation": "control", "range": [0, 100000]]]]],
+            ],
+        ], variables: ["theme": ["type": "string", "defaultValue": "light"]]), logLevel: .fatal, modules: [failing]))
+        defer { f.close() }
+
+        let variation = f.evaluateVariation("plain", options: OverrideOptions(defaultVariationValue: "fallback"))
+        XCTAssertEqual(variation.reason, .error)
+        XCTAssertEqual(variation.variationValue, "fallback")
+        XCTAssertEqual(f.getVariation("plain", [:], OverrideOptions(defaultVariationValue: "fallback")), "fallback")
+        XCTAssertNil(f.getVariation("plain"))
+
+        let theme = f.evaluateVariable("theme", options: OverrideOptions(defaultVariableValue: .string("dark")))
+        XCTAssertEqual(theme.reason, .error)
+        XCTAssertEqual(theme.variableValue, .string("dark"))
+        XCTAssertEqual(f.getVariable("theme", [:], OverrideOptions(defaultVariableValue: .string("dark"))), .string("dark"))
+        XCTAssertNil(f.getVariable("theme"))
+
+        let limit = f.evaluateVariable("plain", "limit", options: OverrideOptions(defaultVariableValue: .int(3)))
+        XCTAssertEqual(limit.reason, .error)
+        XCTAssertEqual(limit.variableValue, .int(3))
+        XCTAssertEqual(f.getVariable("plain", "limit", [:], OverrideOptions(defaultVariableValue: .int(3))), .int(3))
+        XCTAssertNil(f.getVariable("plain", "limit"))
+    }
+
+    private struct DefaultsFailure: Error {}
+
     func testMissedCompositionGateDoesNotUseCallerOrModuleDefaults() throws {
         let reads = ConcurrencyBox(0)
         let module = FeaturevisorModule(name: "default", beforeEvaluation: { options in

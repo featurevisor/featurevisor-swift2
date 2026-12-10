@@ -24,6 +24,10 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
     /// starts over, so entries a package makes up at run time cannot grow it with every call: a
     /// construct reports again at most once each time round, and one not seen before always does.
     private var unsupportedPackageConditions: Set<UnsupportedPackageConditions> = []
+    /// The modules whose `observeEvaluation` threw during an evaluation of this datafile, each
+    /// reported once. A new datafile has a new provider, so they are reported again for it,
+    /// and nothing recorded for it is ever cleared.
+    private var failedObservers: Set<UUID> = []
     static let unsupportedPackageConditionsBound = 1000
     private let lock = FeaturevisorLock()
 
@@ -64,6 +68,11 @@ final class InstanceEvaluationDataProvider: @unchecked Sendable {
                 retainedEdgeKeys[2].insert(key)
             }
         }
+    }
+
+    /// Records that a module's observer threw, and whether that is the first time for this datafile.
+    func recordObserverFailure(_ module: UUID) -> Bool {
+        lock.withLock { failedObservers.insert(module).inserted }
     }
 
     func getRevision() -> String { revision }

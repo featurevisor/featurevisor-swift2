@@ -310,6 +310,30 @@ final class FeaturevisorOpenFeatureProviderTests: XCTestCase {
         }
     }
 
+    /// A reason a module sets as text, `.package("rule")`, maps as the SDK's own case does, since
+    /// the two are equal, and the metadata shows the text.
+    func testMapsAReasonAModuleSetsAsTextAsItsOwnCase() throws {
+        let mappings: [(String, String, ErrorCode?)] = [
+            ("rule", Reason.targetingMatch.rawValue, nil),
+            ("disabled", Reason.disabled.rawValue, nil),
+            ("allocated", Reason.split.rawValue, nil),
+            ("error", Reason.error.rawValue, .general),
+            ("answered", Reason.defaultReason.rawValue, nil),
+        ]
+
+        for (text, openFeatureReason, errorCode) in mappings {
+            let module = FeaturevisorModule(name: "reason", afterEvaluation: { evaluation, _ in
+                var updated = evaluation
+                updated.reason = .package(text)
+                return updated
+            })
+            let result = try provider(modules: [module]).getBooleanEvaluation(key: "checkout", defaultValue: false, context: nil)
+            XCTAssertEqual(result.reason, openFeatureReason, text)
+            XCTAssertEqual(result.errorCode, errorCode, text)
+            XCTAssertEqual(result.flagMetadata["featurevisorReason"], .string(text), text)
+        }
+    }
+
     func testUnmetPrerequisiteReturnsDisabledReason() throws {
         var datafile = try DatafileContent.fromJSON(datafileJSON)
         datafile.features["checkout"]?.requiredFeatures = [.feature("missing")]
