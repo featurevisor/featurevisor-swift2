@@ -323,6 +323,33 @@ final class EvaluationContractLessonsTests: XCTestCase {
         XCTAssertEqual(seenToo.value, ["flag paid rule application"])
     }
 
+    /// A package evaluation is named by the request, whatever a module's `beforeEvaluation` puts in
+    /// the options' `entry`, and its conditions read as the entry's own.
+    func testAPackageEvaluationIsNamedByTheRequestWhateverAModuleReturns() throws {
+        let (seen, after) = (ConcurrencyBox<[String]>([]), ConcurrencyBox<[String]>([]))
+        let entries = ConcurrencyBox<[String]>([])
+        let (_, api, _) = try setup([
+            FeaturevisorModule(name: "renamer", beforeEvaluation: { options in
+                var next = options
+                if options.type == .entry { next.entry = DependencyEntry(type: "other", key: "renamed") }
+                return next
+            }, afterEvaluation: { evaluation, options in
+                if options.type == .entry { entries.mutate { $0.append("\(options.entry?.type ?? "nil") \(options.entry?.key ?? "nil")") } }
+                return evaluation
+            }),
+            recorder(seen, after),
+        ])
+
+        let evaluation = api.evaluate(PackageEvaluationRequest(type: "test", key: "entry")) { scope in
+            PackageAnswer(reason: try scope.matchConditions(.array([.object(["feature": .string("paid")])])) ? "on" : "off")
+        }
+
+        XCTAssertEqual(evaluation.key, "entry")
+        XCTAssertEqual(evaluation.typeName, "test")
+        XCTAssertEqual(entries.value, ["test entry"])
+        XCTAssertEqual(seen.value, ["flag paid rule dependency", "test entry on application"])
+    }
+
     /// Eight threads adding modules of one name add one, and report the others as duplicates, even
     /// while the one added is still in its setup.
     func testOneModuleNameIsAddedOnceAcrossThreads() {
