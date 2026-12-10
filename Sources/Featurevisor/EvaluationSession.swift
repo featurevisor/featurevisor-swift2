@@ -102,31 +102,52 @@ private struct MemoInput {
         modulesRevision = dependencies.modulesManager.getRevision()
     }
 
-    func matches(_ other: Self) -> Bool {
+    /// `nodes` counts the context's values compared, for tests that hold the comparison's cost.
+    func matches(_ other: Self, nodes: inout Int) -> Bool {
         stickyFeaturesToken == other.stickyFeaturesToken
             && stickyVariablesToken == other.stickyVariablesToken
             && sourceGeneration == other.sourceGeneration
             && modulesRevision == other.modulesRevision
-            && sameContext(context, other.context)
+            && sameContext(context, other.context, nodes: &nodes)
     }
+}
+
+/// Whether two copies of a dictionary or an array share their storage, so they hold the same
+/// values without looking at any. Inside one session every context is a copy on write copy of
+/// one storage, so this answers nearly every comparison at once, as JavaScript's identity check
+/// does. Both are one word, the reference to their storage, in every Swift release so far. Were
+/// that to change, the size check fails and the walk compares them by value, which is right and
+/// slower.
+@inline(__always)
+private func sameStorage<T>(_ lhs: T, _ rhs: T) -> Bool {
+    MemoryLayout<T>.size == MemoryLayout<UInt>.size
+        && withUnsafeBytes(of: lhs) { $0.load(as: UInt.self) } == withUnsafeBytes(of: rhs) { $0.load(as: UInt.self) }
 }
 
 /// Whether two contexts hold the same values, by what they hold, at any depth and size: doubles
 /// by their bits, so -0 differs from 0 and a NaN or an infinity equals itself. Were a context
-/// left out of the memo, a dependency read twice would be evaluated and observed twice. The
-/// walk keeps its own list rather than recursing, so a deep context cannot exhaust a stack.
-private func sameContext(_ lhs: Context, _ rhs: Context) -> Bool {
+/// left out of the memo, a dependency read twice would be evaluated and observed twice. Shared
+/// storage is checked first, for the whole context and for each list and object in it, so the
+/// walk visits only what a module changed. It keeps its own list rather than recursing, so a
+/// deep context cannot exhaust a stack.
+func sameContext(_ lhs: Context, _ rhs: Context, nodes: inout Int) -> Bool {
     guard lhs.count == rhs.count else { return false }
+    if sameStorage(lhs, rhs) { return true }
     var pending: [(AnyValue, AnyValue)] = []
     for (key, value) in lhs {
+        nodes += 1
         guard let other = rhs[key], sameShallow(value, other, &pending) else { return false }
     }
     while let (left, right) = pending.popLast() {
         switch (left, right) {
         case (.array(let first), .array(let second)):
-            for index in first.indices where !sameShallow(first[index], second[index], &pending) { return false }
+            for index in first.indices {
+                nodes += 1
+                if !sameShallow(first[index], second[index], &pending) { return false }
+            }
         case (.object(let first), .object(let second)):
             for (key, value) in first {
+                nodes += 1
                 guard let other = second[key], sameShallow(value, other, &pending) else { return false }
             }
         default:
@@ -147,11 +168,11 @@ private func sameShallow(_ lhs: AnyValue, _ rhs: AnyValue, _ pending: inout [(An
     case (.null, .null): return true
     case (.array(let first), .array(let second)):
         guard first.count == second.count else { return false }
-        if !first.isEmpty { pending.append((lhs, rhs)) }
+        if !first.isEmpty, !sameStorage(first, second) { pending.append((lhs, rhs)) }
         return true
     case (.object(let first), .object(let second)):
         guard first.count == second.count else { return false }
-        if !first.isEmpty { pending.append((lhs, rhs)) }
+        if !first.isEmpty, !sameStorage(first, second) { pending.append((lhs, rhs)) }
         return true
     default:
         return false
@@ -164,10 +185,10 @@ final class EvaluationSession: @unchecked Sendable {
     private var root: DependencyOf?
     private var rootCurrent: DependencyOf?
     private var storage: DependencySessionStorage?
-    private var completedWork = (snapshots: 0, keys: 0, entries: 0)
+    private var completedWork = (snapshots: 0, keys: 0, entries: 0, nodes: 0)
 
     var hasDependencyStorage: Bool { storage != nil }
-    var workCounts: (snapshots: Int, keys: Int, entries: Int) {
+    var workCounts: (snapshots: Int, keys: Int, entries: Int, nodes: Int) {
         storage?.workCounts ?? completedWork
     }
 
@@ -175,7 +196,7 @@ final class EvaluationSession: @unchecked Sendable {
         guard root == nil else { return false }
         root = identity
         rootCurrent = identity
-        completedWork = (0, 0, 0)
+        completedWork = (0, 0, 0, 0)
         return true
     }
 
@@ -250,8 +271,9 @@ private final class DependencySessionStorage {
     private var snapshotBuilds = 0
     private var keyBuilds = 0
     private var entryStores = 0
-    var workCounts: (snapshots: Int, keys: Int, entries: Int) {
-        lock.withLock { (snapshotBuilds, keyBuilds, entryStores) }
+    private var comparedNodes = 0
+    var workCounts: (snapshots: Int, keys: Int, entries: Int, nodes: Int) {
+        lock.withLock { (snapshotBuilds, keyBuilds, entryStores, comparedNodes) }
     }
 
     func beginRoot(_ identity: DependencyOf) -> Bool {
@@ -261,6 +283,7 @@ private final class DependencySessionStorage {
             snapshotBuilds = 0
             keyBuilds = 0
             entryStores = 0
+            comparedNodes = 0
             return true
         }
     }
@@ -348,8 +371,8 @@ private final class DependencySessionStorage {
                 cycleDetected = true
                 throw RequirementCycleError()
             }
-            if let entry = memo[key]?.first(where: { $0.input.matches(input) }) { return entry.value }
-            if let snapshot = inputSnapshot, snapshot.matches(input) {
+            if let entry = memo[key]?.first(where: { $0.input.matches(input, nodes: &comparedNodes) }) { return entry.value }
+            if let snapshot = inputSnapshot, snapshot.matches(input, nodes: &comparedNodes) {
                 selectedInput = snapshot
             } else {
                 inputSnapshot = input
@@ -362,8 +385,11 @@ private final class DependencySessionStorage {
         defer { lock.withLock { _ = frames.popLast() } }
         let result = evaluate(parent ?? identity)
         try throwIfFatal()
-        if selectedInput.matches(MemoInput(dependencies)) {
-            lock.withLock {
+        var nodes = 0
+        let unchanged = selectedInput.matches(MemoInput(dependencies), nodes: &nodes)
+        lock.withLock {
+            comparedNodes += nodes
+            if unchanged {
                 memo[key, default: []].append(Entry(input: selectedInput, value: result))
                 entryStores += 1
             }
