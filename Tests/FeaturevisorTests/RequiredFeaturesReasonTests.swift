@@ -26,8 +26,9 @@ final class RequiredFeaturesReasonTests: XCTestCase {
         XCTAssertEqual(wire["reason"] as? String, "conditions_unmet")
         XCTAssertEqual(evaluation.conditions, .list([.feature(FeatureCondition(feature: "missing"))]))
         XCTAssertNil(wire["requiredFeatures"])
-        XCTAssertNil(EvaluationReason(rawValue: "required_features_unmet"))
-        XCTAssertNil(EvaluationReason(rawValue: "required_variables_unmet"))
-        XCTAssertNil(EvaluationReason(rawValue: "required"))
+        // The reasons the SDK gave before v4 are none of its own now, only text a package might answer.
+        for text in ["required_features_unmet", "required_variables_unmet", "required"] {
+            XCTAssertEqual(EvaluationReason(rawValue: text), .package(text))
+        }
     }
 }

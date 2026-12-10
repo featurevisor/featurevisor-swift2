@@ -34,6 +34,9 @@ public struct EvaluateDependencies: Sendable {
     public var defaultVariationValue: VariationValue?
     public var defaultVariableValue: VariableValue?
     var session: EvaluationSession
+    /// Set on the reads a bulk getter makes itself, which observers see as `bulk`. It goes down
+    /// the call, never on the instance, so another thread's read or an observer's own is not.
+    var bulk = false
 
     init(
         context: Context,
@@ -107,8 +110,9 @@ public struct EvaluateOptions: Sendable {
 
 /// Runs every module's `beforeEvaluation` in registration order, as a getter and a
 /// package evaluation do, keeping the session, the requester and what each module's
-/// options would otherwise lose.
-func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
+/// options would otherwise lose. The phase applies whole or not at all: when a module
+/// throws, the error goes up and the options the caller holds stay as they were.
+func beforeModules(_ options: EvaluateOptions) throws -> EvaluateOptions {
     let session = options.dependencies.session
     var updated = options
     for module in updated.dependencies.modulesManager.getEvaluationModules() {
@@ -116,7 +120,7 @@ func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
             let previousData = updated.dependencies.evaluationData
             let previousFeaturesToken = updated.dependencies.stickyFeaturesToken
             let previousVariablesToken = updated.dependencies.stickyVariablesToken
-            updated = before(updated)
+            updated = try before(updated)
             updated.dependencies.session = session
             updated.dependencyOf = options.dependencyOf
             updated.dependencyPurpose = options.dependencyPurpose
@@ -133,33 +137,100 @@ func beforeModules(_ options: EvaluateOptions) -> EvaluateOptions {
 func evaluateWithModules(_ options: EvaluateOptions) -> Evaluation {
     let session = options.dependencies.session
     let ownsRoot = session.beginRoot(DependencyOf(options))
-    defer {
-        if ownsRoot {
-            session.endRoot()
-            options.dependencies.stickySource?.clear()
-        }
-    }
+    // The options after every beforeEvaluation, which name a failed evaluation as a
+    // successful one would be, and give observers the context the modules left.
+    var named = options
+    var evaluation: Evaluation
+    // The observers as the after phase found them, kept while no afterEvaluation runs, since
+    // nothing else runs between there and observing. Nil reads them again when observing begins.
+    var observers: [FeaturevisorModule]?
+    var observed = true
     do {
-        let updated = beforeModules(options)
-        session.updateCurrent(DependencyOf(updated))
+        named = try beforeModules(options)
+        session.updateCurrent(DependencyOf(named))
 
-        var evaluation = try evaluate(updated)
+        evaluation = try evaluate(named)
         try session.throwIfFatal()
         if evaluation.type == .variation, evaluation.variationValue == nil, evaluation.variation == nil,
-           let defaultVariation = updated.dependencies.defaultVariationValue {
+           let defaultVariation = named.dependencies.defaultVariationValue {
             evaluation.variationValue = defaultVariation
         }
         if evaluation.type == .variable, evaluation.variableValue == nil,
            !(evaluation.reason == .conditionsUnmet && evaluation.globalVariable?.compose != nil),
-           let defaultVariable = updated.dependencies.defaultVariableValue {
+           let defaultVariable = named.dependencies.defaultVariableValue {
             evaluation.variableValue = defaultVariable
         }
-        for module in updated.dependencies.modulesManager.getEvaluationModules() {
-            if let after = module.afterEvaluation { evaluation = after(evaluation, updated) }
+        let membership = named.dependencies.modulesManager.getMembership()
+        observers = membership.observers
+        for module in membership.evaluation {
+            guard let after = module.afterEvaluation else { continue }
+            observers = nil
+            evaluation = try after(evaluation, named)
         }
-        return evaluation
     } catch {
-        return evaluationFailure(error, options: options, report: ownsRoot)
+        observers = nil
+        // A dependency whose failure fails the evaluation that asked for it is seen through that one.
+        observed = options.dependencyOf == nil || !isDependencyFailure(error)
+        evaluation = evaluationFailure(error, options: named, report: ownsRoot)
+    }
+    if ownsRoot {
+        session.endRoot()
+        options.dependencies.stickySource?.clear()
+    }
+    if observed {
+        let observing = observers ?? named.dependencies.modulesManager.getObservers()
+        if !observing.isEmpty {
+            observe(evaluation, by: observing, source: sourceOf(options), context: named.dependencies.context, dependencies: options.dependencies)
+        }
+    }
+    return evaluation
+}
+
+/// How the call began: asked by another evaluation, by a bulk getter, or by the application.
+/// Read from the options the call began with, which no module's options can change.
+func sourceOf(_ options: EvaluateOptions) -> ObserveEvaluationOptions.Source {
+    options.dependencyOf != nil ? .dependency : options.dependencies.bulk ? .bulk : .application
+}
+
+/// An error as an evaluation's `error` gives it: the localized description of the SDK's own
+/// errors and of an `NSError`, and how any other error, such as a module's, describes itself.
+func errorText(_ error: Error) -> String {
+    if error is LocalizedError || type(of: error) is NSError.Type { return error.localizedDescription }
+    return String(describing: error)
+}
+
+func isDependencyFailure(_ error: Error) -> Bool {
+    error is RequirementEvaluationError || error is RequirementCycleError
+}
+
+/// Hands an evaluation the caller gets to every observer, in registration order. An observer
+/// that throws changes nothing, and is reported once per module and datafile.
+@inline(never)
+func observe(
+    _ evaluation: Evaluation,
+    by observers: [FeaturevisorModule],
+    source: ObserveEvaluationOptions.Source,
+    context: Context,
+    dependencies: EvaluateDependencies
+) {
+    let options = ObserveEvaluationOptions(source: source, context: context)
+    for module in observers {
+        guard let observeEvaluation = module.observeEvaluation else { continue }
+        do {
+            try observeEvaluation(evaluation, options)
+        } catch {
+            guard dependencies.evaluationData.recordObserverFailure(module.id) else { continue }
+            var details: [String: AnyValue] = ["type": .string(evaluation.typeName)]
+            if let key = evaluation.key { details["key"] = .string(key) }
+            dependencies.reportDiagnostic(FeaturevisorDiagnostic(
+                level: .error,
+                code: "module_observer_error",
+                message: "observeEvaluation failed",
+                moduleName: module.name,
+                originalError: errorText(error),
+                details: details
+            ))
+        }
     }
 }
 
@@ -177,9 +248,8 @@ private func evaluationFailure(_ error: Error, options: EvaluateOptions, report:
         reason: .error
     )
     evaluation.variableKey = options.variableKey
-    evaluation.error = error.localizedDescription
-    let dependencyFailure = error is RequirementEvaluationError || error is RequirementCycleError
-    if report || !dependencyFailure {
+    evaluation.error = errorText(error)
+    if report || !isDependencyFailure(error) {
         reportEvaluationDiagnostic(
             options.dependencies,
             evaluation: evaluation,

@@ -49,7 +49,7 @@ public struct MatchConditionsOptions: Sendable {
     }
 }
 
-/// What `FeaturevisorModuleApi.evaluate` evaluates: a package's own type, such as
+/// What `FeaturevisorModuleApi.evaluate` and `read` evaluate: a package's own type, such as
 /// `schema`, which modules see in `EvaluateOptions.entry`, the entry's key, and a
 /// context merged over the instance's.
 public struct PackageEvaluationRequest: Sendable {
@@ -64,11 +64,11 @@ public struct PackageEvaluationRequest: Sendable {
     }
 }
 
-/// What a package evaluation's body reads with. Its conditions answer in one dependency
-/// session, which is not safe to use from several threads or tasks at once, so call a scope
-/// only from the body it is passed to, one call at a time. It is not `Sendable`, so the Swift 6
-/// language mode keeps it out of other tasks, actors and `@Sendable` closures. Separate package
-/// evaluations are safe from concurrent callers.
+/// What the body of `FeaturevisorModuleApi.read` reads with. Its conditions answer in one
+/// dependency session, which is not safe to use from several threads or tasks at once, so call
+/// a scope only from the body it is passed to, one call at a time. It is not `Sendable`, so the
+/// Swift 6 language mode keeps it out of other tasks, actors and `@Sendable` closures. Separate
+/// package evaluations are safe from concurrent callers.
 public struct PackageEvaluationScope {
     /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
     public let context: Context
@@ -81,10 +81,119 @@ public struct PackageEvaluationScope {
 
     /// Answers conditions with that context, in the evaluation's one dependency
     /// session, as `FeaturevisorModuleApi.matchConditions` does otherwise. Readers
-    /// answer leaves only the package knows, such as `input`.
+    /// answer leaves only the package knows, such as `input`. A condition that cannot be
+    /// answered, such as a dependency cycle, reports `evaluation_error` and fails only itself.
     public func matchConditions(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) -> Bool {
         match(conditions, readers)
     }
+}
+
+/// What the body of `FeaturevisorModuleApi.evaluate` reads with: the context and conditions
+/// `PackageEvaluationScope` has, whose `matchConditions` throws once a condition fails the
+/// evaluation. It is not `Sendable`: call it only from the body it is passed to.
+public struct PackageAnswerScope {
+    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
+    public let context: Context
+    private let state: PackageAnswerState?
+    private let match: ((AnyValue, [String: ConditionReader]) throws -> Bool)?
+
+    /// A scope for testing a package's body, whose conditions `matchConditions` answers.
+    public init(context: Context, matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool) {
+        self.context = context
+        self.state = nil
+        self.match = matchConditions
+    }
+
+    init(context: Context, state: PackageAnswerState) {
+        self.context = context
+        self.state = state
+        self.match = nil
+    }
+
+    /// Answers conditions with that context, in the evaluation's one dependency session,
+    /// with readers for leaves only the package knows, such as `input`. A condition that
+    /// cannot be answered, such as a dependency cycle, fails the whole evaluation: it is
+    /// thrown, every later call throws it again, and the evaluation answers `.error`
+    /// whatever the body returns, so a package that catches it cannot answer in part.
+    public func matchConditions(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) throws -> Bool {
+        if let state { return try state.match(conditions, readers: readers) }
+        return try match?(conditions, readers) ?? false
+    }
+}
+
+/// A package evaluation's conditions and the first failure, which every later condition throws.
+final class PackageAnswerState {
+    let options: EvaluateOptions
+    private(set) var failure: Error?
+
+    init(options: EvaluateOptions) { self.options = options }
+
+    func match(_ conditions: AnyValue, readers: [String: ConditionReader]) throws -> Bool {
+        if let failure { throw failure }
+        do {
+            let matched = try packageConditionsAreMatched(conditions, options: options, readers: readers)
+            try options.dependencies.session.throwIfFatal()
+            return matched
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+}
+
+/// What the body of `FeaturevisorModuleApi.evaluate` answers: the package's own reason, such as
+/// a schema's `valid`, and its details. The SDK builds the evaluation from it.
+public struct PackageAnswer: Sendable {
+    public var reason: String
+    public var details: AnyValue?
+
+    public init(reason: String, details: AnyValue? = nil) {
+        self.reason = reason
+        self.details = details
+    }
+}
+
+/// What `observeEvaluation` gets beside the evaluation.
+public struct ObserveEvaluationOptions: Sendable {
+    /// Where an evaluation came from.
+    public enum Source: String, Sendable {
+        /// The application asked, through a getter, a child's or a package's method.
+        case application
+        /// Another evaluation asked for it, through a feature or variable leaf, a composition
+        /// or a package's conditions.
+        case dependency
+        /// `getFeatureEvaluations` or `getVariableEvaluations` read it for their result, a
+        /// child's included. A getter a module or an observer calls meanwhile is its own read.
+        case bulk
+    }
+
+    public var source: Source
+    /// The context after every module's `beforeEvaluation`.
+    public var context: Context
+
+    public init(source: Source, context: Context) {
+        self.source = source
+        self.context = context
+    }
+}
+
+/// A package evaluation that ran without modules, for an API that has no instance behind it.
+@usableFromInline
+func answerWithoutModules(
+    _ request: PackageEvaluationRequest,
+    _ body: (PackageAnswerScope) throws -> PackageAnswer
+) -> Evaluation {
+    var evaluation: Evaluation
+    do {
+        let answer = try body(PackageAnswerScope(context: request.context) { _, _ in false })
+        evaluation = Evaluation(type: .entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason))
+        evaluation.details = answer.details
+    } catch {
+        evaluation = Evaluation(type: .entry, reason: .error)
+        evaluation.error = errorText(error)
+    }
+    evaluation.entry = DependencyEntry(type: request.type, key: request.key)
+    return evaluation
 }
 
 public struct FeaturevisorModuleApi: Sendable {
@@ -98,7 +207,8 @@ public struct FeaturevisorModuleApi: Sendable {
     public var getEntryKeys: @Sendable (_ section: String) -> [String]
     private var onDiagnosticHandler: FeaturevisorModuleOnDiagnostic
     private var matchConditionsHandler: @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool
-    private var evaluateHandler: @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void
+    private var readHandler: @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void
+    private var evaluateHandler: @Sendable (PackageEvaluationRequest, (PackageAnswerScope) throws -> PackageAnswer) -> Evaluation
 
     public init(
         getRevision: @escaping @Sendable () -> String,
@@ -107,9 +217,10 @@ public struct FeaturevisorModuleApi: Sendable {
         getEntry: @escaping @Sendable (_ section: String, _ key: String) -> AnyValue? = { _, _ in nil },
         getEntryKeys: @escaping @Sendable (_ section: String) -> [String] = { _ in [] },
         matchConditions: @escaping @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool = { _, _, _ in false },
-        evaluate: @escaping @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void = { request, body in
+        read: @escaping @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void = { request, body in
             body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
-        }
+        },
+        evaluate: @escaping @Sendable (PackageEvaluationRequest, (PackageAnswerScope) throws -> PackageAnswer) -> Evaluation = answerWithoutModules
     ) {
         self.getRevision = getRevision
         self.reportDiagnostic = reportDiagnostic
@@ -117,6 +228,7 @@ public struct FeaturevisorModuleApi: Sendable {
         self.getEntry = getEntry
         self.getEntryKeys = getEntryKeys
         self.matchConditionsHandler = matchConditions
+        self.readHandler = read
         self.evaluateHandler = evaluate
     }
 
@@ -145,16 +257,33 @@ public struct FeaturevisorModuleApi: Sendable {
         matchConditionsHandler(conditions, context, options)
     }
 
-    /// Evaluates a package's own entry as a getter evaluates a feature: the
-    /// request's context is merged over the instance's, and every module's
-    /// `beforeEvaluation` runs in registration order with options whose `type` is
-    /// `.entry` and whose `entry` names the request's type and key. The body reads
-    /// with the context that results, and every condition it matches answers in
-    /// this one dependency session, with the entry as the requester of feature and
-    /// variable leaves. The body's result is returned as it is.
-    public func evaluate<T>(_ request: PackageEvaluationRequest, _ body: (PackageEvaluationScope) -> T) -> T {
+    /// Answers for a package's own entry as a getter evaluates a feature, through every
+    /// phase. The request's context is merged over the instance's, and every module's
+    /// `beforeEvaluation` runs in registration order with options whose `type` is `.entry`
+    /// and whose `entry` names the request's type and key. The body reads with the context
+    /// that results, and every condition it matches answers in this one dependency session,
+    /// with the entry as the requester of feature and variable leaves. It answers a
+    /// `PackageAnswer`, and the evaluation, of type `.entry` with that `entry`, the answer's
+    /// reason and its details, goes through every module's `afterEvaluation` and is observed.
+    ///
+    /// A failure gives reason `.error` with `error` and one `evaluation_error` diagnostic: a
+    /// module's in any phase, the body's own, or a condition's that cannot be answered, such as
+    /// a dependency cycle. Once a condition has failed, every later one throws the same failure
+    /// and the answer is `.error` whatever the body returns. To fail, throw: an answer of
+    /// `error` fails as a thrown one. Build the package's result from what comes back, since a
+    /// module's `afterEvaluation` may change it.
+    public func evaluate(_ request: PackageEvaluationRequest, _ body: (PackageAnswerScope) throws -> PackageAnswer) -> Evaluation {
+        evaluateHandler(request, body)
+    }
+
+    /// Reads a package's own entry without answering for it, such as a field's description:
+    /// the context and `beforeEvaluation` as `evaluate` has them, and the body's result
+    /// returned as it is. `afterEvaluation` does not run and nothing is observed. A condition
+    /// that fails reports `evaluation_error` and fails only itself. This was `evaluate` until
+    /// the evaluation contract.
+    public func read<T>(_ request: PackageEvaluationRequest, _ body: (PackageEvaluationScope) -> T) -> T {
         var result: T?
-        evaluateHandler(request) { scope in result = body(scope) }
+        readHandler(request) { scope in result = body(scope) }
         guard let result else { preconditionFailure("A package evaluation runs its body once") }
         return result
     }
@@ -165,19 +294,32 @@ public struct FeaturevisorModule: Sendable {
 
     public var name: String?
     public var setup: (@Sendable (FeaturevisorModuleApi) -> Void)?
-    public var beforeEvaluation: (@Sendable (EvaluateOptions) -> EvaluateOptions)?
+    /// Runs before every evaluation, a package's included, and may change its options. An
+    /// error it throws fails the evaluation, and none of the phase's changes apply.
+    public var beforeEvaluation: (@Sendable (EvaluateOptions) throws -> EvaluateOptions)?
     public var bucketKey: (@Sendable (ConfigureBucketKeyOptions) -> String)?
     public var bucketValue: (@Sendable (ConfigureBucketValueOptions) -> Int)?
-    public var afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) -> Evaluation)?
+    /// Runs after every evaluation that completes, a package's included, in registration
+    /// order, and may replace it. Check `type` before changing one. An error it throws fails
+    /// the evaluation.
+    public var afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) throws -> Evaluation)?
+    /// Sees every evaluation the caller gets, errors included, once each, after
+    /// `afterEvaluation` and after the evaluation's dependency session has ended, so an
+    /// observer that evaluates starts a session of its own. The evaluation is a value, the
+    /// caller's own: changing the copy an observer gets changes nothing for anyone else. An
+    /// error it throws is reported once per module and datafile as `module_observer_error`,
+    /// and the observers after it still observe.
+    public var observeEvaluation: (@Sendable (Evaluation, ObserveEvaluationOptions) throws -> Void)?
     public var close: (@Sendable () throws -> Void)?
 
     public init(
         name: String? = nil,
         setup: (@Sendable (FeaturevisorModuleApi) -> Void)? = nil,
-        beforeEvaluation: (@Sendable (EvaluateOptions) -> EvaluateOptions)? = nil,
+        beforeEvaluation: (@Sendable (EvaluateOptions) throws -> EvaluateOptions)? = nil,
         bucketKey: (@Sendable (ConfigureBucketKeyOptions) -> String)? = nil,
         bucketValue: (@Sendable (ConfigureBucketValueOptions) -> Int)? = nil,
-        afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) -> Evaluation)? = nil,
+        afterEvaluation: (@Sendable (Evaluation, EvaluateOptions) throws -> Evaluation)? = nil,
+        observeEvaluation: (@Sendable (Evaluation, ObserveEvaluationOptions) throws -> Void)? = nil,
         close: (@Sendable () throws -> Void)? = nil
     ) {
         self.id = UUID()
@@ -187,6 +329,7 @@ public struct FeaturevisorModule: Sendable {
         self.bucketKey = bucketKey
         self.bucketValue = bucketValue
         self.afterEvaluation = afterEvaluation
+        self.observeEvaluation = observeEvaluation
         self.close = close
     }
 
@@ -197,13 +340,25 @@ public struct FeaturevisorModule: Sendable {
     }
 }
 
+/// The modules evaluations run, read once per phase: those with an evaluation hook, and
+/// those that observe. Built when modules change, so a getter with neither checks two counts.
+final class ModuleMembership: Sendable {
+    let evaluation: [FeaturevisorModule]
+    let observers: [FeaturevisorModule]
+
+    init(_ modules: [FeaturevisorModule]) {
+        evaluation = modules.filter(\.takesPartInEvaluations)
+        observers = modules.filter { $0.observeEvaluation != nil }
+    }
+}
+
 final class ModulesManager: @unchecked Sendable {
     private var modules: [FeaturevisorModule] = [] {
         // A module is a value, so its hooks cannot change once added.
-        didSet { evaluationModules = modules.filter(\.takesPartInEvaluations) }
+        didSet { membership = ModuleMembership(modules) }
     }
     /// The modules with hooks, which evaluations run, so a module without any costs them nothing.
-    private var evaluationModules: [FeaturevisorModule] = []
+    private var membership = ModuleMembership([])
     private var revision: UInt64 = 0
     private let lock = FeaturevisorLock()
     private var closed = false
@@ -285,7 +440,17 @@ final class ModulesManager: @unchecked Sendable {
 
     /// The modules evaluations run: those with an evaluation hook.
     func getEvaluationModules() -> [FeaturevisorModule] {
-        lock.withLock { evaluationModules }
+        lock.withLock { membership.evaluation }
+    }
+
+    /// The modules with evaluation hooks and the observers, read together where a phase begins.
+    func getMembership() -> ModuleMembership {
+        lock.withLock { membership }
+    }
+
+    /// The modules that observe, read where observing begins.
+    func getObservers() -> [FeaturevisorModule] {
+        lock.withLock { membership.observers }
     }
 
     func getRevision() -> UInt64 { lock.withLock { revision } }

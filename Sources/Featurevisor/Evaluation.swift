@@ -4,61 +4,242 @@ public enum EvaluationType: String, Codable, Sendable {
     case flag
     case variation
     case variable
-    /// A package's own entry, such as a schema, which `EvaluateOptions.entry` and
-    /// `DependencyOf.entry` name. No `Evaluation` has this type.
+    /// A package's own entry, such as a schema, which `EvaluateOptions.entry`,
+    /// `DependencyOf.entry` and a package evaluation's `Evaluation.entry` name.
     case entry
 }
 
-public enum EvaluationReason: String, Codable, Sendable {
-    case featureNotFound = "feature_not_found"
-    case disabled = "disabled"
-    case conditionsUnmet = "conditions_unmet"
-    case variableComposed = "variable_composed"
-    case noVariations = "no_variations"
-    case variationDisabled = "variation_disabled"
-    case variableNotFound = "variable_not_found"
-    case variableDefault = "variable_default"
-    case variableDisabled = "variable_disabled"
-    case variableOverrideVariation = "variable_override_variation"
-    case variableOverrideRule = "variable_override_rule"
-    case noMatch = "no_match"
-    case forced = "forced"
-    case sticky = "sticky"
-    case rule = "rule"
-    case allocated = "allocated"
+/// Why an evaluation answered as it did. A flag's, a variation's and a variable's reasons
+/// have a case each, and a package's own reasons, such as a schema's `valid`, are
+/// `.package` with their text. `.error` means the evaluation failed in every type.
+///
+/// `EvaluationReason(rawValue:)` gives the case of a reason the SDK knows, and `.package`
+/// for any other text, so a reason read back from JSON is never lost.
+public enum EvaluationReason: RawRepresentable, Codable, Hashable, Sendable {
+    case featureNotFound
+    case disabled
+    case conditionsUnmet
+    case variableComposed
+    case noVariations
+    case variationDisabled
+    case variableNotFound
+    case variableDefault
+    case variableDisabled
+    case variableOverrideVariation
+    case variableOverrideRule
+    case noMatch
+    case forced
+    case sticky
+    case rule
+    case allocated
     case error
+    /// A package's own reason, such as a schema's `valid`, `invalid` or `schema_not_found`.
+    case package(String)
+
+    public init?(rawValue: String) {
+        switch rawValue {
+        case "feature_not_found": self = .featureNotFound
+        case "disabled": self = .disabled
+        case "conditions_unmet": self = .conditionsUnmet
+        case "variable_composed": self = .variableComposed
+        case "no_variations": self = .noVariations
+        case "variation_disabled": self = .variationDisabled
+        case "variable_not_found": self = .variableNotFound
+        case "variable_default": self = .variableDefault
+        case "variable_disabled": self = .variableDisabled
+        case "variable_override_variation": self = .variableOverrideVariation
+        case "variable_override_rule": self = .variableOverrideRule
+        case "no_match": self = .noMatch
+        case "forced": self = .forced
+        case "sticky": self = .sticky
+        case "rule": self = .rule
+        case "allocated": self = .allocated
+        case "error": self = .error
+        default: self = .package(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .featureNotFound: return "feature_not_found"
+        case .disabled: return "disabled"
+        case .conditionsUnmet: return "conditions_unmet"
+        case .variableComposed: return "variable_composed"
+        case .noVariations: return "no_variations"
+        case .variationDisabled: return "variation_disabled"
+        case .variableNotFound: return "variable_not_found"
+        case .variableDefault: return "variable_default"
+        case .variableDisabled: return "variable_disabled"
+        case .variableOverrideVariation: return "variable_override_variation"
+        case .variableOverrideRule: return "variable_override_rule"
+        case .noMatch: return "no_match"
+        case .forced: return "forced"
+        case .sticky: return "sticky"
+        case .rule: return "rule"
+        case .allocated: return "allocated"
+        case .error: return "error"
+        case .package(let reason): return reason
+        }
+    }
+
+    /// Reads any text: a reason the SDK does not know is a package's.
+    public init(from decoder: Decoder) throws {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        self = EvaluationReason(rawValue: text) ?? .package(text)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    /// Reasons are equal by their text, so `.package("rule")` is `.rule`.
+    public static func == (lhs: EvaluationReason, rhs: EvaluationReason) -> Bool {
+        switch (lhs, rhs) {
+        case (.package(let left), _): return left == rhs.rawValue
+        case (_, .package(let right)): return lhs.rawValue == right
+        default: return lhs.ordinal == rhs.ordinal
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) { hasher.combine(rawValue) }
+
+    /// The position of a reason the SDK knows, which compares two of them without their text.
+    private var ordinal: Int {
+        switch self {
+        case .featureNotFound: return 0
+        case .disabled: return 1
+        case .conditionsUnmet: return 2
+        case .variableComposed: return 3
+        case .noVariations: return 4
+        case .variationDisabled: return 5
+        case .variableNotFound: return 6
+        case .variableDefault: return 7
+        case .variableDisabled: return 8
+        case .variableOverrideVariation: return 9
+        case .variableOverrideRule: return 10
+        case .noMatch: return 11
+        case .forced: return 12
+        case .sticky: return 13
+        case .rule: return 14
+        case .allocated: return 15
+        case .error: return 16
+        case .package: return -1
+        }
+    }
 }
 
-private struct EvaluationFields: Codable, Sendable {
-    public var type: EvaluationType
-    public var featureKey: FeatureKey?
-    public var reason: EvaluationReason
+private struct EvaluationFields: Sendable {
+    var type: EvaluationType
+    /// A package's entry, its type and key, for an evaluation of type `.entry`.
+    var entry: DependencyEntry?
+    var featureKey: FeatureKey?
+    var reason: EvaluationReason
 
-    public var bucketKey: String?
-    public var bucketValue: Int?
-    public var ruleKey: RuleKey?
-    public var enabled: Bool?
-    public var forceIndex: Int?
-    public var force: Force?
-    public var conditions: Condition?
-    public var traffic: Traffic?
-    public var variation: Variation?
-    public var variationValue: VariationValue?
-    public var variableKey: VariableKey?
-    public var variableValue: VariableValue?
-    public var variableSchema: ResolvedVariableSchema?
-    public var globalVariable: GlobalVariable?
-    public var variableOverrideIndex: Int?
-    public var variableOverrideKey: String?
-    public var variableOverridePath: [String]?
-    public var variableOverridePaths: [[String]]?
-    public var stickyFeature: EvaluatedFeature?
-    public var error: String?
+    var bucketKey: String?
+    var bucketValue: Int?
+    var ruleKey: RuleKey?
+    var enabled: Bool?
+    var forceIndex: Int?
+    var force: Force?
+    var conditions: Condition?
+    var traffic: Traffic?
+    var variation: Variation?
+    var variationValue: VariationValue?
+    var variableKey: VariableKey?
+    var variableValue: VariableValue?
+    var variableSchema: ResolvedVariableSchema?
+    var globalVariable: GlobalVariable?
+    var variableOverrideIndex: Int?
+    var variableOverrideKey: String?
+    var variableOverridePath: [String]?
+    var variableOverridePaths: [[String]]?
+    var stickyFeature: EvaluatedFeature?
+    var details: AnyValue?
+    var error: String?
 
-    public init(type: EvaluationType, featureKey: FeatureKey? = nil, reason: EvaluationReason) {
+    init(type: EvaluationType, featureKey: FeatureKey? = nil, reason: EvaluationReason) {
         self.type = type
         self.featureKey = featureKey
         self.reason = reason
+    }
+
+    /// The datafile entry it read: a package's entry, the feature, or a global variable.
+    var key: String? { entry?.key ?? featureKey ?? variableKey }
+
+    /// The type as JSON writes it: a package's own, such as `schema`, for an entry's evaluation.
+    var typeName: String { type == .entry ? entry?.type ?? type.rawValue : type.rawValue }
+}
+
+/// Written as JavaScript writes an evaluation: `type` is a package's own type for a package's
+/// evaluation, and `key` names the entry, so what is written reads back equal.
+extension EvaluationFields: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case type, key, featureKey, reason, bucketKey, bucketValue, ruleKey, enabled, forceIndex, force, conditions, traffic, variation, variationValue, variableKey, variableValue, variableSchema, globalVariable, variableOverrideIndex, variableOverrideKey, variableOverridePath, variableOverridePaths, stickyFeature, details, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let typeName = try container.decode(String.self, forKey: .type)
+        if let type = EvaluationType(rawValue: typeName), type != .entry {
+            self.type = type
+        } else {
+            // Any other type is a package's, such as `schema`.
+            self.type = .entry
+            entry = DependencyEntry(type: typeName, key: try container.decodeIfPresent(String.self, forKey: .key))
+        }
+        featureKey = try container.decodeIfPresent(FeatureKey.self, forKey: .featureKey)
+        reason = try container.decode(EvaluationReason.self, forKey: .reason)
+        bucketKey = try container.decodeIfPresent(String.self, forKey: .bucketKey)
+        bucketValue = try container.decodeIfPresent(Int.self, forKey: .bucketValue)
+        ruleKey = try container.decodeIfPresent(RuleKey.self, forKey: .ruleKey)
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+        forceIndex = try container.decodeIfPresent(Int.self, forKey: .forceIndex)
+        force = try container.decodeIfPresent(Force.self, forKey: .force)
+        conditions = try container.decodeIfPresent(Condition.self, forKey: .conditions)
+        traffic = try container.decodeIfPresent(Traffic.self, forKey: .traffic)
+        variation = try container.decodeIfPresent(Variation.self, forKey: .variation)
+        variationValue = try container.decodeIfPresent(VariationValue.self, forKey: .variationValue)
+        variableKey = try container.decodeIfPresent(VariableKey.self, forKey: .variableKey)
+        variableValue = try container.decodeIfPresent(VariableValue.self, forKey: .variableValue)
+        variableSchema = try container.decodeIfPresent(ResolvedVariableSchema.self, forKey: .variableSchema)
+        globalVariable = try container.decodeIfPresent(GlobalVariable.self, forKey: .globalVariable)
+        variableOverrideIndex = try container.decodeIfPresent(Int.self, forKey: .variableOverrideIndex)
+        variableOverrideKey = try container.decodeIfPresent(String.self, forKey: .variableOverrideKey)
+        variableOverridePath = try container.decodeIfPresent([String].self, forKey: .variableOverridePath)
+        variableOverridePaths = try container.decodeIfPresent([[String]].self, forKey: .variableOverridePaths)
+        stickyFeature = try container.decodeIfPresent(EvaluatedFeature.self, forKey: .stickyFeature)
+        details = try container.decodeIfPresent(AnyValue.self, forKey: .details)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(typeName, forKey: .type)
+        try container.encodeIfPresent(key, forKey: .key)
+        try container.encodeIfPresent(featureKey, forKey: .featureKey)
+        try container.encode(reason, forKey: .reason)
+        try container.encodeIfPresent(bucketKey, forKey: .bucketKey)
+        try container.encodeIfPresent(bucketValue, forKey: .bucketValue)
+        try container.encodeIfPresent(ruleKey, forKey: .ruleKey)
+        try container.encodeIfPresent(enabled, forKey: .enabled)
+        try container.encodeIfPresent(forceIndex, forKey: .forceIndex)
+        try container.encodeIfPresent(force, forKey: .force)
+        try container.encodeIfPresent(conditions, forKey: .conditions)
+        try container.encodeIfPresent(traffic, forKey: .traffic)
+        try container.encodeIfPresent(variation, forKey: .variation)
+        try container.encodeIfPresent(variationValue, forKey: .variationValue)
+        try container.encodeIfPresent(variableKey, forKey: .variableKey)
+        try container.encodeIfPresent(variableValue, forKey: .variableValue)
+        try container.encodeIfPresent(variableSchema, forKey: .variableSchema)
+        try container.encodeIfPresent(globalVariable, forKey: .globalVariable)
+        try container.encodeIfPresent(variableOverrideIndex, forKey: .variableOverrideIndex)
+        try container.encodeIfPresent(variableOverrideKey, forKey: .variableOverrideKey)
+        try container.encodeIfPresent(variableOverridePath, forKey: .variableOverridePath)
+        try container.encodeIfPresent(variableOverridePaths, forKey: .variableOverridePaths)
+        try container.encodeIfPresent(stickyFeature, forKey: .stickyFeature)
+        try container.encodeIfPresent(details, forKey: .details)
+        try container.encodeIfPresent(error, forKey: .error)
     }
 }
 
@@ -89,6 +270,28 @@ public struct Evaluation: Codable, Sendable {
     public var type: EvaluationType {
         get { storage.fields.type }
         set { ensureUnique(); storage.fields.type = newValue }
+    }
+
+    /// The datafile entry the evaluation read: the feature's key for flags, variations and a
+    /// feature's variables, the feature a module's `beforeEvaluation` redirected to included, a
+    /// global variable's own key, and a package's entry key. It follows `entry`, `featureKey` and
+    /// `variableKey`, so it is set on every evaluation the SDK makes.
+    public var key: String? { storage.fields.key }
+
+    /// The type as JSON writes it: `flag`, `variation` or `variable`, or a package's own type,
+    /// such as `schema`, for an evaluation of type `.entry`.
+    public var typeName: String { storage.fields.typeName }
+
+    /// A package's entry, its type such as `schema` and its key, for an evaluation of type `.entry`.
+    public var entry: DependencyEntry? {
+        get { storage.fields.entry }
+        set { ensureUnique(); storage.fields.entry = newValue }
+    }
+
+    /// A package's answer, such as a schema validation's `valid`, `hash` and `issues`.
+    public var details: AnyValue? {
+        get { storage.fields.details }
+        set { ensureUnique(); storage.fields.details = newValue }
     }
 
     public var featureKey: FeatureKey? {
@@ -208,6 +411,8 @@ public struct OverrideOptions: Sendable {
     var stickyFeatures: StickyFeatures?
     var stickyVariables: StickyVariables?
     var stickySource: StickySourceHandle?
+    /// Set by `getFeatureEvaluations` and `getVariableEvaluations` on the reads they make.
+    var bulk = false
     public var defaultVariationValue: VariationValue?
     public var defaultVariableValue: VariableValue?
 

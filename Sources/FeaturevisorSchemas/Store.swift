@@ -157,7 +157,7 @@ final class Store: Resolver, @unchecked Sendable {
     /// getter, and its conditions read the context they leave. Conditions read through
     /// the SDK, so a segment means in a schema what it means in a flag.
     func evaluate<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
-        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+        api.read(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
             body(scope.context) { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }
         }
     }

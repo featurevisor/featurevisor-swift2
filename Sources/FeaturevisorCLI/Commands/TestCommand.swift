@@ -403,7 +403,8 @@ struct TestCommand {
             let environment = assertion["environment"] as? String
             let target = assertion["target"] as? String
             modules.append(FeaturevisorModule(name: "test-coverage", afterEvaluation: { evaluation, _ in
-                if !prepared.gates.values.contains(evaluation.featureKey ?? "") {
+                // A package's evaluation, such as a schema validation, covers no feature or variable.
+                if evaluation.type != .entry, !prepared.gates.values.contains(evaluation.featureKey ?? "") {
                     sink.record(evaluation: evaluation, set: set, environment: environment, target: target)
                 }
                 return evaluation
