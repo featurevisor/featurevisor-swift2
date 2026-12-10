@@ -45,6 +45,11 @@ public final class Featurevisor: @unchecked Sendable {
     private var stickyFeatures: StickyFeatures?
     private var stickyVariables: StickyVariables?
     private var stateGeneration: UInt64 = 0
+    /// The identity of the sticky maps an evaluation begins with. A session compares it only with
+    /// the tokens of maps a module puts in their place, which are new each time, and tells this
+    /// instance's maps before and after a setter by `stateGeneration`, so one identity serves every
+    /// evaluation, where a new random one cost each about 200 ns.
+    private let stickyToken = UUID()
 
     private var datafile: DatafileContent
     private var evaluationData: InstanceEvaluationDataProvider
@@ -582,7 +587,8 @@ public final class Featurevisor: @unchecked Sendable {
             defaultVariableValue: options.defaultVariableValue,
             stickySource: source,
             inheritedStickyFeatures: options.stickySource != nil || options.stickyFeatures == nil,
-            inheritedStickyVariables: options.stickySource != nil || options.stickyVariables == nil
+            inheritedStickyVariables: options.stickySource != nil || options.stickyVariables == nil,
+            stickyFeaturesToken: stickyToken
         )
         dependencies.bulk = options.bulk
         return dependencies
