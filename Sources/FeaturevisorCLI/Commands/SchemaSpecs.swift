@@ -76,6 +76,11 @@ extension TestCommand {
             let view = schemas.get(schemaKey).withInput(value)
             found = expected.map { constraintsAt(view, ($0 as? [String: Any])?["path"]) }
         }
+        // The fields the view leaves out, by path, when the assertion lists them.
+        var excluded: [String] = []
+        if assertion["expectedExcluded"] != nil {
+            excludedPaths(schemas.get(schemaKey).withInput(value), value, [], into: &excluded)
+        }
         schemas.close()
         f.close()
 
@@ -108,6 +113,40 @@ extension TestCommand {
             }
         }
         checkConstraints(assertion, found: found, fail: fail)
+        if let expected = assertion["expectedExcluded"] as? [Any] {
+            let wanted = expected.map { compactJSON(CLIHelpers.anyToAnyValue($0)) }
+            let missing = wanted.filter { !excluded.contains($0) }
+            let unexpected = excluded.filter { !wanted.contains($0) }
+            if !missing.isEmpty || !unexpected.isEmpty {
+                let lines = missing.map { "       missing: \($0)" } + unexpected.map { "       unexpected: \($0)" }
+                fail("The excluded fields differ from expectedExcluded:\n" + lines.joined(separator: "\n"), "schema", expected, excluded)
+            }
+        }
+    }
+
+    /// Walks a view's value for the fields it leaves out: for an object, the handle's fields in order, then the
+    /// value's own keys beside them. An excluded field is recorded and not entered, and a list walks its rows.
+    private func excludedPaths(_ handle: SchemaHandle, _ value: AnyValue, _ path: [AnyValue], into found: inout [String]) {
+        switch value {
+        case .object(let object):
+            let known = handle.fields.map(\.name)
+            let keys = known + object.keys.sorted().filter { !known.contains($0) }
+            for key in keys {
+                let child = handle.field(key)
+                let own = path + [.string(key)]
+                if child.excluded {
+                    found.append(compactJSON(.array(own)))
+                    continue
+                }
+                if let inner = object[key], inner != .null { excludedPaths(child, inner, own, into: &found) }
+            }
+        case .array(let rows) where handle.renderAs == .list:
+            for (index, row) in rows.enumerated() where row != .null {
+                excludedPaths(handle.field(String(index)), row, path + [.int(index)], into: &found)
+            }
+        default:
+            break
+        }
     }
 
     /// Why an assertion's datafile lacks the schema it tests, for each way it can.
@@ -136,6 +175,8 @@ extension TestCommand {
             if let value = constraints.max { map["max"] = .double(value) }
             if let value = constraints.step { map["step"] = .double(value) }
             if constraints.multiple { map["multiple"] = .bool(true) }
+            if let value = constraints.minItems { map["minItems"] = .int(value) }
+            if let value = constraints.maxItems { map["maxItems"] = .int(value) }
             return map
         }
         // The value itself, which an object's constraints, listed by field, are not about.
@@ -147,7 +188,7 @@ extension TestCommand {
     }
 
     /// The constraints a spec can expect, in the order a failure lists them, whatever order the spec wrote them in.
-    private static let constraintMembers = ["required", "minLength", "maxLength", "min", "max", "step", "multiple"]
+    private static let constraintMembers = ["required", "minLength", "maxLength", "min", "max", "step", "multiple", "minItems", "maxItems"]
 
     /// Compares the constraints an assertion expects with what a form reads, with `undefined` for one the field does not have.
     private func checkConstraints(_ assertion: [String: Any], found: [[String: AnyValue]], fail: (String, String, Any?, Any?) -> Void) {
