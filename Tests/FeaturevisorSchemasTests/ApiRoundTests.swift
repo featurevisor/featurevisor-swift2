@@ -279,11 +279,26 @@ final class ApiRoundTests: XCTestCase {
         f.setContext(["plan": .string("paid")])
         let paid = handle.version
         XCTAssertNotEqual(paid, free)
-        // From paid to enterprise reads the same attribute, whose value differs, so the digest follows it.
+        // From paid to enterprise answers the same, so a digest of answers does not change.
         f.setContext(["plan": .string("enterprise")])
-        XCTAssertNotEqual(handle.version, paid)
+        XCTAssertEqual(handle.version, paid)
         let view = handle.withInput(AnyValue.object([:]), context: ["email": .string("user-2@example.com"), "plan": .string("free")])
         XCTAssertFalse(view.version.contains("example"))
         XCTAssertFalse(view.version.contains("free"))
+    }
+
+    func testAVersionOfASchemaThatReadsASegmentFollowsOnlyWhatTheSegmentAnswers() throws {
+        let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"payingAccounts":{"hash":"g1","conditions":[{"attribute":"plan","operator":"in","value":["paid","enterprise"]}]}},"schemas":{"signUp":{"hash":"s1","type":"object","properties":{"displayName":{"type":"string","maxLength":10}},"required":[],"mutations":[{"key":"paying","conditions":"payingAccounts","operations":[{"op":"set","path":["properties","displayName","maxLength"],"value":80}]}]}}}"#
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), context: ["plan": .string("free")], logLevel: .fatal))
+        let handle = Schemas(f).get("signUp")
+        let free = handle.version
+        f.setContext(["plan": .string("starter"), "locale": .string("nl")])
+        XCTAssertEqual(handle.version, free)
+        f.setContext(["plan": .string("paid")])
+        let paid = handle.version
+        XCTAssertNotEqual(paid, free)
+        f.setContext(["plan": .string("enterprise")])
+        XCTAssertEqual(handle.version, paid)
+        XCTAssertFalse(paid.contains("enterprise") || paid.contains("paid"))
     }
 }

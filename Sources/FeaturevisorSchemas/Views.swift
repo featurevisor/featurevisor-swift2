@@ -137,41 +137,81 @@ enum Views {
         }
     }
 
-    /// The attributes a schema's rules read from outside the value, in its conditions and its keywords' and
-    /// defaults' reads, and whether that is all they read. A segment, a feature or a variable reads more than
-    /// an attribute, so a schema that has one is not complete.
-    static func outsideReads(_ node: AnyValue?, _ resolve: Resolver) -> (names: [String], complete: Bool) {
-        var names = Set<String>()
-        var complete = true
-        func source(_ value: AnyValue?) {
-            guard let object = JSON.object(value) else { return }
-            if case .string(let name)? = object["attribute"] { names.insert(String(name.split(separator: ".").first ?? "")) }
-            else if object["input"] == nil, object["table"] == nil { complete = false }
-            if object["lookup"] != nil { source(object["lookup"]); source(object["key"]) }
+    /// What a schema reads from outside its value, at any depth, through references and what its mutations
+    /// write: the leaves of its mutations' and issue entries' conditions, each alone, and every attribute,
+    /// variable or table its keywords, defaults and entries' params read. Answering them tells whether the
+    /// same value could validate otherwise, without the context itself.
+    struct OutsideReads {
+        var conditions: [AnyValue] = []
+        var sources: [AnyValue] = []
+    }
+
+    /// The parts of a source that read outside the value: an attribute or a variable, and a lookup's table and key.
+    private static func outsideSources(_ source: AnyValue?, _ into: inout [AnyValue]) {
+        guard let object = JSON.object(source), !(object["input"].map { JSON.string($0) != nil } ?? false) else { return }
+        if let lookup = JSON.object(object["lookup"]) {
+            if JSON.object(lookup["table"]) == nil { outsideSources(.object(lookup), &into) }
+            outsideSources(object["key"], &into)
+            return
         }
-        func conditions(_ value: AnyValue?, _ depth: Int) {
-            guard depth < Engine.maxValueDepth, let tree = Engine.conditionTree(value) else { return }
-            switch tree {
-            case .string(let text): if text != "*" { complete = false }
-            case .array(let items): for item in items { conditions(item, depth + 1) }
-            case .object(let object):
-                let groups = ["and", "or", "not"].filter { object[$0] != nil }
-                if !groups.isEmpty { for group in groups { conditions(object[group], depth + 1) }; return }
-                if case .string(let name)? = object["attribute"] { names.insert(String(name.split(separator: ".").first ?? "")) }
-                else if object["input"] == nil { complete = false }
-                if let from = object["valueFrom"] { source(from) }
-            default: break
+        into.append(.object(object))
+    }
+
+    /// The leaves of conditions that read outside the value, each alone, and the sources compared with it.
+    private static func outsideLeaves(_ conditions: AnyValue?, _ reads: inout OutsideReads, _ depth: Int = 0) {
+        guard depth < Engine.maxValueDepth, let tree = Engine.conditionTree(conditions) else { return }
+        switch tree {
+        case .array(let items): for item in items { outsideLeaves(item, &reads, depth + 1) }
+        case .string(let text): if text != "*" { reads.conditions.append(tree) }
+        case .object(let object):
+            let groups = ["and", "or", "not"].filter { object[$0] != nil }
+            if !groups.isEmpty {
+                for group in groups { outsideLeaves(object[group], &reads, depth + 1) }
+                return
             }
+            let from = object["valueFrom"]
+            if JSON.string(object["input"]) != nil {
+                // The value's own side is the input, so only the other side reads outside.
+                outsideSources(from, &reads.sources)
+            } else if let fromObject = JSON.object(from), JSON.string(fromObject["input"]) != nil {
+                // Compared with a field, so what the leaf's own side reads is what can change.
+                if case .string(let attribute)? = object["attribute"] {
+                    reads.sources.append(.object(["attribute": .string(attribute)]))
+                } else if case .string(let variable)? = object["variable"] {
+                    var source: Node = ["variable": .string(variable)]
+                    if let feature = object["feature"] { source["feature"] = feature }
+                    if let path = object["path"] { source["path"] = path }
+                    reads.sources.append(.object(source))
+                }
+            } else {
+                reads.conditions.append(tree)
+            }
+        default: break
         }
-        _ = someNode(node, resolve) { each in
-            for list in ["mutations", "issues"] {
-                for entry in JSON.array(each[list]) ?? [] { conditions(JSON.object(entry)?["conditions"], 0) }
+    }
+
+    static func outsideReads(_ node: AnyValue?, _ resolve: Resolver) -> OutsideReads {
+        var reads = OutsideReads()
+        var seen: [Node] = []
+        func collect(_ each: Node) -> Bool {
+            if seen.contains(where: { JSON.sameStorage($0, each) }) { return false }
+            seen.append(each)
+            for keyword in Keywords.names(each) { outsideSources(each[keyword], &reads.sources) }
+            if Keywords.isDefaultRead(each) { outsideSources(JSON.object(each["annotations"])?["default"], &reads.sources) }
+            for list in [each["mutations"], each["issues"]] {
+                for entry in JSON.array(list) ?? [] {
+                    guard let entry = JSON.object(entry) else { continue }
+                    outsideLeaves(entry["conditions"], &reads)
+                    for name in JSON.sorted((JSON.object(entry["params"]) ?? [:]).keys) { outsideSources(JSON.object(entry["params"])?[name], &reads.sources) }
+                }
             }
-            for keyword in Keywords.names(each) { source(each[keyword]) }
-            if Keywords.isDefaultRead(each) { source(JSON.object(each["annotations"])?["default"]) }
+            for write in writesOf(each, resolve) {
+                if let part = write.written.part, JSON.object(part) != nil { _ = someNode(part, resolve, collect) }
+            }
             return false
         }
-        return (names.sorted(), complete)
+        _ = someNode(node, resolve, collect)
+        return reads
     }
 
     /// Whether conditions read the value at their node, through `input` or a `valueFrom` that reads it.

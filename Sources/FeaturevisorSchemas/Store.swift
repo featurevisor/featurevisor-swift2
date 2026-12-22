@@ -195,13 +195,13 @@ final class Store: Resolver, @unchecked Sendable {
     func contextualVersion(_ key: String, context: Context? = nil) -> AnyValue? {
         guard let version = version(key) else { return nil }
         guard case .string(let text) = version, followsContext(key) else { return version }
-        let merged = f.getContext(context)
         let reads = Views.outsideReads(entry(key).map { .object($0) }, self)
-        var held: [String: AnyValue] = [:]
-        for name in reads.names { held[name] = merged[name] }
-        var digest = JSON.canonicalText(.object(held))
-        if !reads.complete { digest += "\u{0}\(contextVersion())\u{0}" + JSON.canonicalText(.object(merged)) }
-        return .string("\(text) \(Store.digest(digest))")
+        // What each leaf and source answers in the context, never the context itself.
+        let answers: [AnyValue] = read(key, context: context) { _, match, read in
+            reads.conditions.map { .bool(match($0, { _ in nil })) }
+                + reads.sources.map { source in JSON.object(source).flatMap { read($0) } ?? .string("none") }
+        }
+        return .string("\(text) \(Store.digest(JSON.canonicalText(.array(answers))))")
     }
 
     /// A short digest of text, FNV-1a in base 36, so a version holds what was read without showing it.

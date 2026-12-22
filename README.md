@@ -981,7 +981,7 @@ signUp.dependents("invites.2.admin") // ["invites.2.name"]
 
 `reads` and `dependents` include what [checks in code](#check-in-code) and option sources name in their `reads`, each such read listing the check's field among its dependents, with a row's index placed. Each field inside an optional object lists the object's own fields among its dependents, since it decides whether they are asked for.
 
-The rules can change while a form is open too. `version` is the schema's hash and a digest of what its rules read outside the value, in the handle's context, never the context itself, so it changes when the same value could validate otherwise: with a datafile that changes the schema, and with an attribute or a sticky value its rules read, such as a limit your application fetched late, and not with one nothing reads, such as a locale. Validate again when it does:
+The rules can change while a form is open too. `version` is the schema's hash and a digest of what each condition leaf and each read its rules make outside the value answers in the handle's context, never the context itself, so it changes when the same value could validate otherwise: with a datafile that changes the schema, and with an attribute or a sticky value its rules read, such as a limit your application fetched late, and not with one nothing reads, such as a locale. Validate again when it does:
 
 ```swift
 let order = s.get("order")
