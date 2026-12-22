@@ -123,7 +123,7 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodab
 }
 
 /// What validating a value found: the value to send or store when it passes, or its issues.
-public struct ValidationResult: Sendable, Encodable {
+public struct SchemaResult: Sendable, Encodable {
     /// The value as the rules read it: without fields that are excluded or blank, and with text trimmed
     /// where the schema says, so nothing in it went unchecked. A value they read as it is comes back as
     /// it was given, and the one given never changes. Never coerces, fills in defaults or drops a key
@@ -166,8 +166,7 @@ public struct FlattenedIssues: Equatable, Sendable, Encodable {
     /// Messages by field name with dots, such as `displayName` or `items.0.name`.
     public let fieldErrors: [String: [String]]
 
-    /// Groups any list of issues, such as the package's with a server's own.
-    public init(_ issues: [SchemaIssue]) {
+    init(_ issues: [SchemaIssue]) {
         var form: [String] = []
         var fields: [String: [String]] = [:]
         for issue in issues {
@@ -180,7 +179,7 @@ public struct FlattenedIssues: Equatable, Sendable, Encodable {
 }
 
 /// Thrown by `parse` when a value fails, with the issues found.
-public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
+public struct SchemaError: Error, Sendable, CustomStringConvertible {
     /// The key of the schema validated, such as `signUp`.
     public let schema: String
     public let issues: [SchemaIssue]
@@ -193,7 +192,7 @@ public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// What a message function and a translator get besides the issue: the context validation uses.
+/// What a message function and a translate get besides the issue: the context validation uses.
 public final class MessageInfo: @unchecked Sendable {
     /// A few locks shared by every info, since one is made per validation and an object's own lock costs more than it guards.
     private static let locks = (0..<16).map { _ in NSLock() }
@@ -217,7 +216,7 @@ public final class MessageInfo: @unchecked Sendable {
 }
 
 /// A message: a template such as `"Use at least {minLength} characters"`, or one worded in code.
-public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
+public enum Message: Sendable, ExpressibleByStringLiteral {
     case template(String)
     /// A function that answers no text passes to the next message.
     case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String?)
@@ -228,16 +227,16 @@ public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
 /// Options for every schema of a `Schemas` instance.
 public struct SchemasOptions: Sendable {
     /// A message per issue code, used where neither a form nor a schema words the issue.
-    public var messages: [IssueCode: SchemaMessage]
+    public var messages: [IssueCode: Message]
     /// The last step for every issue, such as translating its message. Returning nil keeps it.
-    public var translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)?
+    public var translate: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)?
 
     public init(
-        messages: [IssueCode: SchemaMessage] = [:],
-        translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)? = nil
+        messages: [IssueCode: Message] = [:],
+        translate: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)? = nil
     ) {
         self.messages = messages
-        self.translator = translator
+        self.translate = translate
     }
 }
 
@@ -381,7 +380,7 @@ public struct OptionSource: Sendable {
 /// key holding a map is a field, so `["address": ["city": ["minLength": "Too short"]]]` words the same field
 /// as `"address.city"` written out. An item is `[]` at any index, and an open object's values are `*`.
 public indirect enum FormMessage: Sendable, ExpressibleByStringLiteral, ExpressibleByDictionaryLiteral {
-    case message(SchemaMessage)
+    case message(Message)
     case fields([String: FormMessage])
 
     public init(stringLiteral value: String) { self = .message(.template(value)) }
@@ -395,7 +394,7 @@ public indirect enum FormMessage: Sendable, ExpressibleByStringLiteral, Expressi
 public struct HandleOptions: Sendable {
     /// Messages by field path, then issue code, such as `["password": ["minLength": "Use 8 characters or more"]]`.
     /// An empty path is the value itself, `items[].name` every item's name, and `labels.*` every value of an open object.
-    public var messages: [String: [IssueCode: SchemaMessage]]
+    public var messages: [String: [IssueCode: Message]]
     /// The same messages written as a schema's `messages` are, nested by field, which `messages` takes written out.
     /// Both can be given, and the nested ones win where they word the same thing.
     public var nestedMessages: [String: FormMessage]
@@ -403,7 +402,7 @@ public struct HandleOptions: Sendable {
     public var optionSources: [OptionSource]
 
     public init(
-        messages: [String: [IssueCode: SchemaMessage]] = [:],
+        messages: [String: [IssueCode: Message]] = [:],
         nestedMessages: [String: FormMessage] = [:],
         refine: [Refinement] = [],
         optionSources: [OptionSource] = []
@@ -494,3 +493,6 @@ public struct RenderAs: RawRepresentable, Hashable, Sendable {
     /// Every kind, in the order JavaScript lists them.
     public static let all: [RenderAs] = [.text, .date, .dateTime, .version, .number, .boolean, .select, .multiselect, .object, .list]
 }
+
+/// Groups any list of issues by field, such as the package's with a server's own, in the shape of Zod's `flattenError`.
+public func flattenIssues(_ issues: [SchemaIssue]) -> FlattenedIssues { FlattenedIssues(issues) }

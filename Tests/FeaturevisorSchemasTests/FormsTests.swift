@@ -85,7 +85,7 @@ final class FormsTests: XCTestCase {
         var deep: AnyValue = .object(["name": .string(" leaf ")])
         for _ in 0..<126 { deep = .object(["name": .string(" a "), "children": .array([deep])]) }
         let tree = deep
-        let outcome = Box<ValidationResult?>(nil)
+        let outcome = Box<SchemaResult?>(nil)
         let done = DispatchSemaphore(value: 0)
         let thread = Thread {
             outcome.mutate { $0 = s.validate("tree", tree) }

@@ -63,7 +63,7 @@ final class SchemasTests: XCTestCase {
             modules: [geo]
         ))
         let s = Schemas(f)
-        let codes = { (result: ValidationResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
+        let codes = { (result: SchemaResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
 
         // The entry about the name reads no field, so a missing VAT number does not hold it back.
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId", "refine name"])
@@ -90,7 +90,7 @@ final class SchemasTests: XCTestCase {
         let request = Request(username: "ada", password: "long enough")
         XCTAssertEqual(try schemas.parse("signUp", request).asObject()?["username"], .string("ada"))
         XCTAssertThrowsError(try schemas.parse("signUp", Request(username: "ada", password: "x"))) { error in
-            let failure = error as? SchemaValidationError
+            let failure = error as? SchemaError
             XCTAssertEqual(failure?.schema, "signUp")
             XCTAssertEqual(failure?.description, #"signUp: 1 issue. Value at "password" must be at least 8 characters long (got 1)."#)
             XCTAssertEqual(failure?.flattened.fieldErrors["password"], [#"Value at "password" must be at least 8 characters long (got 1)."#])
@@ -109,7 +109,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(schemas.get("signUp", options: form).validate(password).issues.map(\.message).sorted(),
                        ["Use 8 characters or more", "Username is needed"])
 
-        let translated = Schemas(try instance(), options: SchemasOptions(translator: { issue, _ in issue.code == .required ? "Vereist" : nil }))
+        let translated = Schemas(try instance(), options: SchemasOptions(translate: { issue, _ in issue.code == .required ? "Vereist" : nil }))
         XCTAssertEqual(translated.validate("signUp", .object(["password": .string("long enough")])).issues.first?.message, "Vereist")
     }
 
@@ -396,7 +396,7 @@ final class SchemasTests: XCTestCase {
         let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
         let (f, _) = try make(schema, context: ["x": .string("1")])
         let seenMutation = Box<[String?]>([])
-        let s = Schemas(f, options: SchemasOptions(translator: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))
+        let s = Schemas(f, options: SchemasOptions(translate: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))
         XCTAssertEqual(s.validate("o", .object([:])).issues.count, 1)
         XCTAssertEqual(seenMutation.value, ["m"])
         XCTAssertEqual(s.validate("t", .null).issues.map(\.code), [.type])

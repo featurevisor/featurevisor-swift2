@@ -42,11 +42,11 @@ public final class Schemas: @unchecked Sendable {
         }
     }
 
-    public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> ValidationResult {
+    public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
-    public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> ValidationResult {
+    public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
@@ -58,7 +58,7 @@ public final class Schemas: @unchecked Sendable {
         get(key).isValid(value, context: context)
     }
 
-    /// The value as the rules read it, which `validate` answers with, or a `SchemaValidationError` with the
+    /// The value as the rules read it, which `validate` answers with, or a `SchemaError` with the
     /// issues found. A request's `Codable` struct comes back as the values the package works with.
     @discardableResult
     public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> AnyValue {

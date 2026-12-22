@@ -271,7 +271,7 @@ enum Engine {
     }
 
     /// Hands each issue from an index on to the instance's `message`, the last step of its wording,
-    /// once mutations have named theirs, so a translator sees `mutation` too.
+    /// once mutations have named theirs, so a translate sees `mutation` too.
     static func translate(_ run: Run, from: Int = 0) {
         guard let translate = run.translate, from < run.issues.count, !run.halted else { return }
         for index in from..<run.issues.count {

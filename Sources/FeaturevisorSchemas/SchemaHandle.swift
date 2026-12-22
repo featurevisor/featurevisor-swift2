@@ -112,7 +112,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
     private var pathText: String?
     private let handleOptions: HandleOptions?
-    private let formMessages: [String: [IssueCode: SchemaMessage]]
+    private let formMessages: [String: [IssueCode: Message]]
     private let view: View?
     private let lock = NSLock()
     private var handles: [String: SchemaHandle] = [:]
@@ -120,7 +120,7 @@ public final class SchemaHandle: @unchecked Sendable {
     private var compiled: (version: AnyValue?, generation: Int, located: Located)?
 
     init(store: Store, instanceOptions: SchemasOptions, key: String, options: HandleOptions?,
-         steps: [Paths.Step] = [], formMessages: [String: [IssueCode: SchemaMessage]]? = nil) {
+         steps: [Paths.Step] = [], formMessages: [String: [IssueCode: Message]]? = nil) {
         self.store = store
         self.instanceOptions = instanceOptions
         self.key = key
@@ -147,32 +147,32 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// Validates a value with the rules and the checks in code that answer at once. A check that
     /// answers later reports `refineError` here, so validate with `await` where the handle has one.
-    public func validate(_ value: AnyValue, context: Context? = nil) -> ValidationResult {
+    public func validate(_ value: AnyValue, context: Context? = nil) -> SchemaResult {
         validated(value, context)
     }
 
     /// Validates a field that is absent, as form libraries' field validators do: it fails only if the
     /// object around it requires it.
-    public func validate(_ value: AnyValue?, context: Context? = nil) -> ValidationResult {
+    public func validate(_ value: AnyValue?, context: Context? = nil) -> SchemaResult {
         validated(value, context)
     }
 
     /// Validates a value, waiting for every check in code. Cancelling the task cancels the checks.
-    public func validate(_ value: AnyValue, context: Context? = nil) async throws -> ValidationResult {
+    public func validate(_ value: AnyValue, context: Context? = nil) async throws -> SchemaResult {
         try await validatedLater(value, context)
     }
 
-    public func validate(_ value: AnyValue?, context: Context? = nil) async throws -> ValidationResult {
+    public func validate(_ value: AnyValue?, context: Context? = nil) async throws -> SchemaResult {
         try await validatedLater(value, context)
     }
 
     /// Validates anything `Encodable`, such as a request's `Codable` struct. Optional
     /// properties that are nil are left out, so they count as absent.
-    public func validate<T: Encodable>(_ value: T, context: Context? = nil) -> ValidationResult {
+    public func validate<T: Encodable>(_ value: T, context: Context? = nil) -> SchemaResult {
         validated(encoded(value), context)
     }
 
-    public func validate<T: Encodable>(_ value: T, context: Context? = nil) async throws -> ValidationResult {
+    public func validate<T: Encodable>(_ value: T, context: Context? = nil) async throws -> SchemaResult {
         try await validatedLater(encoded(value), context)
     }
 
@@ -217,7 +217,7 @@ public final class SchemaHandle: @unchecked Sendable {
         return try JSONDecoder().decode(Output.self, from: JSONEncoder().encode(read))
     }
 
-    /// What `validate` answers with, or a `SchemaValidationError` with the issues found: the value as
+    /// What `validate` answers with, or a `SchemaError` with the issues found: the value as
     /// the rules read it, which is nothing for a field that is not there.
     @discardableResult
     public func parse(_ value: AnyValue, context: Context? = nil) throws -> AnyValue? {
@@ -230,39 +230,39 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     /// Validates, then decodes the value the rules read, never the one given, into a type of your own:
-    /// a field left blank is not in it, and trimmed text is trimmed. Throws a `SchemaValidationError`
+    /// a field left blank is not in it, and trimmed text is trimmed. Throws a `SchemaError`
     /// with the issues, or a `DecodingError` when the value does not fit the type.
     public func parse<Input: Encodable, Output: Decodable>(_ value: Input, as type: Output.Type, context: Context? = nil) throws -> Output {
         let read = try parsed(encoded(value), context) ?? .null
         return try JSONDecoder().decode(Output.self, from: JSONEncoder().encode(read))
     }
 
-    private func validated(_ value: AnyValue?, _ context: Context?) -> ValidationResult {
+    private func validated(_ value: AnyValue?, _ context: Context?) -> SchemaResult {
         // The rules run in the schema's evaluation, and checks in code after it.
         let (run, located, read) = answered(context, value)
-        guard let located else { return ValidationResult(value: value, issues: run.issues) }
+        guard let located else { return SchemaResult(value: value, issues: run.issues) }
         let checks = self.checks()
-        if checks.isEmpty { return ValidationResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
+        if checks.isEmpty { return SchemaResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
         return runChecks(read, given: context, run: run, located: located, checks: checks)
     }
 
-    private func validatedLater(_ value: AnyValue?, _ context: Context?) async throws -> ValidationResult {
+    private func validatedLater(_ value: AnyValue?, _ context: Context?) async throws -> SchemaResult {
         let (run, located, read) = answered(context, value)
-        guard let located else { return ValidationResult(value: value, issues: run.issues) }
+        guard let located else { return SchemaResult(value: value, issues: run.issues) }
         let checks = self.checks()
-        if checks.isEmpty { return ValidationResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
+        if checks.isEmpty { return SchemaResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
         return try await runChecksAsync(read, given: context, run: run, located: located, checks: checks)
     }
 
     private func parsedLater(_ value: AnyValue?, _ context: Context?) async throws -> AnyValue? {
         let result = try await validatedLater(value, context)
-        if !result.isValid { throw SchemaValidationError(schema: key, issues: result.issues) }
+        if !result.isValid { throw SchemaError(schema: key, issues: result.issues) }
         return result.value
     }
 
     private func parsed(_ value: AnyValue?, _ context: Context?) throws -> AnyValue? {
         let result = validated(value, context)
-        if !result.isValid { throw SchemaValidationError(schema: key, issues: result.issues) }
+        if !result.isValid { throw SchemaError(schema: key, issues: result.issues) }
         return result.value
     }
 
@@ -285,7 +285,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let memo = MatchMemo()
         let reading = readsInput ?? store.readsInput(key) ? Reading(Adjust(match: match, memo: memo), store) : nil
         return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
-                   translate: instanceOptions.translator, match: match, read: read, halt: halt, reading: reading, matches: memo)
+                   translate: instanceOptions.translate, match: match, read: read, halt: halt, reading: reading, matches: memo)
     }
 
     /// Runs the body with a run in a read of the schema, so modules' `beforeEvaluation` sees it
@@ -298,7 +298,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// modules see the validation through every phase and observers count it, and answers from
     /// what comes back: `valid` drops the rules' issues, and an evaluation that failed, or
     /// `invalid` with no issue to show, fails the value closed with one `refineError` at the
-    /// root, worded through the application's translator, since no value can be shown to meet
+    /// root, worded through the application's translate, since no value can be shown to meet
     /// rules that could not be read. `read` is the value as the rules judged it, which is what a
     /// valid one answers with: a field that does not apply is never judged, so it is never handed on either.
     private func answered(_ given: Context?, _ value: AnyValue?) -> (run: Run, located: Located?, read: AnyValue?) {
@@ -537,7 +537,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     /// Runs the checks that answer at once, and reports the ones that answer later as unanswered.
-    private func runChecks(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) -> ValidationResult {
+    private func runChecks(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) -> SchemaResult {
         let ruleIssues = run.issues
         let (info, readIssues) = checkInput(located, given: given, run: run)
         var slots: [[SchemaIssue]] = []
@@ -570,10 +570,10 @@ public final class SchemaHandle: @unchecked Sendable {
             }
         }
         let issues = ruleIssues + slots.flatMap { $0 }
-        return ValidationResult(value: issues.isEmpty ? read : located.value, issues: issues)
+        return SchemaResult(value: issues.isEmpty ? read : located.value, issues: issues)
     }
 
-    private func runChecksAsync(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) async throws -> ValidationResult {
+    private func runChecksAsync(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) async throws -> SchemaResult {
         let ruleIssues = run.issues
         let (info, readIssues) = checkInput(located, given: given, run: run)
         // Each check's issues keep their place, whatever order answers arrive in.
@@ -623,7 +623,7 @@ public final class SchemaHandle: @unchecked Sendable {
             }
             issues += report(run, located, code, check, target.0)
         }
-        return ValidationResult(value: issues.isEmpty ? read : located.value, issues: issues)
+        return SchemaResult(value: issues.isEmpty ? read : located.value, issues: issues)
     }
 
     /// What checks see: in a view from the root, a field's checks see the whole input with the value in

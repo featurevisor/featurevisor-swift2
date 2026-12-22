@@ -70,7 +70,7 @@ final class ApiRoundTests: XCTestCase {
         let result = handle.validate(try value(#"{"name":"Ada","age":12}"#))
         let taken = SchemaIssue(message: "That name is taken", path: [.key("name")], code: "taken")
         let all = result.issues + [taken]
-        let flat = FlattenedIssues(all)
+        let flat = flattenIssues(all)
         XCTAssertEqual(flat.fieldErrors["name"], ["That name is taken"])
         XCTAssertEqual(flat.fieldErrors["age"]?.count, 1)
         XCTAssertEqual(orderIssues(all.reversed(), handle: handle).map(\.field), ["age", "name"])
@@ -99,7 +99,7 @@ final class ApiRoundTests: XCTestCase {
         do {
             _ = try s.parse("a", try value(#"{"name":"x"}"#), as: Account.self)
             XCTFail("expected issues")
-        } catch let error as SchemaValidationError {
+        } catch let error as SchemaError {
             XCTAssertEqual(error.issues.map(\.code), [.required])
         }
         XCTAssertThrowsError(try s.parse("a", try value(#"{"name":"x","age":1,"plan":"p"}"#), as: Int.self)) { XCTAssertTrue($0 is DecodingError) }
@@ -206,7 +206,7 @@ final class ApiRoundTests: XCTestCase {
         do {
             _ = try await handle.parse(taken)
             XCTFail("expected issues")
-        } catch is SchemaValidationError {}
+        } catch is SchemaError {}
         // Without waiting, a check that answers later fails closed, as validate does.
         XCTAssertEqual(waitless(handle, free).map(\.code), [.refineError])
         XCTAssertFalse(waitlessIsValid(handle, free))

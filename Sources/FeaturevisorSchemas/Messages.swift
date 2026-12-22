@@ -22,16 +22,16 @@ enum Messages {
     /// What wording an instance and a form bring, for one validation.
     struct Sources {
         /// A form's messages by message path, joined.
-        let form: [String: [IssueCode: SchemaMessage]]
-        let app: [IssueCode: SchemaMessage]
+        let form: [String: [IssueCode: Message]]
+        let app: [IssueCode: Message]
         let info: MessageInfo
     }
 
     static let separator = "\u{1F}"
 
     /// A form's messages by their message path, joined, as `choose` looks them up.
-    static func formMessages(_ messages: [String: [IssueCode: SchemaMessage]]) -> [String: [IssueCode: SchemaMessage]] {
-        var byPath: [String: [IssueCode: SchemaMessage]] = [:]
+    static func formMessages(_ messages: [String: [IssueCode: Message]]) -> [String: [IssueCode: Message]] {
+        var byPath: [String: [IssueCode: Message]] = [:]
         for (field, codes) in messages {
             byPath[Paths.messagePath(field).joined(separator: separator), default: [:]].merge(codes) { _, new in new }
         }
@@ -40,10 +40,10 @@ enum Messages {
 
     /// A form's messages in both shapes as one map by message path, joined: the nested ones read as
     /// `field` reads a path, so `address.city` written out and `address` holding `city` word one field.
-    static func formMessages(_ messages: [String: [IssueCode: SchemaMessage]], nested: [String: FormMessage]) -> [String: [IssueCode: SchemaMessage]] {
+    static func formMessages(_ messages: [String: [IssueCode: Message]], nested: [String: FormMessage]) -> [String: [IssueCode: Message]] {
         var byPath = formMessages(messages)
         func walk(_ tree: [String: FormMessage], _ path: String) {
-            var codes: [IssueCode: SchemaMessage] = [:]
+            var codes: [IssueCode: Message] = [:]
             var fields: [(String, [String: FormMessage])] = []
             for (name, value) in tree {
                 switch value {
@@ -105,7 +105,7 @@ enum Messages {
     }
 
     /// What a message says, or nil for a function that answers no text, which the next message then words.
-    private static func apply(_ message: SchemaMessage, _ params: [String: AnyValue], _ info: MessageInfo) -> String? {
+    private static func apply(_ message: Message, _ params: [String: AnyValue], _ info: MessageInfo) -> String? {
         switch message {
         case .template(let template): return fill(template, params)
         case .custom(let format): return format(params, info)
@@ -247,7 +247,7 @@ enum Messages {
         }
     }
 
-    private static func fits(_ message: SchemaMessage, listless: Bool) -> Bool {
+    private static func fits(_ message: Message, listless: Bool) -> Bool {
         guard listless, case .template(let template) = message else { return true }
         return !template.contains("{options}") && !template.contains("{titles}")
     }

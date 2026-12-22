@@ -94,7 +94,7 @@ final class BuiltDatafileTests: XCTestCase {
             let ordered = orderIssues(all, handle: handle)
             let pairs = ordered.map { AnyValue.array([try! json($0.path), .string($0.code.rawValue)]) }
             XCTAssertEqual(canonical(.array(pairs)), canonical(object["ordered"] ?? .null), "\(object["schema"] ?? .null) order")
-            XCTAssertEqual(canonical(try json(FlattenedIssues(ordered))), canonical(object["flattened"] ?? .null), "\(object["schema"] ?? .null) flattened")
+            XCTAssertEqual(canonical(try json(flattenIssues(ordered))), canonical(object["flattened"] ?? .null), "\(object["schema"] ?? .null) flattened")
         }
     }
 
@@ -116,7 +116,7 @@ final class BuiltDatafileTests: XCTestCase {
             let object = try XCTUnwrap(testCase.asObject())
             let datafile = try XCTUnwrap(fixture()["datafile"])
             let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromData(JSONEncoder().encode(datafile)), logLevel: .fatal))
-            let schemas = Schemas(f, options: SchemasOptions(translator: { issue, _ in issue.code == .required ? nil : "\(issue.code.rawValue)|\(issue.message)" }))
+            let schemas = Schemas(f, options: SchemasOptions(translate: { issue, _ in issue.code == .required ? nil : "\(issue.code.rawValue)|\(issue.message)" }))
             let result = schemas.validate(object["schema"]?.asString() ?? "", object["value"] ?? .null)
             XCTAssertEqual(result.issues.map(\.message), (object["messages"]?.asArray() ?? []).compactMap { $0.asString() })
         }
