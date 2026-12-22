@@ -1113,22 +1113,22 @@ let value = subscription.fromFormData("country=nl&amount=12&newsletter=on")
 let same = subscription.fromFormData([("country", "nl"), ("amount", "12"), ("newsletter", "on")])
 ```
 
-| Form data                                      | Value                                    |
-| ---------------------------------------------- | ---------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested objects and arrays                |
-| A name given several times, or `tags[]`        | An array, for an array field             |
-| An empty string                                | Missing, or `null` for a nullable field  |
-| An `integer` or `number` field                 | The number its text spells, or the text  |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses |
-| `on` or `true` in a `boolean` field            | `true`                                   |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
-| A name the schema does not describe            | Left out, such as a submit button's      |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
-| A name with a `__proto__`, `prototype` or `constructor` step | Left out                   |
-| A key in brackets, such as `labels["member.joined"]` | One key, with its dot             |
-| An empty item named by its index in a list of values | An empty string                   |
-| A file                                         | Left as it is                            |
+| Form data                                                    | Value                                                   |
+| ------------------------------------------------------------ | ------------------------------------------------------- |
+| Names such as `address.city` or `items.0.name`               | Nested objects and arrays                               |
+| A name given several times, or `tags[]`                      | An array, for an array field                            |
+| An empty string                                              | Missing, or `null` for a nullable field that is no list |
+| An `integer` or `number` field                               | The number its text spells, or the text                 |
+| A number too large to hold, such as an ID                    | The text, which the field's type refuses                |
+| `on` or `true` in a `boolean` field                          | `true`                                                  |
+| `false`, or a box left unchecked                             | `false`, as a checkbox sends nothing                    |
+| A name the schema does not describe                          | Left out, such as a submit button's                     |
+| A required list with nothing chosen                          | `[]`, as a multiple select sends nothing                |
+| A row of objects with every input empty                      | `{}`, so later rows keep their indices                  |
+| A name with a `__proto__`, `prototype` or `constructor` step | Left out                                                |
+| A key in brackets, such as `labels["member.joined"]`         | One key, with its dot                                   |
+| An empty item named by its index in a list of values         | An empty string                                         |
+| A file                                                       | Left as it is                                           |
 
 Unchecked boxes and empty required lists read this way at every depth, inside a required object no input names too. An optional object no input names stays absent, whatever it requires, as a form that never opened it leaves it. So a form that sends nothing for the `notifications` of [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#add-a-group-and-a-list) has no `notifications`, and one that ticks a box in it reads the other as `false`. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. Reading follows what validating does. Each row and each open value is read under the mutations its own read value brings, so a gift row's message is read, and a field name several variants share is read by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card. An all empty row of nullable objects is kept so later rows keep their place, and the keys of an object that allows any value, `additionalProperties: true`, are read as text, where `field` gives a handle of an unconstrained value. Only a field that renders as a box reads a missing answer as `false`: a yes or no question written as `enum: [true, false]` stays missing. Reading again starts from the handle's own place with no input, whatever a view holds there, and stops at the first reading it has seen before. A list's rows come in index order, numbered from 0, so a form that removed a row reads the rest, and every row posted stays: a row whose inputs were all empty is an empty object. There is no limit to an index, since a row is kept by its index and not by a gap before it. An `integer` reads a sign and digits after trimming, and anything else, such as `1e3` or `55.000`, stays text its type refuses, while a `number` reads a decimal with a point and an exponent.
 
