@@ -523,8 +523,11 @@ public final class SchemaHandle: @unchecked Sendable {
         var read = value
         if let reading, let value { read = placed ? field.value : readAlone(field.node, value, reading) }
         else if reading != nil { read = placed ? field.value : nil }
+        // An optional object the input does not hold, or that holds no values once read, asks for none of
+        // its fields, as validating the whole input does not.
+        let required = field.required && !(placed && inside.count > 1 && field.around == nil)
         var located = Located(validate: Engine.compileNode(field.node, store), node: field.node,
-                              lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: field.required,
+                              lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: required,
                               dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read,
                               input: inRootView ? values : read)
         // The entries of the objects around a field judge the view's whole input, as validating it would.
