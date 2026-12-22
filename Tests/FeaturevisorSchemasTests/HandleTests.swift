@@ -341,13 +341,15 @@ final class HandleTests: XCTestCase {
 
     func testDependentsOfAGroupOrAListAreWhatReadsAroundOrInsideIt() throws {
         let handle = try contactsHandle()
-        XCTAssertEqual(handle.dependents("notifications.sms").sorted(), ["contact", "notifications.phone"])
-        XCTAssertEqual(handle.dependents("notifications"), ["contact"])
+        // The check on the emergency contacts reads `contact`, so it waits while that one is required and missing.
+        XCTAssertEqual(handle.dependents("notifications.sms"), ["contact", "notifications.phone", "emergencyContacts"])
+        XCTAssertEqual(handle.dependents("notifications"), ["contact", "emergencyContacts"])
         XCTAssertEqual(handle.dependents("notifications.phone"), ["notifications.sms"])
         // The unique email check names every row, so it stays for a row, and goes for the list.
         XCTAssertEqual(handle.dependents("invites"), ["summary"])
         XCTAssertEqual(handle.dependents("invites.0"), ["invites[].email", "summary"])
-        XCTAssertEqual(handle.dependents("invites.1.name"), ["invites.1.email"])
+        // A name makes its row's email required, which the checks that read every email wait for.
+        XCTAssertEqual(handle.dependents("invites.1.name"), ["invites.1.email", "invites[].email", "summary"])
         XCTAssertEqual(handle.dependents("invites.1.email"), ["invites[].email", "summary"])
         XCTAssertEqual(handle.dependents("nothing.here"), [])
     }

@@ -27,6 +27,39 @@ public final class SchemaHandle: @unchecked Sendable {
         let run: CheckRunner
     }
 
+    /// A check's paths as `dependents` and `reads` compare them.
+    private struct CheckPaths {
+        let steps: [Paths.Step]
+        let reads: [[Paths.Step]]
+        /// The reads as `readsOf` writes them.
+        let readNames: [String]
+        /// The steps as they are written.
+        let field: String
+
+        init(_ path: String, _ reads: [String]) {
+            steps = Paths.parse(path)
+            self.reads = reads.map(Paths.parse)
+            readNames = self.reads.map(Views.canonicalRead)
+            field = Paths.format(steps)
+        }
+    }
+
+    /// The paths of the checks in code and option sources, read once for every handle made from one.
+    private final class ParsedChecks: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [CheckPaths]?
+
+        func of(_ options: HandleOptions) -> [CheckPaths] {
+            lock.locked {
+                if let kept { return kept }
+                let made = options.optionSources.map { CheckPaths($0.path, $0.reads) }
+                    + options.refine.map { CheckPaths($0.path, $0.reads) }
+                kept = made
+                return made
+            }
+        }
+    }
+
     private enum CheckRunner {
         case refine(Refinement.Check)
         case lookup(OptionSource.Lookup)
@@ -168,6 +201,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
     private var pathText: String?
     private let handleOptions: HandleOptions?
+    private let parsedChecks: ParsedChecks
     private let formMessages: [String: [IssueCode: Message]]
     private let view: View?
     private let lock = NSLock()
@@ -183,6 +217,7 @@ public final class SchemaHandle: @unchecked Sendable {
         self.instanceOptions = instanceOptions
         self.key = key
         self.handleOptions = options
+        parsedChecks = ParsedChecks()
         self.steps = steps
         self.formMessages = formMessages ?? Messages.formMessages(options?.messages ?? [:], nested: options?.nestedMessages ?? [:])
         self.view = nil
@@ -194,6 +229,7 @@ public final class SchemaHandle: @unchecked Sendable {
         instanceOptions = parent.instanceOptions
         key = parent.key
         handleOptions = parent.handleOptions
+        parsedChecks = parent.parsedChecks
         formMessages = parent.formMessages
         self.steps = steps
         self.view = view
@@ -656,6 +692,11 @@ public final class SchemaHandle: @unchecked Sendable {
         }
     }
 
+    /// Whether steps lead to, around or inside what others do, where `[]` is every index and `*` every key.
+    private static func meets(_ steps: [Paths.Step], _ others: [Paths.Step]) -> Bool {
+        zip(steps, others).allSatisfy { reaches($0, $1) || reaches($1, $0) }
+    }
+
     /// Whether this is a field's handle in a view taken at the schema's root, whose values are the whole input.
     private var inRootView: Bool { !steps.isEmpty && view?.from == 0 }
 
@@ -1108,21 +1149,17 @@ public final class SchemaHandle: @unchecked Sendable {
     public var reads: [String] {
         let own = derive("reads", otherwise: [], describes: false) { _ in Views.readsOf(written(), store) }
         var extra: [String] = []
-        for check in checkReads() where !own.contains(check.read) && !extra.contains(check.read) { extra.append(check.read) }
+        var listed = Set(own)
+        for check in checkPaths() {
+            for read in check.readNames where listed.insert(read).inserted { extra.append(read) }
+        }
         return own + extra
     }
 
-    /// What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
-    private func checkReads() -> [(read: String, target: String)] {
+    /// The field each check of the schema's handle is on, and what it says it reads.
+    private func checkPaths() -> [CheckPaths] {
         guard steps.isEmpty, let options = handleOptions else { return [] }
-        var found: [(read: String, target: String)] = []
-        var owners: [(path: String, reads: [String])] = options.optionSources.map { ($0.path, $0.reads) }
-        owners += options.refine.map { ($0.path, $0.reads) }
-        for owner in owners {
-            let target = Views.canonicalRead(Paths.parse(owner.path))
-            for read in owner.reads { found.append((Views.canonicalRead(Paths.parse(read)), target)) }
-        }
-        return found
+        return parsedChecks.of(options)
     }
 
     /// The hash the build wrote for the schema, which names the rules that answer, or nil when the
@@ -1141,59 +1178,74 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// The fields, relative to this handle, whose rules read the field at `path`, so a form validates
     /// them again when it changes: where a mutation's or an issue entry's conditions read it, the fields
-    /// that mutation changes and the field that entry reports at, matching now or not. A row's path,
-    /// such as `items.2.room`, gives that row's fields, `items.2.price`, and a key of an open object that
-    /// key's.
+    /// that mutation changes and the field that entry reports at, matching now or not. A field told of
+    /// what is inside it, such as a list whose items may not repeat, is one of what is inside. A row's
+    /// path, such as `items.2.room`, gives that row's fields, `items.2.price`, and a key of an open
+    /// object that key's.
     public func dependents(_ path: String) -> [String] {
         // No form holds a field so deep, so a path a request makes up costs nothing.
         let own = Paths.parse(path)
         if own.count > Paths.maxSteps { return [] }
-        let index = derive("dependents", otherwise: [String: [String]](), describes: false) { _ in Views.dependentsOf(written(), store) }
+        let known = derive("dependents", otherwise: Views.Dependents(), describes: false) { _ in Views.dependentsOf(written(), store) }
         let general = written().map { Store.withOpenKeys(own, $0, store) } ?? own
         let read = Views.canonicalRead(general)
-        func placed(_ key: String) -> [String] {
-            (index[key] ?? []).map { Views.placeDependent($0, key, own) }
-        }
-        var found = placed(read)
-        // What a check in code or an option source reads makes its field one to validate again. A check reads
-        // every row its reads name, so its field stays every row's, and one that reads its own field across
-        // rows, such as a unique email, makes the other rows' fields dependents.
-        let checks = checkReads()
-        func checked(_ key: String) -> [String] {
-            checks.filter { $0.read == key && ($0.target != key || $0.target.contains("[]")) }.map { $0.target }
-        }
-        var listed = Set(found)
-        func append(_ list: [String], where keep: (String) -> Bool = { _ in true }) {
-            for dependent in list where keep(dependent) && listed.insert(dependent).inserted { found.append(dependent) }
-        }
-        append(checked(read))
-        // What reads around this field is a dependent too, since a change inside a value changes it, the
-        // nearest first and never the whole value, and what reads a field inside it, except the fields at or
-        // inside this one, which validating it covers.
         let canonical = Paths.parse(read)
-        let outside: (String) -> Bool = { !Paths.parse($0).starts(with: own) }
-        var around: [String] = []
-        var length = own.count - 1
-        while length > 0 {
-            let key = Views.canonicalRead(Array(general.prefix(length)))
-            around += placed(key)
-            around += checked(key)
-            length -= 1
-        }
-        append(around, where: outside)
         let within: (String) -> Bool = { inner in
             guard inner.hasPrefix(read), let next = inner.dropFirst(read.count).first else { return false }
             return (next == "." || next == "[") && Paths.parse(inner).starts(with: canonical)
         }
-        var inner: [String] = []
-        for key in JSON.sorted(index.keys) where within(key) {
-            inner += placed(key)
+        let outside: (String) -> Bool = { !Paths.parse($0).starts(with: own) }
+        let changedPath = Paths.format(own)
+        func named<Targets: Collection>(_ index: [String: Targets]) -> [String] where Targets.Element == String {
+            func placed(_ key: String) -> [String] {
+                index[key]?.map { Views.placeDependent($0, key, own) } ?? []
+            }
+            var found: [String] = []
+            var listed: Set<String> = []
+            func append(_ list: [String], where keep: (String) -> Bool) {
+                for dependent in list where keep(dependent) && listed.insert(dependent).inserted { found.append(dependent) }
+            }
+            append(placed(read), where: { $0 != changedPath })
+            // A change inside what a rule reads changes what it reads, so what reads around this field
+            // is a dependent too, the nearest first and never the whole value.
+            var length = own.count - 1
+            while length > 0 {
+                append(placed(Views.canonicalRead(Array(general.prefix(length)))), where: outside)
+                length -= 1
+            }
+            // A change here changes everything inside it, so what reads a field inside is a dependent
+            // too, except the fields at or inside this one, which validating it covers.
+            for key in JSON.sorted(index.keys.filter(within)) { append(placed(key), where: outside) }
+            return found
         }
-        for check in checks where within(check.read) && (check.target != check.read || check.target.contains("[]")) {
-            inner.append(check.target)
+        var list = named(known.index)
+        // What a check in code or an option source reads makes its field one to validate again,
+        // named as the check names it. One that reads its own field across rows or keys, such as a
+        // unique email, makes the fields of the others dependents. A check can name any one row or
+        // key, which a schema's rules cannot, so its paths are compared by step.
+        let checks = checkPaths()
+        if checks.isEmpty { return list }
+        let changed = list.map(Paths.parse)
+        let reached = named(known.reaching).map(Paths.parse)
+        // A check also waits while a field it reads, or its own, is malformed, so what changes the
+        // rules there changes its answer.
+        func waitsFor(_ steps: [Paths.Step]) -> Bool {
+            changed.contains { $0.count >= steps.count && Self.meets(steps, $0) }
+                || reached.contains { Self.meets(steps, $0) }
         }
-        append(inner, where: outside)
-        return found
+        // Asked for every row or key at once, the field of the others is the field itself.
+        let others = own.contains { $0 == .items || $0 == .values }
+        var listed = Set(list)
+        for check in checks {
+            if listed.contains(check.field) || !(!check.steps.starts(with: own) || (others && check.field == read)) { continue }
+            if check.reads.contains(where: { Self.meets($0, own) || waitsFor($0) })
+                || (check.steps.count < own.count && Self.meets(check.steps, own))
+                || waitsFor(check.steps) {
+                listed.insert(check.field)
+                list.append(check.field)
+            }
+        }
+        return list
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input and

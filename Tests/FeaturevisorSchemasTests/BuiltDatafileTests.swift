@@ -77,8 +77,13 @@ final class BuiltDatafileTests: XCTestCase {
             }
             let sources = list("optionSources").map { source -> OptionSource in
                 let key = text(source, "key") ?? ""
-                let finds = source["finds"] == .bool(true)
-                return OptionSource(key, path: text(source, "path") ?? "", reads: source["reads"]?.asArray()?.compactMap { $0.asString() } ?? [], message: text(source, "message"), lookup: { value, _ in
+                let reads = source["reads"]?.asArray()?.compactMap { $0.asString() } ?? []
+                // One that says nothing of finding only searches.
+                guard let answer = source["finds"] else {
+                    return OptionSource(key, path: text(source, "path") ?? "", reads: reads, search: { _, _ in [] })
+                }
+                let finds = answer == .bool(true)
+                return OptionSource(key, path: text(source, "path") ?? "", reads: reads, message: text(source, "message"), lookup: { value, _ in
                     asked.add(key, value)
                     return finds ? .object([:]) : nil
                 })
@@ -91,9 +96,58 @@ final class BuiltDatafileTests: XCTestCase {
             let issues = try handle.validate(object["value"] ?? .null).issues.map { try json($0) }
             XCTAssertEqual(byOpenKey(issues), byOpenKey(object["issues"]?.asArray() ?? []), label)
             XCTAssertEqual(asked.sorted, (object["asked"]?.asArray() ?? []).map(canonical).sorted(), label)
+            XCTAssertEqual(form.reads.sorted(), (object["reads"]?.asArray() ?? []).compactMap { $0.asString() }.sorted(), label)
             for (path, wanted) in object["dependents"]?.asObject() ?? [:] {
                 XCTAssertEqual(form.dependents(path), wanted.asArray()?.compactMap { $0.asString() } ?? [], "\(label) dependents of \(path)")
             }
+        }
+    }
+
+    private final class Told: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [AnyValue] = []
+        func add(_ diagnostic: FeaturevisorDiagnostic) {
+            guard diagnostic.code.hasPrefix("schema_") else { return }
+            lock.lock()
+            list.append(.object(["level": .string(String(describing: diagnostic.level)), "code": .string(diagnostic.code), "details": .object(diagnostic.details)]))
+            lock.unlock()
+        }
+        /// What was told since the last call, sorted.
+        func take() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            defer { list = [] }
+            return list.map(canonical).sorted()
+        }
+    }
+
+    func testTellsTheSameDiagnosticsAsJavaScript() throws {
+        let diagnostics = try XCTUnwrap(expected()["diagnostics"]?.asObject())
+        let first = try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(diagnostics["first"])))
+        let second = try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(diagnostics["second"])))
+        for testCase in try XCTUnwrap(diagnostics["cases"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let told = Told()
+            let f = createFeaturevisor(FeaturevisorOptions(
+                datafile: first,
+                context: diagnostics["context"]?.asObject() ?? [:],
+                logLevel: .debug,
+                onDiagnostic: { told.add($0) }
+            ))
+            let schemas = Schemas(f)
+            let schema = object["schema"]?.asString() ?? ""
+            func wanted(_ name: String) -> [String] { (object[name]?.asArray() ?? []).map(canonical).sorted() }
+            func validate() -> (told: [String], issues: [SchemaIssue]) {
+                _ = told.take()
+                let issues = schemas.validate(schema, object["value"] ?? .null).issues
+                return (told.take(), issues)
+            }
+            let initial = validate()
+            XCTAssertEqual(initial.told, wanted("first"), "\(schema), first")
+            XCTAssertEqual(try initial.issues.map { canonical(try json($0)) }.sorted(), wanted("issues"), schema)
+            XCTAssertEqual(validate().told, wanted("again"), "\(schema), again")
+            f.setDatafile(second)
+            XCTAssertEqual(validate().told, wanted("renewed"), "\(schema), renewed")
         }
     }
 

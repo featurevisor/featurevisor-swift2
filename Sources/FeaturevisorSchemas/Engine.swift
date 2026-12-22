@@ -1420,7 +1420,7 @@ enum Engine {
 
     private final class Compiled: @unchecked Sendable {
         let lock = NSLock()
-        var byId: [String: (validate: Validator, rules: Node, matched: [Int])?] = [:]
+        var byId: [String: Result<(validate: Validator, rules: Node, matched: [Int]), Error>] = [:]
     }
 
     /// A node whose rules change under conditions: each value is validated against the node with every
@@ -1440,18 +1440,22 @@ enum Engine {
             if variant == nil {
                 do {
                     let rules = try mutatedRules(node, id: id)
-                    variant = (compileNode(.object(rules), resolve), rules, matchedOf(id))
+                    variant = .success((compileNode(.object(rules), resolve), rules, matchedOf(id)))
                 } catch {
-                    // Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
-                    resolve.fail(.mutation(schema: run.schema, error: error))
-                    variant = .some(nil)
+                    variant = .failure(error)
                 }
                 compiled.lock.lock()
                 if compiled.byId.count >= maxCombinations { compiled.byId.removeAll() }
                 compiled.byId[id] = variant
                 compiled.lock.unlock()
             }
-            guard case .some(.some(let (validate, rules, matched))) = variant else {
+            let validate: Validator, rules: Node, matched: [Int]
+            switch variant! {
+            case .success(let made): (validate, rules, matched) = made
+            case .failure(let error):
+                // Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
+                // Told each time, and reported once for each datafile, which can leave the compiled rules as they were.
+                resolve.fail(.mutation(schema: run.schema, error: error))
                 report(run, at, .refineError, [:])
                 return
             }
