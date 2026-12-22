@@ -75,8 +75,8 @@ struct Position {
 /// A compiled schema node.
 typealias Validator = (AnyValue, Run, Position) -> Void
 
-/// A type's rules. `rules` is nil for the node itself, or a copy whose keywords hold what they read.
-typealias Typed = (AnyValue, Run, Position, Node?) -> Void
+/// A type's rules as a validator, made for the node itself with nil, or for a copy whose keywords hold what they read.
+typealias Typed = (Node?) -> Validator
 
 /// Why a schema fails values closed, reported once per datafile by the store as an error diagnostic.
 enum Failure {
@@ -417,26 +417,28 @@ enum Engine {
         let format = JSON.string(node["format"])
         let source = JSON.string(node["pattern"])
         let pattern = source.flatMap(Patterns.compile)
-        return { value, run, at, rules in
-            guard case .string(let text) = value else { return }
+        return { rules in
             let (minLength, maxLength) = lengths(rules)
-            if let format, !Formats.matches(format, text) { report(run, at, .format, ["format": .string(format)]) }
-            if minLength != nil || maxLength != nil {
-                let length = JSON.codePointLength(text)
-                if let minLength, Double(length) < JSON.number(minLength)! {
-                    report(run, at, .minLength, ["minLength": minLength, "length": .int(length)])
+            return { value, run, at in
+                guard case .string(let text) = value else { return }
+                if let format, !Formats.matches(format, text) { report(run, at, .format, ["format": .string(format)]) }
+                if minLength != nil || maxLength != nil {
+                    let length = JSON.codePointLength(text)
+                    if let minLength, Double(length) < JSON.number(minLength)! {
+                        report(run, at, .minLength, ["minLength": minLength, "length": .int(length)])
+                    }
+                    if let maxLength, Double(length) > JSON.number(maxLength)! {
+                        report(run, at, .maxLength, ["maxLength": maxLength, "length": .int(length)])
+                    }
                 }
-                if let maxLength, Double(length) > JSON.number(maxLength)! {
-                    report(run, at, .maxLength, ["maxLength": maxLength, "length": .int(length)])
-                }
-            }
-            if let source {
-                if let pattern {
-                    if !Patterns.test(pattern, text) { report(run, at, .pattern, ["pattern": .string(source)]) }
-                } else {
-                    // A pattern ICU cannot compile fails closed, since no value can be shown to match it.
-                    resolve.fail(.pattern(source))
-                    report(run, at, .pattern, ["pattern": .string(source)])
+                if let source {
+                    if let pattern {
+                        if !Patterns.test(pattern, text) { report(run, at, .pattern, ["pattern": .string(source)]) }
+                    } else {
+                        // A pattern ICU cannot compile fails closed, since no value can be shown to match it.
+                        resolve.fail(.pattern(source))
+                        report(run, at, .pattern, ["pattern": .string(source)])
+                    }
                 }
             }
         }
@@ -461,15 +463,17 @@ enum Engine {
 
     private static func compileNumber(_ node: Node) -> Typed {
         let numbers = ofRules(node) { Numbers($0) }
-        return { value, run, at, rules in
-            guard let number = JSON.number(value) else { return }
+        return { rules in
             let found = numbers(rules)
-            if let minimum = found.minimum, number < JSON.number(minimum)! { report(run, at, .minimum, ["minimum": minimum, "value": value]) }
-            if let maximum = found.maximum, number > JSON.number(maximum)! { report(run, at, .maximum, ["maximum": maximum, "value": value]) }
-            if let bound = found.exclusiveMinimum, number <= JSON.number(bound)! { report(run, at, .exclusiveMinimum, ["exclusiveMinimum": bound, "value": value]) }
-            if let bound = found.exclusiveMaximum, number >= JSON.number(bound)! { report(run, at, .exclusiveMaximum, ["exclusiveMaximum": bound, "value": value]) }
-            if let multiple = found.multipleOf, number.truncatingRemainder(dividingBy: JSON.number(multiple)!) != 0 {
-                report(run, at, .multipleOf, ["multipleOf": multiple, "value": value])
+            return { value, run, at in
+                guard let number = JSON.number(value) else { return }
+                if let minimum = found.minimum, number < JSON.number(minimum)! { report(run, at, .minimum, ["minimum": minimum, "value": value]) }
+                if let maximum = found.maximum, number > JSON.number(maximum)! { report(run, at, .maximum, ["maximum": maximum, "value": value]) }
+                if let bound = found.exclusiveMinimum, number <= JSON.number(bound)! { report(run, at, .exclusiveMinimum, ["exclusiveMinimum": bound, "value": value]) }
+                if let bound = found.exclusiveMaximum, number >= JSON.number(bound)! { report(run, at, .exclusiveMaximum, ["exclusiveMaximum": bound, "value": value]) }
+                if let multiple = found.multipleOf, number.truncatingRemainder(dividingBy: JSON.number(multiple)!) != 0 {
+                    report(run, at, .multipleOf, ["multipleOf": multiple, "value": value])
+                }
             }
         }
     }
@@ -485,23 +489,25 @@ enum Engine {
         let counts = ofRules(node) { (numberIn($0, "minItems"), numberIn($0, "maxItems")) }
         let items = node["items"].map { compileNode($0, resolve) }
         let unique = node["uniqueItems"] == .bool(true)
-        return { value, run, at, rules in
-            guard case .array(let list) = value else { return }
+        return { rules in
             let (minItems, maxItems) = counts(rules)
-            if let minItems, Double(list.count) < JSON.number(minItems)! {
-                report(run, at, .minItems, ["minItems": minItems, "count": .int(list.count)])
-            }
-            if let maxItems, Double(list.count) > JSON.number(maxItems)! {
-                report(run, at, .maxItems, ["maxItems": maxItems, "count": .int(list.count)])
-            }
-            if unique, let repeated = repeatedAt(list) { report(run, at, .uniqueItems, ["index": .int(repeated)]) }
-            let mpath = at.lookup.mpath + ["[]"]
-            for (index, item) in list.enumerated() {
-                let position = Position(path: at.path + [.index(index)], lookup: Messages.Lookup(mpath: mpath, scopes: at.lookup.scopes), around: at.around)
-                if let items { items(item, run, position) }
-                else if case .string = item {} else {
-                    // An array without `items` holds strings only.
-                    report(run, position, .type, ["type": .string("string"), "received": .string(JSON.kind(item))])
+            return { value, run, at in
+                guard case .array(let list) = value else { return }
+                if let minItems, Double(list.count) < JSON.number(minItems)! {
+                    report(run, at, .minItems, ["minItems": minItems, "count": .int(list.count)])
+                }
+                if let maxItems, Double(list.count) > JSON.number(maxItems)! {
+                    report(run, at, .maxItems, ["maxItems": maxItems, "count": .int(list.count)])
+                }
+                if unique, let repeated = repeatedAt(list) { report(run, at, .uniqueItems, ["index": .int(repeated)]) }
+                let mpath = at.lookup.mpath + ["[]"]
+                for (index, item) in list.enumerated() {
+                    let position = Position(path: at.path + [.index(index)], lookup: Messages.Lookup(mpath: mpath, scopes: at.lookup.scopes), around: at.around)
+                    if let items { items(item, run, position) }
+                    else if case .string = item {} else {
+                        // An array without `items` holds strings only.
+                        report(run, position, .type, ["type": .string("string"), "received": .string(JSON.kind(item))])
+                    }
                 }
             }
         }
@@ -530,7 +536,17 @@ enum Engine {
         dependentOn.map { ["key": .string(key), "dependentOn": .string($0)] } ?? ["key": .string(key)]
     }
 
-    private static func compileObject(_ node: Node, _ resolve: Resolver) -> Typed {
+    /// Whether a node, or anything inside it, can read a field beside another: through a reference, a
+    /// keyword that reads or a mutation that can write one. Only then does a field need the object it sits in.
+    static func mayRead(_ node: AnyValue?) -> Bool {
+        guard let node = JSON.object(node) else { return false }
+        if node["schema"] != nil || node["mutations"] != nil || !Keywords.names(node).isEmpty { return true }
+        if mayRead(node["items"]) || mayRead(node["additionalProperties"]) { return true }
+        if (JSON.object(node["properties"]) ?? [:]).values.contains(where: mayRead) { return true }
+        return (JSON.array(node["oneOf"]) ?? []).contains(where: mayRead)
+    }
+
+    private static func compileObject(_ node: Node, _ resolve: Resolver) -> Validator {
         let properties = JSON.object(node["properties"])
         var compiled: [String: Validator] = [:]
         for (key, property) in properties ?? [:] { compiled[key] = compileNode(property, resolve) }
@@ -540,8 +556,9 @@ enum Engine {
         let compiledAdditional = additional.flatMap { JSON.object($0) != nil ? compileNode($0, resolve) : nil }
         // Anything but `true` or a schema, `false` included, takes no key beyond `properties`.
         let closed = additional != nil && additional != .bool(true) && compiledAdditional == nil
+        let needsAround = (properties ?? [:]).values.contains(where: mayRead) || mayRead(additional)
 
-        return { value, run, at, _ in
+        return { value, run, at in
             guard case .object(let object) = value else { return }
             // Each key the object requires must be there, whatever `properties` holds.
             for (key, dependentOn) in required ?? requiredKeys(node, value) where object[key] == nil {
@@ -555,11 +572,11 @@ enum Engine {
             for key in JSON.sorted(object.keys) {
                 let child = object[key]!
                 if let property = compiled[key] {
-                    property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes), around: value))
+                    property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes), around: needsAround ? value : nil))
                 } else if additional == .bool(true) {
                     continue
                 } else if let compiledAdditional {
-                    compiledAdditional(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + ["*"], scopes: at.lookup.scopes), around: value))
+                    compiledAdditional(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + ["*"], scopes: at.lookup.scopes), around: needsAround ? value : nil))
                 } else if properties != nil || closed {
                     // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                     report(run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes)),
@@ -609,7 +626,7 @@ enum Engine {
         if JSON.array(node["oneOf"]) != nil { return compileOneOf(node, resolve) }
 
         let ofType = compileTyped(node, resolve)
-        let own: Validator = { value, run, at in ofType(value, run, at, nil) }
+        let own = ofType(nil)
         // A listed timestamp must still be one, so its typed rules run after the value matches.
         let typed: Validator? = node["format"] == .string("date-time") ? own : nil
 
@@ -652,7 +669,7 @@ enum Engine {
                 }
                 for skipped in found.skipped { resolve.fail(.skipped(schema: run.schema, keyword: skipped.keyword, read: skipped.read)) }
                 if let options = JSON.array(found.rules["enum"]) { listed(options, value, run, at) }
-                else { ofType(value, run, at, found.rules) }
+                else { ofType(found.rules)(value, run, at) }
             }
         }
 
@@ -674,21 +691,24 @@ enum Engine {
         let number = type == nil || type == "integer" || type == "number" ? compileNumber(node) : nil
         let array = type == nil || type == "array" ? compileArray(node, resolve) : nil
         let object = type == nil || type == "object" ? compileObject(node, resolve) : nil
-        return { value, run, at, rules in
-            if unknown, let rawType {
-                report(run, at, .type, ["type": rawType, "received": .string(JSON.kind(value))])
-                return
-            }
-            if known, let type, !typeMatches(type, value) {
-                report(run, at, .type, ["type": .string(type), "received": .string(JSON.kind(value))])
-                return
-            }
-            switch value {
-            case .string: string?(value, run, at, rules)
-            case .int, .double: number?(value, run, at, rules)
-            case .array: array?(value, run, at, rules)
-            case .object: object?(value, run, at, rules)
-            default: break
+        return { rules in
+            let string = string?(rules), number = number?(rules), array = array?(rules)
+            return { value, run, at in
+                if unknown, let rawType {
+                    report(run, at, .type, ["type": rawType, "received": .string(JSON.kind(value))])
+                    return
+                }
+                if known, let type, !typeMatches(type, value) {
+                    report(run, at, .type, ["type": .string(type), "received": .string(JSON.kind(value))])
+                    return
+                }
+                switch value {
+                case .string: string?(value, run, at)
+                case .int, .double: number?(value, run, at)
+                case .array: array?(value, run, at)
+                case .object: object?(value, run, at)
+                default: break
+                }
             }
         }
     }

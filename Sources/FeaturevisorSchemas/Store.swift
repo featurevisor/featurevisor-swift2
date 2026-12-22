@@ -185,6 +185,12 @@ final class Store: Resolver, @unchecked Sendable {
         let validate: Validator
         /// The details of a valid answer: `valid`, the schema's `hash`, and no issues.
         let valid: AnyValue
+        /// Whether a value can be read otherwise than as given anywhere in the schema, worked out once for the entry.
+        let readsInput: Bool
+        /// Whether anything in the schema can read an attribute or a variable, so validating needs the reader.
+        let reads: Bool
+        /// The datafile it was worked out for, which an entry without a hash depends on through the schemas it references.
+        let generation: Int
 
         /// What changes when the schema does, as `version(_:)` reads it.
         var version: AnyValue { node["hash"] ?? entry }
@@ -200,22 +206,25 @@ final class Store: Resolver, @unchecked Sendable {
     func root(_ key: String) -> Root? {
         guard let node = entry(key) else { return nil }
         let entry = AnyValue.object(node)
-        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry) {
-            return Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid)
+        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry, { self.generation == cached.generation }) {
+            return Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid, readsInput: cached.readsInput, reads: cached.reads, generation: cached.generation)
         }
         var valid: Node = ["valid": .bool(true), "issues": .array([])]
         if let hash = JSON.string(node["hash"]) { valid["hash"] = .string(hash) }
-        let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid))
+        let generation = self.generation
+        let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid),
+                        readsInput: Reading.readsInput(entry, self), reads: Engine.mayRead(entry) || !(JSON.array(node["issues"]) ?? []).isEmpty,
+                        generation: generation)
         lock.locked { compiled[key] = root }
         return root
     }
 
     /// Whether a datafile still holds the entry a schema compiled from: by its hash, which Core writes, or else by value.
-    private static func sameEntry(_ first: AnyValue, _ second: AnyValue) -> Bool {
+    private static func sameEntry(_ first: AnyValue, _ second: AnyValue, _ sameDatafile: () -> Bool) -> Bool {
         if case .string(let hash)? = JSON.object(first)?["hash"], case .string(let other)? = JSON.object(second)?["hash"] {
             return hash == other
         }
-        return first == second
+        return sameDatafile() && first == second
     }
 
     /// Runs the body in a read of the schema, as a getter runs a flag's: modules'
@@ -233,24 +242,30 @@ final class Store: Resolver, @unchecked Sendable {
     /// answers the reason and details. A condition or a read that fails, such as one reading a
     /// dependency cycle, makes the answer `.error`: its matcher answers false from then on, and `halt`
     /// says so, so nothing of the application's words issues the caller never gets.
-    func evaluate(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, _ halt: Halt) -> PackageAnswer) -> Evaluation {
-        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
+    func evaluate(_ key: String, context: Context?, reads: Bool, _ body: (_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, _ halt: Halt) -> PackageAnswer) -> Evaluation {
+        api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { (scope: PackageAnswerScope) -> PackageAnswer in
             let halt = Halt()
-            return body(scope.context, { conditions, input in
+            let match: Matcher = { conditions, input in
                 do {
                     return try scope.matchConditions(conditions, readers: ["input": input])
                 } catch {
                     halt.conditionFailed = true
                     return false
                 }
-            }, { source in
-                do {
-                    return try scope.read(.object(source))
-                } catch {
-                    halt.conditionFailed = true
-                    return nil
+            }
+            // A schema that reads nothing is given a reader that builds no closure.
+            var read: Reader = { _ in nil }
+            if reads {
+                read = { source in
+                    do {
+                        return try scope.read(.object(source))
+                    } catch {
+                        halt.conditionFailed = true
+                        return nil
+                    }
                 }
-            }, halt)
+            }
+            return body(scope.context, match, read, halt)
         }
     }
 

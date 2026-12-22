@@ -74,6 +74,12 @@ public final class SchemaHandle: @unchecked Sendable {
         let value: AnyValue?
         /// The whole input as the rules read it, in a view from the schema's root, or the value.
         let input: AnyValue?
+
+        /// The same place, for the value read there.
+        func reading(_ value: AnyValue?) -> Located {
+            Located(validate: validate, node: node, lookup: lookup, required: required, dependentOn: dependentOn, around: around,
+                    excluded: excluded, value: value, input: value)
+        }
     }
 
     /// What a handle describes: its node, in a view resolved, and where its field stands.
@@ -192,7 +198,7 @@ public final class SchemaHandle: @unchecked Sendable {
         guard let located else { return ValidationResult(value: value, issues: run.issues) }
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
-        return runChecks(read, given: context, run: run, located: located, checks: checks, waiting: nil)
+        return runChecks(read, given: context, run: run, located: located, checks: checks)
     }
 
     private func validatedLater(_ value: AnyValue?, _ context: Context?) async throws -> ValidationResult {
@@ -220,9 +226,9 @@ public final class SchemaHandle: @unchecked Sendable {
         return own.merging(given ?? [:]) { _, new in new }
     }
 
-    private func newRun(_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, halt: Halt? = nil) -> Run {
+    private func newRun(_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, halt: Halt? = nil, readsInput: Bool? = nil) -> Run {
         let info = MessageInfo { context }
-        let reading = store.readsInput(key) ? Reading(Adjust(match: match), store) : nil
+        let reading = readsInput ?? store.readsInput(key) ? Reading(Adjust(match: match), store) : nil
         return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
                    translate: instanceOptions.translator, match: match, read: read, halt: halt, reading: reading)
     }
@@ -244,10 +250,10 @@ public final class SchemaHandle: @unchecked Sendable {
         var run: Run?
         var located: Located?
         var read = value
-        let evaluation = store.evaluate(key, context: contextFor(given)) { context, match, reader, halt in
-            // The schema is resolved once per validation, and its hash taken from it.
-            let root = store.root(key)
-            let current = newRun(context, match, reader, halt: halt)
+        // The schema is resolved once per validation, and its hash taken from it.
+        let root = store.root(key)
+        let evaluation = store.evaluate(key, context: contextFor(given), reads: root?.reads ?? false) { context, match, reader, halt in
+            let current = newRun(context, match, reader, halt: halt, readsInput: root?.readsInput ?? false)
             run = current
             located = applyRules(value, current, root)
             if let located {
@@ -303,7 +309,8 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     /// A value read outside a view: as a field, which can be absent, or as a schema's own value or a list's item.
-    private func readAlone(_ node: AnyValue, _ value: AnyValue, _ reading: Reading) -> AnyValue? {
+    private func readAlone(_ node: AnyValue, _ value: AnyValue?, _ reading: Reading) -> AnyValue? {
+        guard let value else { return nil }
         let last = steps.last
         if last != nil, !(last == .items), !isIndex(last!) {
             let wrapped = reading.read(.object(["properties": .object(["field": node])]), .object(["field": value]))
@@ -341,12 +348,19 @@ public final class SchemaHandle: @unchecked Sendable {
     /// fields around it read the view's values, with the value being validated in the field's place.
     private func locate(_ value: AnyValue?, _ run: Run, _ root: Store.Root?) -> Located? {
         guard let root else { return nil }
+        if steps.isEmpty, view == nil {
+            let read = run.reading.map { readAlone(root.entry, value, $0) } ?? value
+            return Located(validate: root.validate, node: root.entry, lookup: Messages.Lookup(mpath: [], scopes: []), required: false,
+                           dependentOn: nil, around: nil, excluded: false, value: read, input: read)
+        }
         guard let view else {
             // A field's node is kept until its schema, or the datafile, changes.
             let version = root.version
             let generation = store.generation
+            // Outside a view the value is read alone, as a field when it is one.
+            let read = { (located: Located) in located.reading(run.reading.map { self.readAlone(located.node, value, $0) } ?? value) }
             if let compiled = lock.locked({ compiled }), compiled.version == version, compiled.generation == generation {
-                return compiled.located
+                return read(compiled.located)
             }
             guard let field = Store.locate(store, root.entry, steps, walk: plainWalk()) else { return nil }
             let located = Located(
@@ -355,7 +369,7 @@ public final class SchemaHandle: @unchecked Sendable {
                 dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: nil, input: nil
             )
             lock.locked { compiled = (version, generation, located) }
-            return located
+            return read(located)
         }
         let reading = run.reading
         let inside = Array(steps[view.from...])
@@ -375,7 +389,7 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     private func applyRules(_ value: AnyValue?, _ run: Run, _ root: Store.Root?) -> Located? {
-        guard var located = locate(value, run, root) else {
+        guard let located = locate(value, run, root) else {
             // A field the schema lacks is not a schema the datafile lacks.
             if root == nil { store.reportMissing(key) }
             var params: [String: AnyValue] = ["schema": .string(key)]
@@ -383,12 +397,6 @@ public final class SchemaHandle: @unchecked Sendable {
             Engine.report(run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])), .schemaNotFound, params)
             Engine.translate(run)
             return nil
-        }
-        if view == nil {
-            // Outside a view, the value is read alone, as a field when it is one.
-            let read = run.reading != nil && value != nil ? readAlone(located.node, value!, run.reading!) : value
-            located = Located(validate: located.validate, node: located.node, lookup: located.lookup, required: located.required,
-                              dependentOn: located.dependentOn, around: located.around, excluded: located.excluded, value: read, input: read)
         }
         if located.excluded {
             // Whatever it holds, what does not apply is not judged.
@@ -473,14 +481,8 @@ public final class SchemaHandle: @unchecked Sendable {
         return answer != .null && answer != .bool(false)
     }
 
-    private struct Pending {
-        let check: Check
-        let target: ([PathKey], AnyValue)
-        let slot: Int
-    }
-
-    /// Runs the checks that answer at once, and gives the ones that answer later to `waiting`, or, without it, reports them as unanswered.
-    private func runChecks(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check], waiting: ((Pending, CheckInfo) -> Void)?) -> ValidationResult {
+    /// Runs the checks that answer at once, and reports the ones that answer later as unanswered.
+    private func runChecks(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) -> ValidationResult {
         let ruleIssues = run.issues
         let (info, readIssues) = checkInput(located, given: given, run: run)
         var slots: [[SchemaIssue]] = []
