@@ -315,6 +315,16 @@ public final class Featurevisor: @unchecked Sendable {
                 guard let self else { return [] }
                 return self.lock.withLock { self.datafile.section(section).map { Array($0.keys) } ?? [] }
             },
+            findUnsupportedCondition: { conditions, readers in
+                // Text that is no JSON, such as a segment key, is a construct every SDK knows.
+                var tree = conditions
+                if case .string(let text) = conditions {
+                    guard let first = text.unicodeScalars.first(where: { !$0.properties.isWhitespace }), first == "{" || first == "[" || first == "\"",
+                          let parsed = try? JSONDecoder().decode(AnyValue.self, from: Data(text.utf8)) else { return nil }
+                    tree = parsed
+                }
+                return findUnsupportedCondition(tree, readers: readers)
+            },
             matchConditions: { [weak self] conditions, context, options in
                 self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
             },

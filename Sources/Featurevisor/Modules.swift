@@ -295,6 +295,7 @@ public struct FeaturevisorModuleApi: Sendable {
     public var getEntryKeys: @Sendable (_ section: String) -> [String]
     private var onDiagnosticHandler: FeaturevisorModuleOnDiagnostic
     private var matchConditionsHandler: @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool
+    private var findUnsupportedHandler: @Sendable (AnyValue, [String: ConditionReader]) -> String?
     private var readHandler: @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void
     private var evaluateHandler: @Sendable (PackageEvaluationRequest, (PackageAnswerScope) throws -> PackageAnswer) -> Evaluation
 
@@ -304,6 +305,7 @@ public struct FeaturevisorModuleApi: Sendable {
         reportDiagnostic: @escaping @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void,
         getEntry: @escaping @Sendable (_ section: String, _ key: String) -> AnyValue? = { _, _ in nil },
         getEntryKeys: @escaping @Sendable (_ section: String) -> [String] = { _ in [] },
+        findUnsupportedCondition: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> String? = { _, _ in nil },
         matchConditions: @escaping @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool = { _, _, _ in false },
         read: @escaping @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void = { request, body in
             body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
@@ -316,6 +318,7 @@ public struct FeaturevisorModuleApi: Sendable {
         self.getEntry = getEntry
         self.getEntryKeys = getEntryKeys
         self.matchConditionsHandler = matchConditions
+        self.findUnsupportedHandler = findUnsupportedCondition
         self.readHandler = read
         self.evaluateHandler = evaluate
     }
@@ -326,6 +329,15 @@ public struct FeaturevisorModuleApi: Sendable {
         options: FeaturevisorModuleDiagnosticOptions = FeaturevisorModuleDiagnosticOptions()
     ) -> FeaturevisorUnsubscribe {
         onDiagnosticHandler(handler, options)
+    }
+
+    /// The first construct in conditions this SDK does not know, such as an operator from a newer
+    /// release, in words, or nil when it knows them all, with the leaves `readers` name known too.
+    /// Conditions given as text are parsed. `matchConditions` answers such conditions as not
+    /// matching, so a package whose conditions tighten what it accepts asks this first, to fail
+    /// closed instead. It reports nothing.
+    public func findUnsupportedCondition(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) -> String? {
+        findUnsupportedHandler(conditions, readers)
     }
 
     /// Answers conditions as Core writes them in datafiles, for a package's own
