@@ -132,7 +132,7 @@ extension TestCommand {
             let known = handle.fields.map(\.name)
             let keys = known + object.keys.sorted().filter { !known.contains($0) }
             for key in keys {
-                let child = handle.field(key)
+                let child = handle.fieldNamed(key)
                 let own = path + [.string(key)]
                 if child.excluded {
                     found.append(compactJSON(.array(own)))
@@ -142,7 +142,7 @@ extension TestCommand {
             }
         case .array(let rows) where handle.renderAs == .list:
             for (index, row) in rows.enumerated() where row != .null {
-                excludedPaths(handle.field(String(index)), row, path + [.int(index)], into: &found)
+                excludedPaths(handle.field(index), row, path + [.int(index)], into: &found)
             }
         default:
             break
@@ -183,8 +183,12 @@ extension TestCommand {
         guard let last = path.last else { return view.renderAs == .object ? [:] : plain(view.constraints) }
         // A row has no constraints of its own, only its fields do.
         guard case .string(let name) = last else { return [:] }
-        let parent = path.count > 1 ? view.field(path.dropLast().map { $0.asString() ?? String($0.asInt() ?? 0) }.joined(separator: ".")) : view
-        return parent.fieldConstraints[name].map(plain) ?? [:]
+        // The handle is reached by walking keys and indexes, never by joining them with dots.
+        var parent = view
+        for step in path.dropLast() {
+            if case .string(let key) = step { parent = parent.fieldNamed(key) } else if let index = step.asInt() { parent = parent.field(index) }
+        }
+        return parent.fieldConstraints[SchemaHandle.path(forKey: name)].map(plain) ?? [:]
     }
 
     /// The constraints a spec can expect, in the order a failure lists them, whatever order the spec wrote them in.

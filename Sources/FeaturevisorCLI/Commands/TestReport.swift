@@ -267,20 +267,22 @@ extension TestCommand {
         return refusal
     }
 
-    /// A spec lint refuses fails every one of its cases, with one error per refusal, without building a
-    /// datafile for it, reading its references or calling a getter. The other specs run as usual.
+    /// A spec lint refuses fails every one of its cases, each with the refusals under its own assertion and the
+    /// spec's own, or the spec's whole list where a case has none of its own, without building a datafile for
+    /// it, reading its references or calling a getter. The other specs run as usual.
     func refusedExecution(_ test: [String: Any], refusal: [[String: Any]]) -> TestExecutionResult {
         let source = (test["_test"] as? [String: Any])?["source"] as? String ?? test["key"] as? String ?? ""
         let assertions = (test["assertions"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 } ?? [[:]]
-        let errors: [[String: Any]] = refusal.map { entry in
-            let path = (entry["path"] as? [Any] ?? []).map { "\($0)" }.joined(separator: ".")
-            let message = "\(source)\(path.isEmpty ? "" : ", \(path)"): \(entry["message"] as? String ?? "")"
-            return ["message": message, "type": "spec", "path": entry["path"] ?? [Any](), "expected": NSNull(), "actual": NSNull(),
-                    "details": ["code": "invalid_test_spec"]]
-        }
-        let reports = assertions.map { assertion in
-            AssertionReport(description: assertion["description"] as? String ?? "assertion", passed: false,
-                            messages: errors.compactMap { $0["message"] as? String }.map { "=> \($0)" }, errors: errors)
+        let reports = assertions.map { assertion -> AssertionReport in
+            let own = (assertion["_case"] as? [String: Any])?["refusal"] as? [[String: Any]]
+            let errors: [[String: Any]] = (own ?? refusal).map { entry in
+                let path = (entry["path"] as? [Any] ?? []).map { "\($0)" }.joined(separator: ".")
+                let message = "\(source)\(path.isEmpty ? "" : ", \(path)"): \(entry["message"] as? String ?? "")"
+                return ["message": message, "type": "spec", "path": entry["path"] ?? [Any](), "expected": NSNull(), "actual": NSNull(),
+                        "details": ["code": "invalid_test_spec"]]
+            }
+            return AssertionReport(description: assertion["description"] as? String ?? "assertion", passed: false,
+                                   messages: errors.compactMap { $0["message"] as? String }.map { "=> \($0)" }, errors: errors)
         }
         return TestExecutionResult(ok: false, passed: 0, failed: assertions.count, assertions: assertions, reports: reports)
     }

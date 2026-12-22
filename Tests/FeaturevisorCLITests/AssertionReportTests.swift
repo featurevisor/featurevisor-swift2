@@ -78,7 +78,10 @@ final class RefusedSpecTests: XCTestCase {
         let command = TestCommand()
         let test: [String: Any] = [
             "segment": "paid",
-            "assertions": [["description": "The ${{ row.plan }} plan"], ["description": "Another"]],
+            "assertions": [
+                ["description": "The ${{ row.plan }} plan", "_case": ["refusal": [["path": ["assertions", 0, "description"], "message": "Unknown matrix value \"row.plan\""]]]],
+                ["description": "Another"],
+            ],
             "_test": [
                 "source": "tests/segments/paidMatrix.spec.yml",
                 "refusal": [
@@ -92,12 +95,14 @@ final class RefusedSpecTests: XCTestCase {
         XCTAssertFalse(result.ok)
         XCTAssertEqual(result.failed, 2)
         XCTAssertEqual(result.passed, 0)
-        for report in result.reports {
-            XCTAssertEqual(report.errors.compactMap { $0["message"] as? String }, [
-                "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
-                "tests/segments/paidMatrix.spec.yml: Nothing to check",
-            ])
-        }
+        // A case with refusals of its own gets those, and one without gets the spec's.
+        XCTAssertEqual(result.reports[0].errors.compactMap { $0["message"] as? String }, [
+            "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
+        ])
+        XCTAssertEqual(result.reports[1].errors.compactMap { $0["message"] as? String }, [
+            "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
+            "tests/segments/paidMatrix.spec.yml: Nothing to check",
+        ])
         XCTAssertNil(command.refusalOf(["segment": "paid", "_test": ["source": "x"]]))
     }
 }
