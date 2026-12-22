@@ -830,10 +830,12 @@ public final class SchemaHandle: @unchecked Sendable {
     // MARK: Fields
 
     /// The handle for one key of an object, whatever it holds, such as `a.b` or `2024`, which a path would read otherwise.
-    public func fieldNamed(_ key: String) -> SchemaHandle { child(key) }
+    /// For the CLI beside this library, and no public API.
+    package func fieldNamed(_ key: String) -> SchemaHandle { child(key) }
 
     /// A key as a path writes it: as it is where a path reads it so, and quoted in brackets where not.
-    public static func path(forKey key: String) -> String { Paths.joinKey("", key) }
+    /// For the CLI beside this library, and no public API.
+    package static func path(forKey key: String) -> String { Paths.joinKey("", key) }
 
     /// The handle for a row of a list by its index, such as `field(1)`.
     public func field(_ index: Int) -> SchemaHandle {

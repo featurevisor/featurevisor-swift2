@@ -434,6 +434,13 @@ enum Views {
     /// A field path joined as `readsOf` writes them: dots between keys.
     private static func join(_ at: String, _ path: String) -> String { at.isEmpty ? path : "\(at).\(path)" }
 
+    /// A dot path, as conditions and entries write the fields they read, from a node's path, written as `field`
+    /// takes paths, a key quoted where a path would read it otherwise.
+    private static func joinDots(_ at: String, _ path: String) -> String {
+        if path.isEmpty { return at }
+        return path.split(separator: ".", omittingEmptySubsequences: false).reduce(at) { joinKey($0, String($1)) }
+    }
+
     /// A key after a path, quoted where a path would read it otherwise.
     private static func joinKey(_ at: String, _ key: String) -> String { Paths.joinKey(at, key) }
 
@@ -461,7 +468,7 @@ enum Views {
             written.before = Engine.followNode(written.before, resolve).map { .object($0) }
             if path[index] == .string("properties"), case .string(let name)? = next {
                 written.owner = written.at
-                written.at = placed(written.at, name)
+                written.at = joinKey(written.at, name)
                 written.before = JSON.object(JSON.object(written.before)?["properties"])?[name]
                 index += 2
             } else if path[index] == .string("items") {
@@ -517,10 +524,10 @@ enum Views {
             guard depth < Engine.maxValueDepth, let current = JSON.object(node) else { return }
             // A lookup's key is a field beside this one, which nothing names from the field itself.
             if let owner {
-                for keyword in Keywords.names(current) { Keywords.inputs(current[keyword]) { add(join(owner, $0)) } }
+                for keyword in Keywords.names(current) { Keywords.inputs(current[keyword]) { add(joinDots(owner, $0)) } }
             }
             for list in ["mutations", "issues"] {
-                for entry in JSON.array(current[list]) ?? [] { inputs(JSON.object(entry)?["conditions"]) { add(join(at, $0)) } }
+                for entry in JSON.array(current[list]) ?? [] { inputs(JSON.object(entry)?["conditions"]) { add(joinDots(at, $0)) } }
             }
             // What a mutation writes reads once it matches, as what the node holds does.
             for write in writesOf(current, resolve) {
@@ -580,7 +587,7 @@ enum Views {
                     }
                 }
             }
-            return names.map { placed(written.at, $0) }
+            return names.map { joinKey(written.at, $0) }
         }
         return written.at.isEmpty ? [] : [written.at]
     }
@@ -603,7 +610,7 @@ enum Views {
         func visit(_ node: AnyValue?, _ at: String, _ seen: [String], _ owner: String?, _ depth: Int) {
             guard depth < Engine.maxValueDepth, let current = JSON.object(node) else { return }
             if let owner {
-                for keyword in Keywords.names(current) { Keywords.inputs(current[keyword]) { add(join(owner, $0), at) } }
+                for keyword in Keywords.names(current) { Keywords.inputs(current[keyword]) { add(joinDots(owner, $0), at) } }
             }
             let writes = writesOf(current, resolve)
             let listed: (String, String) -> [AnyValue?] = { field, keyword in
@@ -615,8 +622,8 @@ enum Views {
                 let excludes = write.written.rest.isEmpty || JSON.object(write.written.part)?["excluded"] != nil
                 inputs(write.mutation["conditions"]) { path in
                     for field in fields {
-                        add(join(at, path), placed(at, field))
-                        if excludes { hides.append((join(at, path), placed(at, field))) }
+                        add(joinDots(at, path), placed(at, field))
+                        if excludes { hides.append((joinDots(at, path), placed(at, field))) }
                     }
                 }
                 // What it writes reads once the mutation matches, as what the node holds does.
@@ -624,11 +631,11 @@ enum Views {
             }
             for item in JSON.array(current["issues"]) ?? [] {
                 guard let entry = JSON.object(item) else { continue }
-                let target = JSON.string(entry["path"]).map { join(at, $0) } ?? at
+                let target = JSON.string(entry["path"]).map { joinDots(at, $0) } ?? at
                 var reads: [String] = []
-                inputs(entry["conditions"]) { reads.append(join(at, $0)) }
+                inputs(entry["conditions"]) { reads.append(joinDots(at, $0)) }
                 for name in JSON.sorted((JSON.object(entry["params"]) ?? [:]).keys) {
-                    Keywords.inputs(JSON.object(entry["params"])?[name]) { reads.append(join(at, $0)) }
+                    Keywords.inputs(JSON.object(entry["params"])?[name]) { reads.append(joinDots(at, $0)) }
                 }
                 entries.append((reads, target))
             }

@@ -314,10 +314,9 @@ enum FormData {
                 at = at?.keys?[key]
                 return step
             case .index(let index):
-                let order = at?.order
-                let position = order?.firstIndex(of: index)
+                let position = at?.order?.firstIndex(of: index)
                 at = at?.at[index]
-                guard let position else { return order == nil ? step : .items }
+                guard let position else { return .items }
                 return position == index ? step : .index(position)
             default:
                 at = nil
