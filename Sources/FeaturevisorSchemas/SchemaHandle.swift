@@ -494,7 +494,7 @@ public final class SchemaHandle: @unchecked Sendable {
             }
             guard let field = Store.locate(store, root.entry, steps, walk: plainWalk(run.match)) else { return nil }
             let located = Located(
-                validate: steps.isEmpty ? root.validate : Engine.compileNode(field.node, store),
+                validate: steps.isEmpty ? root.validate : store.validator(field.node),
                 node: field.node, lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: field.required,
                 dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: nil, input: nil
             )
@@ -526,7 +526,7 @@ public final class SchemaHandle: @unchecked Sendable {
         // An optional object the input does not hold, or that holds no values once read, asks for none of
         // its fields, as validating the whole input does not.
         let required = field.required && !(placed && inside.count > 1 && field.around == nil)
-        var located = Located(validate: Engine.compileNode(field.node, store), node: field.node,
+        var located = Located(validate: store.validator(field.node), node: field.node,
                               lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: required,
                               dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read,
                               input: inRootView ? values : read)
@@ -534,7 +534,7 @@ public final class SchemaHandle: @unchecked Sendable {
         if holdsEntries {
             typealias Start = (validate: Validator, mpath: [String], scopes: [Messages.Scope])
             let start: Start? = view.from == 0 ? (root.validate, [], [])
-                : Store.locate(store, root.entry, Array(steps[..<view.from])).map { (Engine.compileNode($0.node, store), $0.mpath, $0.scopes) }
+                : Store.locate(store, root.entry, Array(steps[..<view.from])).map { (store.validator($0.node), $0.mpath, $0.scopes) }
             if let start {
                 let path = inside.map { step -> PathKey in
                     if case .index(let index) = step { return .index(index) }

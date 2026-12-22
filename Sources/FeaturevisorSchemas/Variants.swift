@@ -43,9 +43,120 @@ struct Variants {
         return nil
     }
 
-    /// The variants a node has, or nil for one that has none. A branch that is the node itself would be
-    /// a variant of itself without end, which lint refuses.
+    /// What is kept of one node with a `oneOf`: its variants, and each one settled. It holds the node, so
+    /// no other can take its storage, and with it its place, while this is kept.
+    final class Kept: @unchecked Sendable {
+        let node: Node
+        let found: Variants?
+        private let lock = NSLock()
+        private var settled: [Int: Node] = [:]
+
+        fileprivate init(_ node: Node, _ found: Variants?) {
+            self.node = node
+            self.found = found
+        }
+
+        /// The node with the branch at an index, or with none for -1, as one object, made once, so
+        /// what is kept of it, such as its own variants, is found again.
+        func settled(_ index: Int, _ resolve: Resolver) -> Node {
+            let made = lock.locked({ settled[index] }) ?? {
+                let made = found!.settle(node, index, resolve)
+                return lock.locked {
+                    if let first = settled[index] { return first }
+                    settled[index] = made
+                    return made
+                }
+            }()
+            // Marked each time it is handed out, since what is marked is only kept so long.
+            if index == -1 { _ = Variants.unchosen.value(made) { true } }
+            return made
+        }
+    }
+
+    /// What is made of the nodes of one datafile: their variants, the node each use with overrides leads
+    /// to, and the validators of the nodes fields are at. It rests on the schemas the nodes lead to, such
+    /// as a branch's fields, the constant that tells branches apart or their annotations, so the whole of
+    /// it goes when another datafile is set, and it never holds more than a fixed number of nodes of each,
+    /// since a node can be made again for each value, such as one whose keywords read it.
+    final class Cache: @unchecked Sendable {
+        private static let capacity = 1024
+
+        /// Each entry holds its node, so no other can take its storage while it is kept.
+        private typealias Made<T> = [Int: (node: Node, made: T)]
+
+        private let lock = NSLock()
+        private var datafile = Int.min
+        private var variants: Made<Kept> = [:]
+        private var uses: Made<Node> = [:]
+        private var validators: Made<Validator> = [:]
+
+        /// `datafile` is the SDK's count of datafiles, read before anything is made from their schemas, so
+        /// what is kept is never taken for newer than it is.
+        func kept(_ node: Node, _ datafile: Int, _ resolve: Resolver) -> Kept {
+            once(\.variants, node, datafile) { Kept(node, Variants.found(node, resolve)) }!
+        }
+
+        /// The node a reference with `overrides` leads to, as one object, so what is kept of it, its
+        /// mutations' rules among them, is found again.
+        func use(_ reference: Node, _ datafile: Int, _ make: () -> Node?) -> Node? {
+            once(\.uses, reference, datafile, make)
+        }
+
+        func validator(_ node: Node, _ datafile: Int, _ make: () -> Validator) -> Validator {
+            once(\.validators, node, datafile, make)!
+        }
+
+        private func once<T>(_ kind: ReferenceWritableKeyPath<Cache, Made<T>>, _ node: Node, _ datafile: Int, _ make: () -> T?) -> T? {
+            let at = JSON.storageNumber(node)
+            let known: (node: Node, made: T)? = lock.locked {
+                move(to: datafile)
+                return datafile == self.datafile ? self[keyPath: kind][at] : nil
+            }
+            if let known, JSON.sameStorage(known.node, node) { return known.made }
+            guard let made = make() else { return nil }
+            return lock.locked {
+                guard datafile == self.datafile else { return made }
+                if let first = self[keyPath: kind][at], JSON.sameStorage(first.node, node) { return first.made }
+                if self[keyPath: kind].count >= Self.capacity { self[keyPath: kind] = [:] }
+                self[keyPath: kind][at] = (node, made)
+                return made
+            }
+        }
+
+        /// Lets go of what was made of the datafiles before this one, and keeps nothing more of them, so a
+        /// walk still under way on one of them does not put it back.
+        func moved(to datafile: Int) { lock.locked { move(to: datafile) } }
+
+        private func move(to datafile: Int) {
+            guard datafile > self.datafile else { return }
+            self.datafile = datafile
+            empty()
+        }
+
+        /// Replaced rather than emptied in place, since a walk under way still holds what it found.
+        private func empty() {
+            variants = [:]
+            uses = [:]
+            validators = [:]
+        }
+
+        func drop() { lock.locked { empty() } }
+    }
+
+    /// The variants a node has, or nil for one that has none, found once for each node of a datafile.
     static func of(_ node: Node, _ resolve: Resolver) -> Variants? {
+        node["oneOf"] == nil ? nil : resolve.variants(node).found
+    }
+
+    /// A node that has variants, with what is kept of it, or nil for one that has none.
+    private static func kept(_ node: Node, _ resolve: Resolver) -> (Kept, Variants)? {
+        guard node["oneOf"] != nil else { return nil }
+        let kept = resolve.variants(node)
+        return kept.found.map { (kept, $0) }
+    }
+
+    /// A branch that is the node itself would be a variant of itself without end, which lint refuses.
+    private static func found(_ node: Node, _ resolve: Resolver) -> Variants? {
         guard let branches = JSON.array(node["oneOf"]) else { return nil }
         let nodes = branches.map { Engine.followNode($0, resolve) }
         if nodes.contains(where: { $0 == node }) { return nil }
@@ -117,7 +228,6 @@ struct Variants {
                 return .object(mutation)
             })
         }
-        if index == -1 { _ = Variants.unchosen.value(settled) { true } }
         return settled
     }
 
@@ -148,16 +258,16 @@ struct Variants {
     /// A node with variants as one object for a value: its shared fields with those of the variant the
     /// value says it is, and with none of any variant before it says. Nil for a node without variants.
     static func variantFor(_ node: Node, _ value: AnyValue?, _ resolve: Resolver) -> Node? {
-        guard let found = of(node, resolve) else { return nil }
-        return found.settle(node, found.chosen(value), resolve)
+        guard let (kept, found) = kept(node, resolve) else { return nil }
+        return kept.settled(found.chosen(value), resolve)
     }
 
     /// The first variant that has a field, for a path in a schema that no value has chosen a variant of.
     static func variantWith(_ node: Node, _ key: String, _ resolve: Resolver) -> Node? {
-        guard let found = of(node, resolve) else { return nil }
+        guard let (kept, found) = kept(node, resolve) else { return nil }
         let shared = key == found.key || fields(node)[key] != nil
         let index = shared ? -1 : found.branches.firstIndex { fields($0.node)[key] != nil } ?? -1
-        return found.settle(node, index, resolve)
+        return kept.settled(index, resolve)
     }
 
     /// Whether a field belongs to one of a node's variants, rather than to them all.
@@ -168,8 +278,8 @@ struct Variants {
 
     /// The fields a value holds that belong only to variants it is not, such as a card's on a bank transfer.
     static func strayFields(_ node: Node, _ value: AnyValue, _ resolve: Resolver) -> [String] {
-        guard let found = of(node, resolve), case .object(let object) = value else { return [] }
-        let own = fields(found.settle(node, found.chosen(value), resolve))
-        return JSON.sorted(object.keys).filter { key in own[key] == nil && found.branches.contains { fields($0.node)[key] != nil } }
+        guard let (kept, found) = kept(node, resolve), case .object(let object) = value else { return [] }
+        let own = fields(kept.settled(found.chosen(value), resolve))
+        return JSON.sorted(object.keys.filter { key in own[key] == nil && found.branches.contains { fields($0.node)[key] != nil } })
     }
 }

@@ -13,6 +13,7 @@ final class Store: Resolver, @unchecked Sendable {
     private let removeModule: FeaturevisorUnsubscribe?
     private let lock = NSLock()
     private var compiled: [String: Root] = [:]
+    private let madeNodes = Variants.Cache()
     /// What was reported for the datafile counted as `reportedFor`, dropped when another datafile is set, whatever its revision.
     private var reported = Set<String>()
     private static let maxReported = 1024
@@ -23,6 +24,20 @@ final class Store: Resolver, @unchecked Sendable {
     /// Counts the datafiles the instance accepts, for what is reported once for each.
     private var datafiles = 0
     private var datafileWatch: FeaturevisorUnsubscribe?
+
+    func variants(_ node: Node) -> Variants.Kept {
+        madeNodes.kept(node, Int(truncatingIfNeeded: api.getDatafileGeneration()), self)
+    }
+
+    func use(_ reference: Node, _ make: () -> Node?) -> Node? {
+        madeNodes.use(reference, Int(truncatingIfNeeded: api.getDatafileGeneration()), make)
+    }
+
+    /// The validator of a node a field is at, compiled once for the node while the datafile stays.
+    func validator(_ node: AnyValue) -> Validator {
+        guard case .object(let object) = node else { return Engine.compileNode(node, self) }
+        return madeNodes.validator(object, Int(truncatingIfNeeded: api.getDatafileGeneration())) { Engine.compileNode(node, self) }
+    }
 
     /// What a schema's rules say of it, worked out once per datafile and kept by what it is, then the
     /// schema's key, so nothing on the validation path makes text to look one up.
@@ -56,7 +71,12 @@ final class Store: Resolver, @unchecked Sendable {
         self.holdsName = holds
         self.removeModule = remove
         self.api = captured.api ?? FeaturevisorModuleApi(getRevision: { "unknown" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
-        datafileWatch = f.on(.datafileSet) { [weak self] _ in self?.lock.locked { self?.datafiles += 1 } }
+        datafileWatch = f.on(.datafileSet) { [weak self] _ in
+            guard let self else { return }
+            self.lock.locked { self.datafiles += 1 }
+            // What was made of the datafile before holds its schemas, so it is let go of at once.
+            self.madeNodes.moved(to: Int(truncatingIfNeeded: self.api.getDatafileGeneration()))
+        }
     }
 
     /// The SDK's count of changes to the datafile, the context, sticky values and modules, which a view's
@@ -139,6 +159,7 @@ final class Store: Resolver, @unchecked Sendable {
             compiled.removeAll()
             facts = (0, [:])
             editions = (Int.min, 0, [:])
+            madeNodes.drop()
             defer { closed = true }
             return (stops, !closed)
         }

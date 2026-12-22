@@ -273,6 +273,10 @@ protocol Resolver: AnyObject {
     func fail(_ failure: Failure)
     /// A number that changes when any schema does, for what is worked out from the schemas a node references.
     var generation: Int { get }
+    /// What is kept of a node's variants.
+    func variants(_ node: Node) -> Variants.Kept
+    /// The node a reference with `overrides` leads to, made once by `make`.
+    func use(_ reference: Node, _ make: () -> Node?) -> Node?
 }
 
 /// Compiles schema nodes, as the datafile holds them, into validators: the port of the JavaScript package's engine.
@@ -405,10 +409,13 @@ enum Engine {
     /// the changes that mutations of the nodes around the reference make, so the use has the last word,
     /// and every other use stays as it is.
     static func referenceOf(_ node: Node, _ resolve: Resolver) -> Node? {
-        guard let name = JSON.string(node["schema"]), var target = resolve.node(name) else { return nil }
-        guard case .array(let changes)? = node[overrides] else { return target }
-        target["mutations"] = .array((JSON.array(target["mutations"]) ?? []) + changes)
-        return target
+        guard let name = JSON.string(node["schema"]) else { return nil }
+        guard case .array(let changes)? = node[overrides] else { return resolve.node(name) }
+        return resolve.use(node) {
+            guard var target = resolve.node(name) else { return nil }
+            target["mutations"] = .array((JSON.array(target["mutations"]) ?? []) + changes)
+            return target
+        }
     }
 
     /// What sits beside a reference and belongs to the use, so a path to it stays there.
@@ -577,7 +584,8 @@ enum Engine {
     private final class OneOfKnown: @unchecked Sendable {
         struct Facts {
             let generation: Int
-            let variants: Variants?
+            /// The node's variants as the store keeps them, which `settled` validators are compiled from.
+            let variants: Variants.Kept?
             let select: [String: Int]?
         }
 
@@ -585,7 +593,7 @@ enum Engine {
         private var facts: Facts?
         private var settled: [Int: Validator] = [:]
 
-        func facts(_ generation: Int, _ make: () -> (Variants?, [String: Int]?)) -> Facts {
+        func facts(_ generation: Int, _ make: () -> (Variants.Kept?, [String: Int]?)) -> Facts {
             lock.lock()
             defer { lock.unlock() }
             if let facts, facts.generation == generation { return facts }
@@ -624,11 +632,14 @@ enum Engine {
         let tried = branchNodes.map { _ in Trials.Branch() }
         let known = OneOfKnown()
         return { value, run, at in
-            let facts = known.facts(resolve.generation) { (Variants.of(node, resolve), kindSelection(branchNodes, resolve)) }
+            let facts = known.facts(resolve.generation) {
+                let kept = resolve.variants(node)
+                return (kept.found == nil ? nil : kept, kindSelection(branchNodes, resolve))
+            }
             // Objects told apart by a field: the one the value names judges it, with the shared fields.
-            if let variants = facts.variants {
+            if let kept = facts.variants, let variants = kept.found {
                 let index = variants.chosen(value)
-                let validate = known.validator(index) { compileNode(.object(variants.settle(node, index, resolve)), resolve) }
+                let validate = known.validator(index) { compileNode(.object(kept.settled(index, resolve)), resolve) }
                 validate(value, run, at)
                 return
             }

@@ -216,8 +216,7 @@ final class Reading {
     private func under(_ rules: AnyValue?, _ value: AnyValue, _ spot: Int, _ depth: Int, _ hops: Int) -> AnyValue? {
         guard let object = JSON.object(rules) else { return nil }
         if object["schema"] != nil, JSON.string(object["schema"]) != nil { return follow(object, value, spot, depth, hops) }
-        if let found = Variants.of(object, resolve) {
-            let variant = found.settle(object, found.chosen(value), resolve)
+        if let variant = Variants.variantFor(object, value, resolve) {
             // Fields of a variant the value is not are left over from another choice, as an excluded one is.
             var own = value
             let stray = keepExcluded ? [] : Variants.strayFields(object, value, resolve)
