@@ -285,15 +285,16 @@ enum FormData {
     /// under, so the next reading finds each row's value.
     struct RowPlaces {
         var keys: [String: RowPlaces]?
-        var order: [Int]?
+        /// The place of each row, by the index it was posted under.
+        var place: [Int: Int]?
         var at: [Int: RowPlaces] = [:]
     }
 
     private static func placesOf(_ draft: Draft) -> RowPlaces? {
         if draft.isList {
-            var places = RowPlaces(order: [], at: [:])
+            var places = RowPlaces(place: [:], at: [:])
             for index in (draft.indexed ?? [:]).keys.sorted() {
-                places.order!.append(index)
+                places.place![index] = places.place!.count
                 if let inner = placesOf(draft.indexed![index]!) { places.at[index] = inner }
             }
             return places
@@ -314,7 +315,7 @@ enum FormData {
                 at = at?.keys?[key]
                 return step
             case .index(let index):
-                let position = at?.order?.firstIndex(of: index)
+                let position = at?.place?[index]
                 at = at?.at[index]
                 guard let position else { return .items }
                 return position == index ? step : .index(position)

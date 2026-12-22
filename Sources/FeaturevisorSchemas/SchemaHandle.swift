@@ -1037,11 +1037,15 @@ public final class SchemaHandle: @unchecked Sendable {
             length -= 1
         }
         append(around, where: outside)
+        let within: (String) -> Bool = { inner in
+            guard inner.hasPrefix(read), let next = inner.dropFirst(read.count).first else { return false }
+            return (next == "." || next == "[") && Paths.parse(inner).starts(with: canonical)
+        }
         var inner: [String] = []
-        for key in JSON.sorted(index.keys) where key.count > read.count && key.hasPrefix(read) && (key.dropFirst(read.count).first == "." || key.dropFirst(read.count).first == "[") && Paths.parse(key).starts(with: canonical) {
+        for key in JSON.sorted(index.keys) where within(key) {
             inner += (index[key] ?? []).map { Views.placeIndexes($0, key, indexes) }
         }
-        for check in checks where check.read.count > read.count && check.read.hasPrefix(read) && (check.read.dropFirst(read.count).first == "." || check.read.dropFirst(read.count).first == "[") && Paths.parse(check.read).starts(with: canonical) && (check.target != check.read || check.target.contains("[]")) {
+        for check in checks where within(check.read) && (check.target != check.read || check.target.contains("[]")) {
             inner.append(check.target)
         }
         append(inner, where: outside)

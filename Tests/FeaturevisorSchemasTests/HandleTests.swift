@@ -3,8 +3,9 @@ import Featurevisor
 import Foundation
 import XCTest
 
-/// The wire shape, typed parse, raw form bodies and issues of a server's own.
-final class ApiRoundTests: XCTestCase {
+/// What a handle answers that the shared fixtures cannot hold: its wire shape, typed parse, checks in
+/// code, versions, dependents and subscribers.
+final class HandleTests: XCTestCase {
     private func schemas(_ json: String) throws -> Schemas {
         let datafile = #"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":"# + json + "}"
         return Schemas(createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), logLevel: .fatal)))
