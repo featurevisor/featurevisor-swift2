@@ -13,10 +13,10 @@ final class Store: Resolver, @unchecked Sendable {
     private let removeModule: FeaturevisorUnsubscribe?
     private let lock = NSLock()
     private var compiled: [String: Root] = [:]
-    /// What was reported for the datafile of `revision`, dropped when the revision changes.
+    /// What was reported for the datafile counted as `reportedFor`, dropped when another datafile is set, whatever its revision.
     private var reported = Set<String>()
     private static let maxReported = 1024
-    private var revision: String?
+    private var reportedFor: Int?
     private var closed = false
     /// Subscriptions to datafile changes, kept here so a handle's `subscribe` outlives the `Schemas` that made it.
     private var listeners: [UUID: FeaturevisorUnsubscribe] = [:]
@@ -243,7 +243,7 @@ final class Store: Resolver, @unchecked Sendable {
         }
         var valid: Node = ["valid": .bool(true), "issues": .array([])]
         if let hash = JSON.string(node["hash"]) { valid["hash"] = .string(hash) }
-        let generation = self.generation
+        let generation = current
         let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid),
                         readsInput: Reading.readsInput(entry, self), reads: Engine.mayRead(entry) || !(JSON.array(node["issues"]) ?? []).isEmpty,
                         generation: generation)
@@ -312,10 +312,10 @@ final class Store: Resolver, @unchecked Sendable {
     /// Reports a diagnostic once per `id` for the datafile it concerns: what was reported is
     /// forgotten when the revision changes, since a new datafile may fail again, or no longer.
     private func once(_ id: String, _ diagnostic: @autoclosure () -> FeaturevisorDiagnostic) {
-        let current = api.getRevision()
+        let current = generation
         let first = lock.locked { () -> Bool in
-            if current != revision {
-                revision = current
+            if current != reportedFor {
+                reportedFor = current
                 reported.removeAll()
             }
             // A key a request names can be anything, so what is remembered is bounded, and told again past it.

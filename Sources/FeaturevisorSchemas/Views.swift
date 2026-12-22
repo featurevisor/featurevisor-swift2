@@ -228,7 +228,7 @@ enum Views {
     }
 
     /// How far past the end of a list a value is placed, filling the gap with `null`.
-    private static let maxPadding = 10_000
+    private static let maxPadding = 1_024
 
     /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and `*` name no one place.
     static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue?) -> AnyValue? {

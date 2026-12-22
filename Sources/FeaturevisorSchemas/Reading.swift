@@ -41,9 +41,9 @@ final class Reading {
     private var spots: [Step: Int] = [:]
     /// By where a value sits and the schema reference it was read through, so a value that nests through
     /// references is read once for each schema it meets, however many rounds the nodes around it take.
-    private var known: [Known: AnyValue?] = [:]
+    private var known: [Known: (node: Node, read: AnyValue?)] = [:]
     /// By where a value sits and the `oneOf` that judged it, the branch that took it and how it read it.
-    private var taken: [Known: (branch: AnyValue, read: AnyValue?)] = [:]
+    private var taken: [Known: (node: Node, branch: AnyValue, read: AnyValue?)] = [:]
     /// Whether any `oneOf` took a value as a branch read it otherwise than as given.
     private var differs = false
     private var settling = false
@@ -87,6 +87,10 @@ final class Reading {
             readsDifferently(each) || Variants.of(each, resolve) != nil
                 || Views.writesOf(each, resolve).contains { holds($0.written.part) }
         }
+    }
+
+    private static func same(_ first: Node, _ second: Node) -> Bool {
+        JSON.sameStorage(first, second) || JSON.same(.object(first), .object(second))
     }
 
     // MARK: Spots
@@ -159,9 +163,10 @@ final class Reading {
         guard let target = Engine.referenceOf(reference, resolve), depth < Engine.maxReferenceDepth else { return nil }
         guard Reading.isContainer(value) else { return read(.object(target), value, spot: spot, depth: depth + 1, hops: hops + 1) }
         let key = Known(spot: spot, reference: JSON.fingerprint(reference))
-        if let hit = known[key] { return hit }
+        // A hit is the same node, not only one with the same fingerprint.
+        if let hit = known[key], Self.same(hit.node, reference) { return hit.read }
         let found = read(.object(target), value, spot: spot, depth: depth + 1, hops: hops + 1)
-        known[key] = .some(found)
+        known[key] = (reference, found)
         return found
     }
 
@@ -199,7 +204,7 @@ final class Reading {
         }
         if JSON.array(object["oneOf"]) != nil {
             if let branch = Engine.soleBranch(object, value, resolve) { return read(branch, value, spot: spot, depth: depth, hops: hops + 1) }
-            guard settling, let took = taken[Known(spot: spot, reference: JSON.fingerprint(object))] else { return nil }
+            guard settling, let took = taken[Known(spot: spot, reference: JSON.fingerprint(object))], Self.same(took.node, object) else { return nil }
             let again = took.read ?? value
             return read(took.branch, again, spot: spot, depth: depth, hops: hops + 1) ?? took.read
         }
@@ -250,7 +255,7 @@ final class Reading {
     /// Notes the branch that took a value under a `oneOf` its kind could not choose from, and the value
     /// as that branch read it, where the value sits at `path`.
     func took(_ node: Node, _ value: AnyValue, at path: [PathKey], branch: AnyValue, read: AnyValue?) {
-        taken[Known(spot: spot(of: path), reference: JSON.fingerprint(node))] = (branch, read)
+        taken[Known(spot: spot(of: path), reference: JSON.fingerprint(node))] = (node, branch, read)
         differs = differs || read != nil
     }
 

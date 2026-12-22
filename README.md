@@ -766,7 +766,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                                      |
 | `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                                       |
 
-`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. Given `nil`, as a form's field validator gives an empty field, a field's handle reads the field as absent. It passes unless the object around the field requires it, and then reports `required`. JSON `null` is a value, which a field that takes it accepts. `field` goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart), and stops at any other `oneOf`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. Validating `nil` on a field's handle, such as `signUp.field("email").validate(nil as AnyValue?)`, reads the field as absent. It passes unless the object around the field requires it, and then reports `required`. JSON `null` is a value, which a field that takes it accepts. `field` goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart), and stops at any other `oneOf`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
 
 ### Read constraints and choices
 
@@ -1036,9 +1036,21 @@ A `Codable` struct is validated as the JSON it encodes to, so a `nil` optional i
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, with `schema_reference_depth`. The 128th level passes and the 129th fails closed. Each of these diagnostics, and `schema_not_found`, is reported once per datafile revision, and again after a new datafile.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do.
 
-A `type` the package does not know fails every value with a `type` issue. Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so an `AnyValue` object cannot hold two field names that differ only so, and one that holds `e\u{301}` fails a schema that lists `\u{E9}` with `required` and `additionalProperties`, as JavaScript does. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
+#### Schemas that cannot be applied
+
+These fail the value closed, each with one diagnostic, reported once per datafile and again after a new datafile, whatever its revision:
+
+- A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with `schema_pattern_unsupported`.
+- A mutation whose operations cannot be applied fails the value with `refineError` and `schema_mutation_error`.
+- A value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, fails with `schema_reference_depth`. The 128th level passes and the 129th fails closed.
+- A schema the datafile lacks reports `schema_not_found`.
+- A `type` the package does not know fails every value with a `type` issue.
+
+#### Strings and keys
+
+Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so an `AnyValue` object cannot hold two field names that differ only so, and one that holds `e\u{301}` fails a schema that lists `\u{E9}` with `required` and `additionalProperties`, as JavaScript does. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
 
 ## Close
 

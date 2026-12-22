@@ -113,11 +113,12 @@ enum JSON {
         var hasher = Hasher()
         if depth > maxTextDepth { return 0 }
         switch value {
-        case .null: hasher.combine(0)
-        case .bool(let bool): hasher.combine(bool)
-        case .int(let int): hasher.combine(Double(int))
-        case .double(let double): hasher.combine(double)
-        case .string(let text): hasher.combine(text.unicodeScalars.map(\.value))
+        // Each kind has its own tag, so `null`, `false`, `0` and `""` never share one.
+        case .null: hasher.combine(10)
+        case .bool(let bool): hasher.combine(11); hasher.combine(bool)
+        case .int(let int): hasher.combine(12); hasher.combine(Double(int))
+        case .double(let double): hasher.combine(12); hasher.combine(double)
+        case .string(let text): hasher.combine(13); hasher.combine(text.unicodeScalars.map(\.value))
         case .array(let items):
             hasher.combine(1)
             for item in items { hasher.combine(fingerprint(item, depth: depth + 1)) }

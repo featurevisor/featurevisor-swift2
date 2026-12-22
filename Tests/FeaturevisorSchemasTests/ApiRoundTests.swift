@@ -1,5 +1,5 @@
 import Featurevisor
-import FeaturevisorSchemas
+@testable import FeaturevisorSchemas
 import Foundation
 import XCTest
 
@@ -141,5 +141,35 @@ final class ApiRoundTests: XCTestCase {
         XCTAssertEqual(result.issues.map(\.message), ["short"])
         XCTAssertEqual(seen.value, ["nlpro"])
         XCTAssertTrue(s.isValid("a", AnyValue.string("abc")))
+    }
+
+    func testADatafileWithTheSameRevisionIsNotServedStaleToAHeldView() throws {
+        func datafile(_ country: String) -> String {
+            #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":""# + country + #""}]}},"schemas":{"signUp":{"hash":"s","type":"object","properties":{"taxId":{"type":"string"}},"mutations":[{"key":"dutch","conditions":["dutch"],"operations":[{"op":"append","path":["required"],"value":"taxId"}]}]}}}"#
+        }
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile("nl")), context: ["country": .string("nl")], logLevel: .fatal))
+        let s = Schemas(f)
+        let view = s.get("signUp").withInput(AnyValue.object([:]))
+        XCTAssertTrue(view.field("taxId").constraints.required)
+        XCTAssertTrue(f.setDatafile(try DatafileContent.fromJSON(datafile("de"))))
+        XCTAssertFalse(s.get("signUp").withInput(AnyValue.object([:])).field("taxId").constraints.required)
+        XCTAssertFalse(view.field("taxId").constraints.required)
+        XCTAssertTrue(s.validate("signUp", AnyValue.object([:])).isValid)
+    }
+
+    func testAFieldFarPastTheEndOfAListIsValidatedOnItsOwn() throws {
+        let s = try schemas(#"{"rows":{"hash":"r","type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":2}}}}}}}"#)
+        let view = s.get("rows").withInput(AnyValue.object(["items": .array([])]))
+        let start = Date()
+        let result = view.field("items.4000000000.name").validate(AnyValue.string("x"))
+        XCTAssertEqual(result.issues.map(\.code), [.minLength])
+        _ = view.field("items.4000000000.name").constraints
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+
+    func testNullAndZeroDoNotShareAFingerprint() {
+        XCTAssertNotEqual(JSON.fingerprint(.object(["const": .null])), JSON.fingerprint(.object(["const": .int(0)])))
+        XCTAssertNotEqual(JSON.fingerprint(.array([.null])), JSON.fingerprint(.array([.int(0)])))
+        XCTAssertNotEqual(JSON.fingerprint(.bool(false)), JSON.fingerprint(.int(0)))
     }
 }

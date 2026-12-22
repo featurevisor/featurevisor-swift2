@@ -39,7 +39,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let context: Context?
         let from: Int
         private let lock = NSLock()
-        private var shared: (version: AnyValue?, revision: String, context: Int, read: AnyValue??)?
+        private var shared: (version: AnyValue?, generation: Int, context: Int, read: AnyValue??)?
 
         init(values: AnyValue?, context: Context?, from: Int) {
             self.values = values
@@ -48,14 +48,14 @@ public final class SchemaHandle: @unchecked Sendable {
         }
 
         /// The values as the rules read them, read once for every handle of the view, until the datafile or the context changes.
-        func read(_ version: AnyValue?, _ revision: String, _ context: Int, _ make: () -> AnyValue?) -> AnyValue? {
+        func read(_ version: AnyValue?, _ generation: Int, _ context: Int, _ make: () -> AnyValue?) -> AnyValue? {
             let known = lock.locked { () -> AnyValue?? in
-                guard let shared, shared.version == version, shared.revision == revision, shared.context == context else { return nil }
+                guard let shared, shared.version == version, shared.generation == generation, shared.context == context else { return nil }
                 return shared.read
             }
             if let known { return known }
             let made = make()
-            lock.locked { shared = (version, revision, context, .some(made)) }
+            lock.locked { shared = (version, generation, context, .some(made)) }
             return made
         }
     }
@@ -116,7 +116,7 @@ public final class SchemaHandle: @unchecked Sendable {
     private let view: View?
     private let lock = NSLock()
     private var handles: [String: SchemaHandle] = [:]
-    private var memo: (version: AnyValue?, revision: String, context: Int?, described: Described??, made: [String: Any])?
+    private var memo: (version: AnyValue?, generation: Int, context: Int?, described: Described??, made: [String: Any])?
     private var compiled: (version: AnyValue?, generation: Int, located: Located)?
 
     init(store: Store, instanceOptions: SchemasOptions, key: String, options: HandleOptions?,
@@ -356,7 +356,7 @@ public final class SchemaHandle: @unchecked Sendable {
         guard store.readsInput(key) else { return view.values }
         let make = { [self] in readView(root, view.values, Reading(adjust, store)) }
         if own { return make() }
-        return view.read(store.stamp(key), store.api.getRevision(), store.contextVersion(), make)
+        return view.read(store.stamp(key), store.generation, store.contextVersion(), make)
     }
 
     /// How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
@@ -710,11 +710,12 @@ public final class SchemaHandle: @unchecked Sendable {
     private func derive<T>(_ kind: String, otherwise: T, describes: Bool = true, _ make: (Described?) -> T) -> T {
         guard store.entry(key) != nil else { return otherwise }
         let version = store.stamp(key)
-        let revision = store.api.getRevision()
+        // A datafile with the same revision still counts, so what is kept follows the store's own counter.
+        let generation = store.generation
         let reads = store.readsValues(key)
         let context = view != nil || reads ? store.contextVersion() : nil
         let known = lock.locked { () -> (stored: Any?, described: Described??) in
-            guard let memo, memo.version == version, memo.revision == revision, memo.context == context else { return (nil, nil) }
+            guard let memo, memo.version == version, memo.generation == generation, memo.context == context else { return (nil, nil) }
             return (memo.made[kind], memo.described)
         }
         // Read the stored value first: a missing key cast to an optional type would succeed as nil.
@@ -725,8 +726,8 @@ public final class SchemaHandle: @unchecked Sendable {
         }
         let made = make(described)
         lock.locked {
-            if memo == nil || memo!.version != version || memo!.revision != revision || memo!.context != context {
-                memo = (version, revision, context, nil, [:])
+            if memo == nil || memo!.version != version || memo!.generation != generation || memo!.context != context {
+                memo = (version, generation, context, nil, [:])
             }
             if describes { memo!.described = .some(described) }
             memo!.made[kind] = made
