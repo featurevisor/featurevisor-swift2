@@ -647,7 +647,7 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 
 The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so.
 
-JavaScript also has `formAction`, which answers a form posted to a server action, and generated types per schema. Neither has a counterpart in this SDK. Where this SDK has a convenience JavaScript lacks, such as `CheckInfo.read(_:)`, `SchemaIssue.field` and `ValidationResult.flattened`, the section says so.
+JavaScript also has `formAction`, which answers a form posted to a server action, and generated types per schema. Neither has a counterpart in this SDK. Where this SDK has a convenience JavaScript lacks, such as `CheckInfo.read(_:)`, `SchemaIssue.field` and `SchemaResult.flattened`, the section says so.
 
 ### Create a schemas instance
 
@@ -696,20 +696,20 @@ if !result.isValid {
 }
 ```
 
-- `s.validate(key, value, context:)` returns a `ValidationResult` with its `issues`. It never coerces, fills defaults or strips keys the schema allows.
+- `s.validate(key, value, context:)` returns a `SchemaResult` with its `issues`. It never coerces, fills defaults or strips keys the schema allows.
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value` is the value as they read it, without what the schema [leaves out](#leave-out-what-does-not-apply) and with text trimmed. A value they read as it is comes back as it was given, and the one given never changes. Where there are issues, it is the one given.
 - A value is an `AnyValue`, or anything `Encodable`, such as a `Codable` struct, whose optional properties left `nil` count as absent.
 - `s.isValid(key, value)` returns a boolean, where you need no value back.
-- `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaValidationError`, for a server or a script that wants a value or a stop. To get a struct, pass the type: `try s.parse("signUp", request, as: SignUp.self)` validates, then decodes the value the rules read, never the one given, into any `Decodable`. It throws the `SchemaValidationError`, or a `DecodingError` when the value does not fit the type.
+- `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaError`, for a server or a script that wants a value or a stop. To get a struct, pass the type: `try s.parse("signUp", request, as: SignUp.self)` validates, then decodes the value the rules read, never the one given, into any `Decodable`. It throws the `SchemaError`, or a `DecodingError` when the value does not fit the type.
 - `isValid` and `parse` have `async` overloads that wait for [checks in code](#check-in-code), as the asynchronous `validate` does. The synchronous ones report a check that answers later as `refineError`.
-- A `ValidationResult` encodes as JSON the way Standard Schema writes it: `{"value": ...}` when it passes and `{"issues": [...]}` when it does not, so `JSONEncoder().encode(result)` is a response body.
+- A `SchemaResult` encodes as JSON the way Standard Schema writes it: `{"value": ...}` when it passes and `{"issues": [...]}` when it does not, so `JSONEncoder().encode(result)` is a response body.
 - `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags. `afterEvaluation` and `observeEvaluation` see it too, with reason `.package("valid")`, `.package("invalid")` or `.package("schema_not_found")`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `.error`, or `invalid` with no issues, fails it closed with one `refineError` at the root, worded through your translator like any other issue. A mutation whose condition cannot be answered, such as one reading a dependency cycle, fails the value closed. Checks in code run after the evaluation.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags. `afterEvaluation` and `observeEvaluation` see it too, with reason `.package("valid")`, `.package("invalid")` or `.package("schema_not_found")`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `.error`, or `invalid` with no issues, fails it closed with one `refineError` at the root, worded through your translate like any other issue. A mutation whose condition cannot be answered, such as one reading a dependency cycle, fails the value closed. Checks in code run after the evaluation.
 - `s.keys` lists the schemas the datafile has, in name order, and `s.has(key)` says whether it has one.
 
 A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
-A `SchemaValidationError` has the schema's key in `schema`, its `issues` and `flattened`, the issues by field, so one handler answers every bad request, as [Validate on the server](#validate-on-the-server) shows.
+A `SchemaError` has the schema's key in `schema`, its `issues` and `flattened`, the issues by field, so one handler answers every bad request, as [Validate on the server](#validate-on-the-server) shows.
 
 ### Read the issues
 
@@ -748,7 +748,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about.
 
-`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `FlattenedIssues(issues)` does the same for any list, such as the package's issues with your own:
+`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `flattenIssues(issues)` does the same for any list, such as the package's issues with your own:
 
 ```swift
 result.flattened
@@ -775,7 +775,7 @@ Give it the handle `withInput` makes for the value when mutations or a choice br
 ```swift
 let taken = SchemaIssue(path: [.key("email")], code: "taken", message: "That email is registered")
 
-let all = FlattenedIssues(orderIssues(result.issues + [taken], handle: s.get("signUp")))
+let all = flattenIssues(orderIssues(result.issues + [taken], handle: s.get("signUp")))
 ```
 
 ### Get a handle
@@ -1013,20 +1013,20 @@ For each issue, the first of these that words it wins:
 3. The application's, from `SchemasOptions`.
 4. The default, in English.
 
-A `.custom` message that returns `nil` passes to the next message. `translator` on `SchemasOptions` gets each issue, with the message chosen and the context in its `MessageInfo`, and returns what the issue says, or `nil` to keep it. Swift calls this option `translator`, where JavaScript and the other SDKs call it `translate`.
+A `.custom` message that returns `nil` passes to the next message. `translate` on `SchemasOptions` gets each issue, with the message chosen and the context in its `MessageInfo`, and returns what the issue says, or `nil` to keep it.
 
-With translations, the messages hold keys, such as `errors.required`, and `translator` turns each into text. A project writes every message as text or every one as a key, since the last step hands a key on unchanged:
+With translations, the messages hold keys, such as `errors.required`, and `translate` turns each into text. A project writes every message as text or every one as a key, since the last step hands a key on unchanged:
 
 ```swift
 let s = Schemas(f, options: SchemasOptions(
     messages: [.required: "errors.required", .pattern: "errors.pattern"],
-    translator: { issue, info in
-        translate(issue.message, issue.params, locale: info.context["locale"]?.asString())
+    translate: { issue, info in
+        t(issue.message, issue.params, locale: info.context["locale"]?.asString())
     }
 ))
 ```
 
-`translate` is your translation function. A key reaches `translator` as written, since the package fills a message's `{placeholders}` and changes nothing else. Titles and choices' titles can be keys too, which your components translate as they render them. An issue's `params["title"]` and `params["titles"]` hold them as written, so translate those keys before a message names them.
+`t` is your translation function. A key reaches `translate` as written, since the package fills a message's `{placeholders}` and changes nothing else. Titles and choices' titles can be keys too, which your components translate as they render them. An issue's `params["title"]` and `params["titles"]` hold them as written, so translate those keys before a message names them.
 
 ### Check in code
 
@@ -1127,7 +1127,7 @@ Unchecked boxes and empty required lists read this way at every depth, even insi
 do {
     let checked = try s.parse("signUp", request)
     try await accounts.create(checked)
-} catch let error as SchemaValidationError {
+} catch let error as SchemaError {
     // respond with 422 and error.flattened
 }
 ```
