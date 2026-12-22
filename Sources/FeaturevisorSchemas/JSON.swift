@@ -172,7 +172,7 @@ enum JSON {
     static func entry<Value>(_ dictionary: [String: Value], _ key: String) -> Value? {
         guard let index = dictionary.index(forKey: key) else { return nil }
         let found = dictionary[index]
-        return sameText(found.key, key) ? found.value : nil
+        return found.key.utf8.elementsEqual(key.utf8) ? found.value : nil
     }
 
     /// Strings in scalar order, the one order every place that needs a stable one uses.

@@ -577,8 +577,9 @@ enum Engine {
 
     private static func compileObject(_ node: Node, _ resolve: Resolver) -> Validator {
         let properties = JSON.object(node["properties"])
-        var compiled: [String: Validator] = [:]
-        for (key, property) in properties ?? [:] { compiled[key] = compileNode(property, resolve) }
+        // Keyed by scalars, so a key written another way is no field, with no second look at the key found.
+        var compiled: [JSON.Scalars: Validator] = [:]
+        for (key, property) in properties ?? [:] { compiled[JSON.Scalars(key)] = compileNode(property, resolve) }
         // Without `dependentRequired`, what an object requires is the same for every value.
         let required = JSON.object(node["dependentRequired"]) == nil ? requiredKeys(node, nil) : nil
         let additional = node["additionalProperties"]
@@ -600,7 +601,7 @@ enum Engine {
             // Keys in a stable order, since Swift's dictionaries have none.
             for key in JSON.sorted(object.keys) {
                 let child = object[key]!
-                if let property = JSON.entry(compiled, key) {
+                if let property = compiled[JSON.Scalars(key)] {
                     property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes), around: needsAround ? value : nil))
                 } else if additional == .bool(true) {
                     continue
