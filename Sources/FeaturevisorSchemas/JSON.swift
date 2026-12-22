@@ -30,15 +30,6 @@ enum JSON {
         }
     }
 
-    static func isFiniteNumber(_ value: AnyValue) -> Bool {
-        number(value)?.isFinite == true
-    }
-
-    static func isInteger(_ value: AnyValue) -> Bool {
-        guard let number = number(value), number.isFinite else { return false }
-        return number.rounded() == number
-    }
-
     static func isPrimitive(_ value: AnyValue) -> Bool {
         switch value {
         case .null, .string, .bool: return true

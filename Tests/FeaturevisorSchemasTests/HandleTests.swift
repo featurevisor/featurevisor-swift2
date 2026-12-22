@@ -404,4 +404,129 @@ final class HandleTests: XCTestCase {
         let handle = s.get("a", options: HandleOptions(refine: [Refinement.answering("odd") { _, _ in .fail(params: ["n": .double(.nan)]) }]))
         XCTAssertEqual(handle.validate(AnyValue.string("x")).issues.map(\.code), [.refineError])
     }
+
+    private let noted = #"{"type":"object","properties":{"text":{"type":"string"},"note":{"type":"string"}},"required":[],"mutations":[{"key":"noted","conditions":[{"input":"text","operator":"exists"}],"operations":[{"op":"set","path":["properties","note","minLength"],"value":2}]}]}"#
+
+    func testAKeyOfAnOpenObjectHasThatKeysDependentsAndAListedKeyItsOwn() throws {
+        let s = try schemas(#"{"page":{"hash":"p1","type":"object","properties":{"titles":{"type":"object","properties":{"en":{"type":"string"}},"additionalProperties":"#
+            + noted + #"},"rows":{"type":"array","items":{"type":"object","additionalProperties":"# + noted + #"}}},"required":["titles"]}}"#)
+        let handle = s.get("page")
+        XCTAssertEqual(handle.dependents("titles.*.text"), ["titles.*.note"])
+        XCTAssertEqual(handle.dependents("titles.nl.text"), ["titles.nl.note"])
+        XCTAssertEqual(handle.dependents(#"titles["nl.be"].text"#), [#"titles["nl.be"].note"#])
+        XCTAssertEqual(handle.dependents("rows.1.nl.text"), ["rows.1.nl.note"])
+        XCTAssertEqual(handle.field("titles").dependents("nl.text"), ["nl.note"])
+        // `en` is a field of its own, which none of the others' rules are about.
+        XCTAssertEqual(handle.dependents("titles.en.text"), [])
+    }
+
+    func testAFieldOfAnOptionalOpenObjectDecidesWhetherAKeyItRequiresIsAskedFor() throws {
+        let handle = try schemas(#"{"page":{"hash":"p2","type":"object","properties":{"titles":{"type":"object","properties":{"en":{"type":"string"}},"additionalProperties":{"type":"string"},"required":["nl"]}}}}"#).get("page")
+        XCTAssertTrue(handle.validate(try value("{}")).isValid)
+        XCTAssertEqual(handle.validate(try value(#"{"titles":{"en":"Home"}}"#)).issues.count, 1)
+        XCTAssertEqual(handle.dependents("titles.en"), ["titles.nl"])
+        XCTAssertEqual(handle.dependents("titles.de"), ["titles.en", "titles.nl"])
+    }
+
+    func testProgressCountsInsideTheValuesOfAnOpenObjectAfterTheFieldsItLists() throws {
+        let label = #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#
+        let s = try schemas(#"{"titles":{"hash":"t1","type":"object","properties":{"en":"# + label + #"},"additionalProperties":"# + label + #","required":["en","fr"]}}"#)
+        let progress = s.get("titles").withInput(try value(#"{"nl":{"text":"Thuis"},"de":{},"en":{},"nl.be":{}}"#)).progress
+        XCTAssertEqual(progress.required, ["fr", "en.text", "de.text", "nl.text", #"["nl.be"].text"#])
+        XCTAssertEqual(progress.missing, ["fr", "en.text", "de.text", #"["nl.be"].text"#])
+    }
+
+    func testProgressCountsInASchemaThatHoldsItselfAtEveryDepthOfTheValue() throws {
+        let s = try schemas(#"{"comment":{"hash":"c1","type":"object","properties":{"text":{"type":"string"},"replies":{"type":"array","items":{"schema":"comment"}}},"required":["text"]},"chain":{"hash":"c2","type":"object","properties":{"name":{"type":"string"},"next":{"schema":"chain"}},"required":["name","next"]}}"#)
+        let thread = try value(#"{"text":"Hello","replies":[{"replies":[{"text":"Hi","replies":[{}]}]}]}"#)
+        XCTAssertEqual(s.get("comment").withInput(thread).progress.missing, ["replies.0.text", "replies.0.replies.0.replies.0.text"])
+        // One that always requires itself has no end, so what nothing was entered for is not followed.
+        XCTAssertEqual(s.get("chain").withInput(try value(#"{"next":{"name":"b"}}"#)).progress.missing, ["name"])
+    }
+
+    func testProgressOfAThreadTooDeepForASmallStackStopsWhereValidationDoes() throws {
+        let s = try schemas(#"{"comment":{"hash":"c1","type":"object","properties":{"text":{"type":"string"},"replies":{"type":"array","items":{"schema":"comment"}}},"required":["text"]}}"#)
+        var thread = AnyValue.object([:])
+        for _ in 0..<200 { thread = .object(["replies": .array([thread])]) }
+        // Held for good, since letting a value this deep go takes more stack than the small thread has.
+        let held = Box(thread)
+        let counted = Box(0)
+        let done = DispatchSemaphore(value: 0)
+        let small = Thread {
+            counted.mutate { $0 = s.get("comment").withInput(held.value).progress.missing.count }
+            done.signal()
+        }
+        small.stackSize = 512 << 10
+        small.start()
+        done.wait()
+        // One `text` for each object within 128 steps into the value, a list and its item being one each.
+        XCTAssertEqual(counted.value, 65)
+    }
+
+    /// Rules, entries and checks name a list's item and an open object's value alike.
+    func testRulesEntriesAndChecksNameAListsItemAndAnOpenObjectsValueAlike() throws {
+        func whole(_ name: String) -> String {
+            #"{"type":"object","properties":{"by":{"type":"string"}},"issues":[{"key":"entry","conditions":[{"input":"by","operator":"equals","value":"entry"}],"message":""# + name + #", entry"}]}"#
+        }
+        let s = try schemas(#"{"form":{"hash":"f","type":"object","properties":{"rows":{"type":"array","annotations":{"title":"Rows"},"items":"#
+            + whole("{title}") + #"},"labels":{"type":"object","additionalProperties":"# + whole("{key}") + "}}}}")
+        let checks = [("row", "rows[]", "{title}, check"), ("label", "labels.*", "{key}, check")].map { key, path, message in
+            Refinement(key, path: path, message: message) { _, _ in false }
+        }
+        let handle = s.get("form", options: HandleOptions(
+            messages: ["rows[]": [.type: "{title}, rule"], "labels.*": [.type: "{key}, rule"]], refine: checks
+        ))
+        let given = try value(#"{"rows":[1,{"by":"entry"},{}],"labels":{"nl":1,"a.b":{"by":"entry"},"de":{}}}"#)
+        XCTAssertEqual(handle.validate(given).issues.map(\.message).sorted(), [
+            "Rows, check", "Rows, entry", "Rows, rule", "a.b, entry", "de, check", "nl, rule",
+        ])
+        let view = handle.withInput(given)
+        let alone = ["rows.0": "Rows, rule", "rows.1": "Rows, entry", "rows.2": "Rows, check", "labels.nl": "nl, rule", "labels.de": "de, check"]
+        let values: [String: String] = ["rows.0": "1", "rows.1": #"{"by":"entry"}"#, "rows.2": "{}", "labels.nl": "1", "labels.de": "{}"]
+        for (path, message) in alone {
+            XCTAssertEqual(view.field(path).validate(try value(values[path] ?? "")).issues.map(\.message), [message], path)
+        }
+    }
+
+    func testAGroupNobodyFilledInAsksForNoOtherAndOneThatIsAskedForDoes() throws {
+        func group(_ field: String) -> String {
+            #"{"type":"object","properties":{"\#(field)":{"type":"string"}},"required":["\#(field)"]}"#
+        }
+        let form = try schemas(#"{"f":{"hash":"f","type":"object","properties":{"code":{"type":"string","blank":"absent"},"billing":\#(group("name")),"shipping":\#(group("street")),"contact":\#(group("phone"))},"dependentRequired":{"code":["shipping"],"billing":["shipping"],"shipping":["contact"]}}}"#).get("f")
+
+        for given in [#"{"billing":{},"shipping":{},"contact":{}}"#, #"{"billing":{},"shipping":{},"contact":{},"code":" "}"#] {
+            XCTAssertEqual(try form.validate(value(given)).value, try value("{}"), given)
+        }
+        let filled = try value(#"{"billing":{"name":"Ada"},"shipping":{},"contact":{}}"#)
+        XCTAssertEqual(form.validate(filled).issues.map(\.field).sorted(), ["contact.phone", "shipping.street"])
+    }
+
+    func testAKeyAddedToAnOpenObjectIsStillThereWhenTheFormOpensAgain() throws {
+        let page = #"{"type":"object","properties":{"title":{"type":"string","blank":"absent"}}}"#
+        let form = try schemas(#"{"f":{"hash":"f","type":"object","properties":{"cover":\#(page),"pages":{"type":"object","additionalProperties":\#(page)}}}}"#).get("f")
+        let pages = #"{"en":{"title":"Hello"},"nl":{"title":""}}"#
+
+        XCTAssertEqual(form.startingValues(try value(#"{"cover":{"title":""},"pages":\#(pages)}"#)), try value(#"{"pages":\#(pages)}"#))
+        XCTAssertEqual(form.startingValues(try value(#"{"pages":{"nl":{}}}"#)), try value(#"{"pages":{"nl":{}}}"#))
+    }
+
+    func testAFieldAloneInAnOptionalObjectThatIsEmptyOrAbsentIsNotRequired() throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"object","properties":{"at":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}}"#)
+        for input in ["{}", #"{"at":{}}"#] {
+            let field = s.get("a").withInput(try value(input)).field("at.city")
+            XCTAssertTrue(field.validate(nil as AnyValue?).isValid, input)
+        }
+    }
+
+    func testARequiredKeyOfAnOpenObjectHoldingAnEmptyObjectIsNotMissing() throws {
+        let s = try schemas(#"{"c":{"hash":"c","type":"object","properties":{"o":{"type":"object","additionalProperties":{"type":"object"},"required":["nl"]}}}}"#)
+        XCTAssertEqual(s.get("c").withInput(try value(#"{"o":{"nl":{}}}"#)).progress.missing, [])
+    }
+
+    func testAFieldsHandleFollowsTheContextEachValidationIsGiven() throws {
+        let field = try schemas(#"{"f":{"hash":"c","type":"object","properties":{"a":{"type":"string"}},"mutations":[{"key":"short","conditions":[{"attribute":"plan","operator":"equals","value":"free"}],"operations":[{"op":"set","path":["properties","a","maxLength"],"value":2}]}]}}"#).get("f").field("a")
+        for (plan, valid) in [("paid", true), ("free", false), ("paid", true)] {
+            XCTAssertEqual(field.validate(AnyValue.string("abc"), context: ["plan": .string(plan)]).isValid, valid, plan)
+        }
+    }
 }

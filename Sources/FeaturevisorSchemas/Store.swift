@@ -596,6 +596,16 @@ final class Store: Resolver, @unchecked Sendable {
                         around: around, excluded: excluded, readOnly: readOnly, open: open)
     }
 
+    /// A path's steps with `*` for each key an open object does not list, as the paths of what rules
+    /// read name one. A path the schema does not describe is as it was.
+    static func withOpenKeys(_ steps: [Paths.Step], _ root: AnyValue, _ resolve: Resolver) -> [Paths.Step] {
+        guard let found = locate(resolve, root, steps), found.mpath.contains("*") else { return steps }
+        return zip(steps, found.mpath).map { step, name in
+            if name == "*", case .key(let key) = step, key != "*" { return .values }
+            return step
+        }
+    }
+
     private static func referenceOrNil(_ map: Node, _ resolve: Resolver) -> AnyValue? {
         Engine.referenceOf(map, resolve).map { .object($0) }
     }

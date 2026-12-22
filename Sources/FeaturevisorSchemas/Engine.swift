@@ -160,7 +160,7 @@ final class Position {
     var title: String?
     /// For a list's item without a title of its own, the list's, which its issues carry instead.
     var listTitle: String?
-    /// For a field's handle on a value of an open object, its key, which no step of the position says.
+    /// For a position made from a lookup at a value of an open object, its key, which no step says.
     var openKey: String?
 
     /// For a value of an open object, its key, which every issue about the value carries in its params.
@@ -692,12 +692,6 @@ enum Engine {
     /// A keyword that holds a number, or nil without one.
     private static func numberIn(_ node: Node, _ keyword: String) -> AnyValue? {
         JSON.number(node[keyword]) == nil ? nil : node[keyword]
-    }
-
-    /// What a type's rules take from a node, worked out once for the node itself and again for a copy that holds what it read.
-    private static func ofRules<T>(_ node: Node, _ take: @escaping (Node) -> T) -> (Node?) -> T {
-        let own = take(node)
-        return { rules in rules.map(take) ?? own }
     }
 
     /// Rules after the kind has been checked: a string's, or nil for a node with none.
@@ -1572,7 +1566,13 @@ enum Engine {
                 // The entry's own params, read only now that it reports, never over `refine` or `title`.
                 var params = JSON.object(entry["params"]).map { entryParams($0, value, run.read) } ?? [:]
                 params["refine"] = entry["key"] ?? .null
-                report(run, Position(path: at.path + parts.map { .key($0) }, lookup: lookup), .refine, params)
+                let position = Position(path: at.path + parts.map { .key($0) }, lookup: lookup)
+                // An entry about the node itself takes its list's title and names its key, as the node's rules do.
+                if parts.isEmpty {
+                    position.listTitle = at.listTitle
+                    position.openKey = at.valueKey
+                }
+                report(run, position, .refine, params)
             }
         }
     }

@@ -53,7 +53,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
   - [Read form data](#read-form-data)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
-  - [Values in Swift's shapes](#values-in-swifts-shapes)
+  - [Values in other shapes](#values-in-other-shapes)
   - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
@@ -804,11 +804,11 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `excluded`                              | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                    |
 | `payload`                               | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                          |
 | `progress`                              | The fields required now, and those [without a value](#show-what-is-left)                                                  |
-| `reads`                                 | The fields its rules' conditions read                                                                                     |
+| `reads`                                 | The fields its rules and checks in code read                                                                              |
 | `dependents(_:)`                        | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                        |
 | `version`                               | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)                       |
 | `hash`                                  | Text the build writes, which changes with the schema or what its conditions read                                          |
-| `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                                      |
+| `subscribe(_:)`                         | A call when `version` [changes](#listen-for-changes)                                                                      |
 | `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                                       |
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A key a path would read otherwise, such as one with a dot or a bracket, an empty one, `*`, or digits that read as an index, is written quoted in brackets as JSON quotes text, `labels["member.joined"]`, everywhere a path is written: an issue's field, the keys of `flattenIssues`, `reads`, `dependents`, `progress`, a handle's `path` and the keys of `fieldConstraints`. `field` reads such a path back, with an escaped quote or a `]` inside the quotes too, and `field(_:)` of an `Int` gives a row of a list. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there.
@@ -823,6 +823,7 @@ Before the datafile has arrived, or when its target does not deliver the schema,
 
 ```swift
 signUp.fieldConstraints
+// address.country, address.street, address.postcode, address.city: required
 // email: required
 // confirmEmail: required
 // displayName: required, minLength 2, maxLength 40
@@ -914,7 +915,7 @@ An object the object around it does not require, and nothing was saved for, neve
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
+Without an input, a handle's constraints and choices apply only the mutations whose conditions read none, answered with the instance's context. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
 
 ```swift
 let values: [String: AnyValue] = [
@@ -1188,7 +1189,7 @@ A schemas instance reports through the same [diagnostics](#diagnostics), so a sc
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or conditions with a construct the SDK does not read, under `keyword: "conditions"` |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                    |
 
-Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, whatever the datafile's revision. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. A limit looked up by another field waits while that field has no value, with no issue and no diagnostic, unless `ifMissing` gives a value to use, and a key the table lacks still fails closed with `schema_read_missing`. A mutation whose operation reaches nothing, such as a `set` under a field that is not there, an `append` to something that is not a list or a `remove` past a list's end, fails the node closed with `refineError`, as one the SDK refuses does. So does a mutation or an `issues` entry whose conditions hold a construct the SDK does not read, such as an operator from a newer release, since such conditions would not match and a rule that tightens what the node accepts would let through what it refuses. A `type` the package does not know fails every value with a `type` issue.
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, whatever the datafile's revision. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern. A limit looked up by another field waits while that field has no value, with no issue and no diagnostic, unless `ifMissing` gives a value to use, and a key the table lacks still fails closed with `schema_read_missing`. A mutation whose operation reaches nothing, such as a `set` under a field that is not there, an `append` to something that is not a list or a `remove` past a list's end, fails the node closed with `refineError`, as one the SDK refuses does. So does a mutation or an `issues` entry whose conditions hold a construct the SDK does not read, such as an operator from a newer release, since such conditions would not match and a rule that tightens what the node accepts would let through what it refuses. A `type` the package does not know fails every value with a `type` issue.
 
 What a request can make a validation do is bounded by its size. A branch of a `oneOf` judges a value once, whichever branches lead to it, and a check in code finds the issues at its place without reading every other row's. A value nested more than 128 references deep fails closed, the 128th level passing and the 129th failing, and a walk that deep takes one larger thread of its own where the calling thread is small. A form name and a field's path have at most 256 steps: a longer name is left out, and a field with a longer path is validated on its own and has no dependents. A field's index in a view reaches at most 1,024 rows past the end of a list. A schema keeps the rules of 256 combinations of its mutations, a handle keeps at most 4,096 field handles and a store reports at most 1,024 missing keys before each starts again.
 

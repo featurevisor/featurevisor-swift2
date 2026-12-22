@@ -182,7 +182,11 @@ struct Variants {
             said["order"] = nil
             if !said.isEmpty { options[branch.value.asString() ?? JSON.stringify(branch.value)] = .object(said) }
         }
-        var choice = JSON.merged(Variants.fields(branches[0].node)[key], shared, .object([
+        // Followed, since a reference left in would lead to the first branch's constant for every branch.
+        let first = Variants.fields(branches[0].node)[key]
+        let rules = first.flatMap { Engine.followNode($0, resolve) }
+        let messages = JSON.merged(rules?["messages"], JSON.object(first)?["messages"])
+        var choice = JSON.merged(rules.map { .object($0) }, .object(messages.isEmpty ? [:] : ["messages": .object(messages)]), shared, .object([
             "enum": .array(branches.map(\.value)),
             "annotations": .object(JSON.merged(.object(["options": .object(options)]), JSON.object(shared)?["annotations"])),
         ]))
@@ -262,11 +266,10 @@ struct Variants {
         return kept.settled(found.chosen(value), resolve)
     }
 
-    /// The first variant that has a field, for a path in a schema that no value has chosen a variant of.
+    /// The first variant that has a field the variants do not share, for a path no value has chosen one for.
     static func variantWith(_ node: Node, _ key: String, _ resolve: Resolver) -> Node? {
         guard let (kept, found) = kept(node, resolve) else { return nil }
-        let shared = key == found.key || fields(node)[key] != nil
-        let index = shared ? -1 : found.branches.firstIndex { fields($0.node)[key] != nil } ?? -1
+        let index = found.branches.firstIndex { fields($0.node)[key] != nil } ?? -1
         return kept.settled(index, resolve)
     }
 

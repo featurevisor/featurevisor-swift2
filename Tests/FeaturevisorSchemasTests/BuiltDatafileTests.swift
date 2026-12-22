@@ -31,6 +31,72 @@ final class BuiltDatafileTests: XCTestCase {
         XCTAssertEqual(fixture["schemaVersion"], .int(1))
     }
 
+    private final class Asked: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [AnyValue] = []
+        func add(_ key: String, _ value: AnyValue) {
+            lock.lock()
+            list.append(.array([.string(key), value]))
+            lock.unlock()
+        }
+        var sorted: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return list.map(canonical).sorted()
+        }
+    }
+
+    /// Issues in the order they came, but for those of an open object's values, which are put in the
+    /// order of their keys: a Swift object keeps none, so checks run over its keys in name order.
+    private func byOpenKey(_ issues: [AnyValue]) -> [String] {
+        func key(_ issue: AnyValue) -> String { issue.asObject()?["params"]?.asObject()?["key"]?.asString() ?? "" }
+        return issues.enumerated()
+            .sorted { key($0.element) == key($1.element) ? $0.offset < $1.offset : key($0.element) < key($1.element) }
+            .map { canonical($0.element) }
+    }
+
+    func testAsksChecksAndLookupsAsJavaScriptDoes() throws {
+        let checks = try XCTUnwrap(fixture()["checks"]?.asObject())
+        let datafile = try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(checks["datafile"])))
+        for (index, testCase) in try XCTUnwrap(checks["cases"]?.asArray()).enumerated() {
+            let object = try XCTUnwrap(testCase.asObject())
+            let asked = Asked()
+            func text(_ check: [String: AnyValue], _ name: String) -> String? { check[name]?.asString() }
+            func list(_ name: String) -> [[String: AnyValue]] { (object[name]?.asArray() ?? []).compactMap { $0.asObject() } }
+            let refine = list("refine").map { check -> Refinement in
+                let key = text(check, "key") ?? ""
+                let answer: CheckAnswer
+                switch check["answer"] {
+                case .bool(let pass)?: answer = CheckAnswer(booleanLiteral: pass)
+                default: answer = .fail(params: check["answer"]?.asObject()?["params"]?.asObject() ?? [:])
+                }
+                return .answering(key, path: text(check, "path") ?? "", reads: check["reads"]?.asArray()?.compactMap { $0.asString() } ?? [], message: text(check, "message")) { value, _ in
+                    asked.add(key, value)
+                    return answer
+                }
+            }
+            let sources = list("optionSources").map { source -> OptionSource in
+                let key = text(source, "key") ?? ""
+                let finds = source["finds"] == .bool(true)
+                return OptionSource(key, path: text(source, "path") ?? "", reads: source["reads"]?.asArray()?.compactMap { $0.asString() } ?? [], message: text(source, "message"), lookup: { value, _ in
+                    asked.add(key, value)
+                    return finds ? .object([:]) : nil
+                })
+            }
+            let schemas = Schemas(createFeaturevisor(FeaturevisorOptions(datafile: datafile, logLevel: .fatal)))
+            let form = schemas.get(text(object, "schema") ?? "", options: HandleOptions(refine: refine, optionSources: sources))
+            var handle = object["input"].map { form.withInput($0) } ?? form
+            if let field = text(object, "field") { handle = handle.field(field) }
+            let label = "check case \(index): \(canonical(testCase))"
+            let issues = try handle.validate(object["value"] ?? .null).issues.map { try json($0) }
+            XCTAssertEqual(byOpenKey(issues), byOpenKey(object["issues"]?.asArray() ?? []), label)
+            XCTAssertEqual(asked.sorted, (object["asked"]?.asArray() ?? []).map(canonical).sorted(), label)
+            for (path, wanted) in object["dependents"]?.asObject() ?? [:] {
+                XCTAssertEqual(form.dependents(path), wanted.asArray()?.compactMap { $0.asString() } ?? [], "\(label) dependents of \(path)")
+            }
+        }
+    }
+
     func testValidatesAsJavaScriptDoes() throws {
         for testCase in try XCTUnwrap(expected()["cases"]?.asArray()) {
             let object = try XCTUnwrap(testCase.asObject())
@@ -206,7 +272,8 @@ final class BuiltDatafileTests: XCTestCase {
             let constraints: AnyValue = field.renderAs == .object ? .object(field.fieldConstraints.mapValues(Self.constraints)) : Self.constraints(field.constraints)
             XCTAssertEqual(canonical(constraints), canonical(object["constraints"] ?? .null), "\(label) constraints")
             XCTAssertEqual(canonical(.object(field.annotations)), canonical(object["annotations"] ?? .object([:])), "\(label) annotations")
-            XCTAssertEqual(field.reads, (object["reads"]?.asArray() ?? []).compactMap { $0.asString() }, "\(label) reads")
+            // A Swift object keeps no order, so fields are read in name order.
+            XCTAssertEqual(field.reads.sorted(), (object["reads"]?.asArray() ?? []).compactMap { $0.asString() }.sorted(), "\(label) reads")
             var dependents: [String: AnyValue] = [:]
             for read in field.reads { dependents[read] = .array(field.dependents(read).sorted().map { .string($0) }) }
             let wanted = (object["dependents"]?.asObject() ?? [:]).mapValues { AnyValue.array(($0.asArray() ?? []).compactMap { $0.asString() }.sorted().map { .string($0) }) }

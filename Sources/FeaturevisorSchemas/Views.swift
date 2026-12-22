@@ -719,6 +719,8 @@ enum Views {
                 return
             }
             for name in JSON.sorted((JSON.object(object["properties"]) ?? [:]).keys) { found.append(name) }
+            // An open object can require a key it does not list.
+            for name in JSON.array(object["required"]) ?? [] { if case .string(let name) = name { found.append(name) } }
             for branch in JSON.array(object["oneOf"]) ?? [] { ownFields(branch, seen, &found) }
         }
         func childPath(_ at: String, _ name: String?, _ many: String?) -> String {
@@ -787,37 +789,29 @@ enum Views {
         return index
     }
 
-    /// A path as `readsOf` writes it, with `[]` for every index, and the indexes it held in order.
-    static func canonicalRead(_ steps: [Paths.Step]) -> (path: String, indexes: [Int]) {
-        var path = ""
-        var indexes: [Int] = []
-        for step in steps {
-            switch step {
-            case .key(let key): path = joinKey(path, key)
-            case .values: path = join(path, "*")
-            case .items: path += "[]"
-            case .index(let index):
-                path += "[]"
-                indexes.append(index)
-            }
-        }
-        return (path, indexes)
+    /// A path as `readsOf` writes it, with `[]` for every index.
+    static func canonicalRead(_ steps: [Paths.Step]) -> String {
+        Paths.format(steps.map { if case .index = $0 { return .items } else { return $0 } })
     }
 
-    /// A dependent's path for a form library, with the indexes of the field that changed where the two
-    /// share a list, so a row's dependents are that row's: `items[].price` for `items.2.room` is
-    /// `items.2.price`. A list they do not share keeps `[]`.
-    static func placeIndexes(_ dependent: String, _ changed: String, _ indexes: [Int]) -> String {
-        let parts = dependent.components(separatedBy: "[]")
-        let changedParts = changed.components(separatedBy: "[]")
-        var out = parts[0]
-        for list in 1..<max(parts.count, 1) {
-            // The same list in both, reached by the same fields, and an index the change names.
-            let shared = list - 1 < indexes.count && parts[..<list].joined(separator: "[]") == changedParts[..<min(list, changedParts.count)].joined(separator: "[]")
-            if !shared { return out + "[]" + parts[list...].joined(separator: "[]") }
-            out = (out.isEmpty ? "" : out + ".") + String(indexes[list - 1]) + parts[list]
-        }
-        return out
+    /// A dependent's path for a form library, by the row and the key of the field that changed where
+    /// the two share a list or an open object, so a row's dependents are that row's: `items[].price`
+    /// for `items.2.room` is `items.2.price`, and `labels.*.note` for `labels.nl.text` is
+    /// `labels.nl.note`. What they do not share keeps `[]` and `*`. `read` is what the change was found
+    /// by, as `readsOf` writes it.
+    static func placeDependent(_ dependent: String, _ read: String, _ changed: [Paths.Step]) -> String {
+        let readSteps = Paths.parse(read)
+        var shared = true
+        return Paths.format(Paths.parse(dependent).enumerated().map { at, step in
+            shared = shared && at < changed.count && at < readSteps.count && same(step, readSteps[at])
+            return shared ? changed[at] : step
+        })
+    }
+
+    /// Whether two steps are alike, with keys compared by their scalars, as JavaScript compares text.
+    private static func same(_ one: Paths.Step, _ other: Paths.Step) -> Bool {
+        if case .key(let first) = one, case .key(let second) = other { return JSON.sameText(first, second) }
+        return one == other
     }
 
     // MARK: Progress
@@ -833,13 +827,15 @@ enum Views {
     }
 
     /// The fields required now in a value, by dots with each row's index, with each node's matching
-    /// mutations applied for the value at it, inside the objects and rows the value holds, and those of
-    /// them without a value. A field that is absent is not there, as validation reads it.
+    /// mutations applied for the value at it, inside the objects, open keys and rows the value holds,
+    /// and those of them without a value. A field that is absent is not there, as validation reads it.
     static func progressOf(_ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver, read: Reader? = nil) -> SchemaProgress {
         var required: [String] = []
         var missing: [String] = []
-        func visit(_ current: AnyValue?, _ at: String, _ value: AnyValue?, _ seen: [String], _ hops: Int, _ depth: Int) {
-            guard depth <= Engine.maxValueDepth, hops <= Engine.maxReferenceDepth else { return }
+        // `seen` is the schemas followed at this place in the value, which going deeper into it starts
+        // again, so a schema that holds itself counts at every depth, as far as validating follows one.
+        func visit(_ current: AnyValue?, _ at: String, _ value: AnyValue?, _ depth: Int = 0, _ seen: [String] = []) {
+            guard depth <= Engine.maxReferenceDepth else { return }
             var resolved = adjust(current, value)
             var followed = seen
             while let reference = JSON.object(resolved), let key = JSON.string(reference["schema"]) {
@@ -850,14 +846,14 @@ enum Views {
             // The variant the value says it is, or the branch that takes it, such as a nullable object's.
             guard let rules = JSON.object(resolved) else { return }
             if let variant = Variants.variantFor(rules, value, resolve) {
-                return visit(.object(variant), at, value, followed, hops + 1, depth)
+                return visit(.object(variant), at, value, depth, followed)
             }
             if JSON.array(rules["oneOf"]) != nil, let value, let branch = Engine.soleBranch(rules, value, resolve) {
-                return visit(branch, at, value, followed, hops + 1, depth)
+                return visit(branch, at, value, depth, followed)
             }
             if let list = JSON.array(value) {
                 guard let items = rules["items"] else { return }
-                for (index, item) in list.enumerated() { visit(items, join(at, String(index)), item, followed, 0, depth + 1) }
+                for (index, item) in list.enumerated() { visit(items, join(at, String(index)), item, depth + 1) }
                 return
             }
             guard case .object(let object)? = value else { return }
@@ -880,13 +876,18 @@ enum Views {
             // nothing was entered for counts what it asks for.
             for name in JSON.sorted((properties ?? [:]).keys) {
                 let field = properties![name]
-                if let child = object[name] { visit(field, joinKey(at, name), child, followed, 0, depth + 1) }
+                if let child = object[name] { visit(field, joinKey(at, name), child, depth + 1) }
                 else if asked.contains(name), JSON.object(field)?["excluded"] != .bool(true), Reading.holdsObject(field, resolve) {
-                    visit(field, joinKey(at, name), .object([:]), followed, 0, depth + 1)
+                    visit(field, joinKey(at, name), .object([:]), depth + 1, followed)
+                }
+            }
+            if let values = rules["additionalProperties"], case .object = values {
+                for name in JSON.sorted(object.keys) where properties.flatMap({ JSON.entry($0, name) }) == nil {
+                    visit(values, joinKey(at, name), object[name], depth + 1)
                 }
             }
         }
-        visit(node, "", value, [], 0, 0)
+        visit(node, "", value)
         return SchemaProgress(required: required, missing: missing)
     }
 }

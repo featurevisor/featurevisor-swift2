@@ -81,8 +81,7 @@ final class Reading {
     /// Whether a field holds an object: its own, a schema's it references, or a nullable one's.
     static func holdsObject(_ field: AnyValue?, _ resolve: Resolver) -> Bool {
         guard let node = Engine.resolveNode(field, resolve) else { return false }
-        return Derived.isObjectNode(node) || Variants.of(node, resolve) != nil
-            || Derived.isObjectNode(Derived.nonNullBranch(node, resolve))
+        return Derived.isObjectNode(node) || Derived.isObjectNode(Derived.nonNullBranch(node, resolve))
     }
 
     /// Whether a node has a field that holds an object, which is absent when it is left with no values.
@@ -188,27 +187,51 @@ final class Reading {
         return found
     }
 
+    /// Of an object's keys whose own object holds nothing, as a form's untouched group does, those that
+    /// nothing asks for, which are not there. One that is asked for is there, and so can bring others.
+    private static func notAskedFor(_ node: Node, _ value: Node, _ empty: [String]) -> [String] {
+        var held = value
+        for key in empty { held[key] = nil }
+        var left = empty
+        var before: Int
+        repeat {
+            before = left.count
+            let required = Set(Engine.requiredKeys(node, .object(held)).map(\.key))
+            left.removeAll { key in
+                guard required.contains(key) else { return false }
+                held[key] = value[key]
+                return true
+            }
+        } while !left.isEmpty && left.count < before
+        return left
+    }
+
     private func fields(_ node: Node, _ value: Node, _ spot: Int, _ depth: Int) -> AnyValue? {
         let properties = JSON.object(node["properties"])
         var copy: Node?
-        var required: Set<String>?
+        var empty: [String] = []
         for (key, given) in value {
             let own = properties.flatMap { JSON.entry($0, key) }
             guard let field = own ?? node["additionalProperties"], JSON.object(field) != nil else { continue }
-            var absent = (!keepExcluded && Reading.isExcluded(field))
+            let absent = (!keepExcluded && Reading.isExcluded(field))
                 || (Reading.isBlank(given) && Engine.resolveNode(field, resolve)?["blank"] == .string("absent"))
             var found: AnyValue?
             if !absent {
                 found = read(field, given, spot: Reading.isContainer(given) ? self.spot(spot, .key(key)) : spot, depth: depth, hops: 0)
-                // An optional object left with no values, as a form's untouched group is, is not there.
                 if own != nil, case .object(let held) = found ?? given, held.isEmpty, Reading.holdsObject(field, resolve) {
-                    if required == nil { required = Set(Engine.requiredKeys(node, .object(value)).map(\.key)) }
-                    absent = !required!.contains(key)
+                    empty.append(key)
                 }
-                if !absent, found == nil { continue }
+                if found == nil { continue }
             }
             if copy == nil { copy = value }
             copy![key] = absent ? nil : found
+        }
+        if !empty.isEmpty {
+            let untouched = Reading.notAskedFor(node, copy ?? value, empty)
+            if !untouched.isEmpty {
+                if copy == nil { copy = value }
+                for key in untouched { copy![key] = nil }
+            }
         }
         return copy.map { .object($0) }
     }

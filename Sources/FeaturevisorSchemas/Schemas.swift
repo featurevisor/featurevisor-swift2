@@ -42,18 +42,22 @@ public final class Schemas: @unchecked Sendable {
         }
     }
 
+    /// Validates a value against a schema, as its handle's `validate` does.
     public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
+    /// Validates anything `Encodable` against a schema.
     public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
+    /// Whether a value passes a schema.
     public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) -> Bool {
         get(key).isValid(value, context: context)
     }
 
+    /// Whether anything `Encodable` passes a schema.
     public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> Bool {
         get(key).isValid(value, context: context)
     }
@@ -65,19 +69,23 @@ public final class Schemas: @unchecked Sendable {
         try get(key).parse(value, context: context) ?? .null
     }
 
+    /// Whether a value passes a schema, waiting for every check in code.
     public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) async throws -> Bool {
         try await get(key).isValid(value, context: context)
     }
 
+    /// Whether anything `Encodable` passes a schema, waiting for every check in code.
     public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> Bool {
         try await get(key).isValid(value, context: context)
     }
 
+    /// `parse`, waiting for every check in code.
     @discardableResult
     public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> AnyValue {
         try await get(key).parse(value, context: context) ?? .null
     }
 
+    /// `parse` into a type of your own, waiting for every check in code.
     public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) async throws -> Output {
         try await get(key).parse(value, as: type, context: context)
     }

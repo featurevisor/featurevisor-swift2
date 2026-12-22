@@ -110,4 +110,25 @@ final class VariantsTests: XCTestCase {
         f.setDatafile(json: datafile("last", least: 6), replace: true)
         XCTAssertEqual(answers(form, "card"), try fresh(datafile("last", least: 6), "card"))
     }
+
+    func testVariantsCanBeToldApartBySchemasThatHoldTheirConstants() throws {
+        func branch(_ method: String, _ field: String) -> String {
+            #"{"type":"object","properties":{"method":\#(method),"\#(field)":{"type":"string"}},"required":["method","\#(field)"]}"#
+        }
+        let datafile = #"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":{"#
+            + #""order":{"hash":"o","type":"object","properties":{"pay":{"oneOf":["#
+            + branch(#"{"schema":"card","messages":{"enum":"Pay by card or bank."}}"#, "token") + ","
+            + branch(#"{"schema":"bank"}"#, "iban") + "]}}},"
+            + #""card":{"hash":"k1","type":"string","const":"card"},"bank":{"hash":"k2","type":"string","const":"bank","messages":{"required":"Choose."}}}}"#
+        let s = Schemas(createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), logLevel: .fatal)))
+        func said(_ pay: [String: AnyValue]) -> [String] {
+            s.validate("order", AnyValue.object(["pay": .object(pay)])).issues.map { "\($0.field): \($0.message)" }
+        }
+
+        XCTAssertEqual(said(["method": .string("card"), "token": .string("t")]), [])
+        XCTAssertEqual(said(["method": .string("bank"), "iban": .string("i")]), [])
+        XCTAssertEqual(said(["method": .string("bank")]), [#"pay.iban: Value at "pay.iban" is required."#])
+        XCTAssertEqual(said(["method": .string("cash")]), ["pay.method: Pay by card or bank."])
+        XCTAssertEqual(s.get("order").field("pay.method").options.map(\.value), [.string("card"), .string("bank")])
+    }
 }
