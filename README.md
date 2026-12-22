@@ -938,6 +938,8 @@ let result = try await signUp.validate(request)
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `.error` says which check of which schema threw, once per schema and check for each datafile revision, with its `schemaKey`, `check` and `path` in `details` and the error as `originalError`. A check cancelled with its task reports nothing. A check in a field's handle gets the field's value as its `input`, not the whole object, unless the handle is a view from the schema's root.
 - The synchronous `validate` runs checks in order. The asynchronous one runs them concurrently in a task group and keeps their issues in order. `check:` answers at once, and `asyncCheck:` answers later, such as one asking a server. In an async context `validate` waits for every check, and cancelling the task cancels them. Outside one, `validate` answers at once, and a check that answers later reports `refineError`.
 
+A check runs once for every row or value its path reaches, so a list of 1,000 rows calls it 1,000 times, and an asynchronous validation makes those calls at the same time. A check that calls a service can keep its answers by value, or limit how many calls it makes at once.
+
 ### Options from your application
 
 Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions(optionSources:)`, with a key, a path, and a `search`, a `lookup` or both:
