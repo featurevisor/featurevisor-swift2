@@ -313,6 +313,67 @@ final class ApiRoundTests: XCTestCase {
         XCTAssertEqual(handle.field("invites").field(1).field("email").path, "invites.1.email")
     }
 
+    private let contacts = #"{"contacts":{"hash":"con1","type":"object","properties":{"contact":{"type":"string"},"summary":{"type":"string"},"notifications":{"type":"object","properties":{"sms":{"type":"boolean"},"phone":{"type":"string"}},"mutations":[{"key":"smsOn","conditions":[{"input":"sms","operator":"equals","value":true}],"operations":[{"op":"appendUnique","path":["required"],"value":"phone"}]}]},"invites":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"email":{"type":"string"}},"mutations":[{"key":"named","conditions":[{"input":"name","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"email"}]}]}},"emergencyContacts":{"type":"array","items":{"type":"object","properties":{"primary":{"type":"boolean"}}}}},"mutations":[{"key":"smsContact","conditions":[{"input":"notifications.sms","operator":"equals","value":true}],"operations":[{"op":"appendUnique","path":["required"],"value":"contact"}]}]}}"#
+
+    private func contactsHandle() throws -> SchemaHandle {
+        try schemas(contacts).get("contacts", options: HandleOptions(refine: [
+            Refinement("uniqueEmail", path: "invites[].email", reads: ["invites[].email"], check: { _, _ in true }),
+            Refinement("summaryFits", path: "summary", reads: ["invites[].email"], check: { _, _ in true }),
+            Refinement("onePrimary", path: "emergencyContacts", reads: ["emergencyContacts[].primary"], check: { value, _ in
+                (value.asArray() ?? []).filter { $0.asObject()?["primary"] == .bool(true) }.count == 1
+            }),
+            Refinement("rowFits", path: "emergencyContacts[]", reads: ["emergencyContacts[].primary"], check: { value, _ in
+                value.asObject()?["primary"] != nil
+            }),
+            Refinement("needsContact", path: "emergencyContacts", reads: ["contact"], check: { _, _ in false }),
+        ]))
+    }
+
+    func testAFieldsHandleRunsACheckThatReadsOnlyInsideTheField() throws {
+        let handle = try contactsHandle()
+        let rows = try value(#"[{"primary":true},{"primary":true}]"#)
+        XCTAssertEqual(handle.field("emergencyContacts").validate(rows).issues.map(\.code), [.refine])
+        XCTAssertTrue(handle.field("emergencyContacts").validate(try value(#"[{"primary":true}]"#)).issues.isEmpty)
+        // A row's handle does not hold the other rows that a read of `[]` names, so it runs none of them.
+        XCTAssertTrue(handle.field("emergencyContacts.1").validate(try value("{}")).issues.isEmpty)
+    }
+
+    func testDependentsOfAGroupOrAListAreWhatReadsAroundOrInsideIt() throws {
+        let handle = try contactsHandle()
+        XCTAssertEqual(handle.dependents("notifications.sms").sorted(), ["contact", "notifications.phone"])
+        XCTAssertEqual(handle.dependents("notifications"), ["contact"])
+        XCTAssertEqual(handle.dependents("notifications.phone"), ["notifications.sms"])
+        // The unique email check names every row, so it stays for a row, and goes for the list.
+        XCTAssertEqual(handle.dependents("invites"), ["summary"])
+        XCTAssertEqual(handle.dependents("invites.0"), ["invites[].email", "summary"])
+        XCTAssertEqual(handle.dependents("invites.1.name"), ["invites.1.email"])
+        XCTAssertEqual(handle.dependents("invites.1.email"), ["invites[].email", "summary"])
+        XCTAssertEqual(handle.dependents("nothing.here"), [])
+    }
+
+    func testACheckOrMutationThatReadsAValueIsADependentOfWhatIsInsideIt() throws {
+        let group = #"{"type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}}}"#
+        let s = try schemas(#"{"form":{"hash":"a1","type":"object","properties":{"total":{"type":"string"},"gift":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"qty":{"type":"number"}}}},"other":"# + group + #"},"issues":[{"key":"total","conditions":[{"input":"lines","operator":"exists"}],"path":"total","message":"No"},{"key":"gift","conditions":[{"input":"other","operator":"exists"}],"path":"gift","message":"No"}]}}"#)
+        let handle = s.get("form")
+        XCTAssertEqual(handle.dependents("lines.0.qty"), ["total"])
+        XCTAssertEqual(handle.dependents("other.city"), ["other.street", "gift"])
+        XCTAssertEqual(handle.dependents("total"), [])
+        let coded = s.get("form", options: HandleOptions(refine: [Refinement("sum", path: "gift", reads: ["lines"], check: { _, _ in true })]))
+        XCTAssertEqual(coded.dependents("lines.0.qty"), ["total", "gift"])
+    }
+
+    func testARequiredObjectsFieldsAreNotEachOthersDependentsUnlessTheRequirementCanChange() throws {
+        func form(_ extra: String, required: String = #"["billing"]"#) -> String {
+            #"{"hash":"r1","type":"object","properties":{"note":{"type":"string"},"billing":{"type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}}},"maybe":{"oneOf":[{"type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}}},{"const":null}]}},"required":"# + required + extra + "}"
+        }
+        let drop = #","mutations":[{"key":"drop","conditions":[{"input":"note","operator":"exists"}],"operations":[{"op":"remove","path":["required"]}]}]"#
+        let s = try schemas(#"{"required":"# + form("") + #","nullable":"# + form("", required: #"["billing","maybe"]"#) + #","changed":"# + form(drop) + "}")
+        XCTAssertEqual(s.get("required").dependents("billing.street"), [])
+        XCTAssertEqual(s.get("required").dependents("maybe.street"), ["maybe.city"])
+        XCTAssertEqual(s.get("nullable").dependents("maybe.street"), ["maybe.city"])
+        XCTAssertEqual(s.get("changed").dependents("billing.street"), ["billing.city"])
+    }
+
     func testNoCheckRunsInAVariantTheContextDoesNotOffer() throws {
         let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"business":{"conditions":[{"attribute":"accountType","operator":"equals","value":"business"}]}},"schemas":{"a":{"hash":"a","type":"object","properties":{"name":{"type":"string"}},"required":[],"mutations":[{"key":"b","conditions":["business"],"operations":[{"op":"set","path":["properties","vat"],"value":{"type":"string"}}]}]}}}"#
         let calls = Box<[String]>([])

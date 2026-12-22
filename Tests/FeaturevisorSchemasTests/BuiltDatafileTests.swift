@@ -218,6 +218,13 @@ final class BuiltDatafileTests: XCTestCase {
                 XCTAssertEqual(try issuesJSON(field.validate(value)), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "\(label) issues")
             }
         }
+        for testCase in try XCTUnwrap(section["dependents"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"])
+            let path = object["path"]?.asString() ?? ""
+            let wanted = (object["dependents"]?.asArray() ?? []).compactMap { $0.asString() }.sorted()
+            XCTAssertEqual(schemas.get(object["schema"]?.asString() ?? "").dependents(path).sorted(), wanted, "\(object["schema"] ?? .null) \(path) dependents")
+        }
         for testCase in try XCTUnwrap(section["starts"]?.asArray()) {
             let object = try XCTUnwrap(testCase.asObject())
             let schemas = try schemas(of: section["datafile"])

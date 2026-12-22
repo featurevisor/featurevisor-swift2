@@ -603,6 +603,9 @@ enum Views {
         var entries: [(reads: [String], target: String)] = []
         // The fields whose exclusion a field decides, by that field.
         var hides: [(by: String, field: String)] = []
+        // The places whose `required` a mutation writes, and those it writes whole, which can change
+        // what an object always requires.
+        var rewritten: [String] = []
         func add(_ read: String, _ target: String) {
             if target.isEmpty || target == read { return }
             if index[read]?.contains(target) != true { index[read, default: []].append(target) }
@@ -620,6 +623,9 @@ enum Views {
                 let fields = changedFields(write.operation, write.written, listed, resolve)
                 // A field written whole is excluded, or not, as what is written says.
                 let excludes = write.written.rest.isEmpty || JSON.object(write.written.part)?["excluded"] != nil
+                if write.written.rest.isEmpty || write.written.rest.first == .string("required") {
+                    rewritten.append(placed(at, write.written.at))
+                }
                 inputs(write.mutation["conditions"]) { path in
                     for field in fields {
                         add(joinDots(at, path), placed(at, field))
@@ -710,8 +716,12 @@ enum Views {
             }
             children(object) { child, name, many in
                 let path = childPath(at, name, many)
-                if let name, holdsObject(child) {
-                    _ = name
+                // An object the parent always requires is there whatever its fields hold, so they decide
+                // nothing about it, unless a mutation can change what the parent requires.
+                let always = name.map { name in
+                    (JSON.array(object["required"]) ?? []).contains(.string(name)) && !rewritten.contains(at) && !Derived.takesNull(child, resolve)
+                } ?? false
+                if name != nil, !always, holdsObject(child) {
                     var own: [String] = []
                     ownFields(child, seen, &own)
                     var found: [String] = []

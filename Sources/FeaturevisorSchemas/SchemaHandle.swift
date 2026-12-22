@@ -555,11 +555,15 @@ public final class SchemaHandle: @unchecked Sendable {
                 checks.append(Check(key: key, path: path, message: message, kind: kind, steps: ownerSteps, reads: parsedReads, run: run))
                 return
             }
-            // A field's handle carries the checks at or inside it. One that reads other
-            // fields needs the whole input, which only a view from the schema's root holds.
-            if (!parsedReads.isEmpty && !inRootView) || ownerSteps.count < steps.count { return }
+            // A field's handle carries the checks at or inside it. One that reads other fields needs the
+            // whole input, which only a view from the schema's root holds, unless it reads only inside
+            // the field, where the issues it is matched against are.
+            let whole = inRootView
+            if ownerSteps.count < steps.count { return }
+            if !whole && !parsedReads.allSatisfy({ $0.starts(with: steps) }) { return }
             guard zip(ownerSteps, steps).allSatisfy({ Self.reaches($0, $1) }) else { return }
-            checks.append(Check(key: key, path: path, message: message, kind: kind, steps: Array(ownerSteps.dropFirst(steps.count)), reads: parsedReads, run: run))
+            let relative = whole ? parsedReads : parsedReads.map { Array($0.dropFirst(steps.count)) }
+            checks.append(Check(key: key, path: path, message: message, kind: kind, steps: Array(ownerSteps.dropFirst(steps.count)), reads: relative, run: run))
         }
         for source in options.optionSources {
             if let lookup = source.lookup { add(source.key, source.message, .lookup, source.path, source.reads, .lookup(lookup)) }
@@ -1010,9 +1014,37 @@ public final class SchemaHandle: @unchecked Sendable {
         // What a check in code or an option source reads makes its field one to validate again. A check reads
         // every row its reads name, so its field stays every row's, and one that reads its own field across
         // rows, such as a unique email, makes the other rows' fields dependents.
-        for check in checkReads() where check.read == read && (check.target != read || check.target.contains("[]")) && !found.contains(check.target) {
-            found.append(check.target)
+        let checks = checkReads()
+        func checked(_ key: String) -> [String] {
+            checks.filter { $0.read == key && ($0.target != key || $0.target.contains("[]")) }.map { $0.target }
         }
+        func append(_ list: [String], where keep: (String) -> Bool = { _ in true }) {
+            for dependent in list where keep(dependent) && !found.contains(dependent) { found.append(dependent) }
+        }
+        append(checked(read))
+        // What reads around this field is a dependent too, since a change inside a value changes it, the
+        // nearest first and never the whole value, and what reads a field inside it, except the fields at or
+        // inside this one, which validating it covers.
+        let own = Paths.parse(path)
+        let canonical = Paths.parse(read)
+        let outside: (String) -> Bool = { !Paths.parse($0).starts(with: own) }
+        var around: [String] = []
+        var length = own.count - 1
+        while length > 0 {
+            let key = Views.canonicalRead(Array(own.prefix(length))).path
+            around += (index[key] ?? []).map { Views.placeIndexes($0, key, indexes) }
+            around += checked(key)
+            length -= 1
+        }
+        append(around, where: outside)
+        var inner: [String] = []
+        for key in JSON.sorted(index.keys) where key.count > read.count && key.hasPrefix(read) && (key.dropFirst(read.count).first == "." || key.dropFirst(read.count).first == "[") && Paths.parse(key).starts(with: canonical) {
+            inner += (index[key] ?? []).map { Views.placeIndexes($0, key, indexes) }
+        }
+        for check in checks where check.read.count > read.count && check.read.hasPrefix(read) && (check.read.dropFirst(read.count).first == "." || check.read.dropFirst(read.count).first == "[") && Paths.parse(check.read).starts(with: canonical) && (check.target != check.read || check.target.contains("[]")) {
+            inner.append(check.target)
+        }
+        append(inner, where: outside)
         return found
     }
 
