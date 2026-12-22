@@ -20,12 +20,12 @@ enum Paths {
         }
     }
 
-    /// An index is `0` or digits without a leading zero, of any length, as in JavaScript. One too large
-    /// for an `Int` reads as the largest, which no list reaches.
+    /// An index is `0` or at most nine digits without a leading zero, as in every SDK, so it fits a
+    /// 32 bit integer. A longer number is a key.
     private static func index(_ text: Substring) -> Int? {
-        guard !text.isEmpty, text.allSatisfy({ $0.isASCII && $0.isNumber }),
+        guard !text.isEmpty, text.count <= 9, text.allSatisfy({ $0.isASCII && $0.isNumber }),
               text == "0" || text.first != "0" else { return nil }
-        return Int(text) ?? Int.max
+        return Int(text)
     }
 
     /// Whether `parse` reads a key as that one key, so `2fa` does and `2`, `*` and `a.b` do not.

@@ -161,9 +161,9 @@ final class ApiRoundTests: XCTestCase {
         let s = try schemas(#"{"rows":{"hash":"r","type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":2}}}}}}}"#)
         let view = s.get("rows").withInput(AnyValue.object(["items": .array([])]))
         let start = Date()
-        let result = view.field("items.4000000000.name").validate(AnyValue.string("x"))
+        let result = view.field("items.900000000.name").validate(AnyValue.string("x"))
         XCTAssertEqual(result.issues.map(\.code), [.minLength])
-        _ = view.field("items.4000000000.name").constraints
+        _ = view.field("items.900000000.name").constraints
         XCTAssertLessThan(Date().timeIntervalSince(start), 1)
     }
 

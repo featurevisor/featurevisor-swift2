@@ -358,7 +358,8 @@ final class SchemasTests: XCTestCase {
         let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}"#)
         let handle = Schemas(f).get("o").field("items.999999999").withInput(.object([:]))
         XCTAssertEqual(handle.renderAs, .text)
-        XCTAssertEqual(Schemas(f).get("o").field("items.99999999999999999999").path, "items.9223372036854775807")
+        // Ten digits or more are a key, as in every SDK, and a list has no keys.
+        XCTAssertEqual(Schemas(f).get("o").field("items.1000000000").validate(.string("x")).issues.map(\.code), [.schemaNotFound])
     }
 
     func testCheckErrorsReportOncePerRevision() throws {
