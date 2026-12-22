@@ -48,7 +48,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags() throws {
-        let schemas = #"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#
+        let schemas = #"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"required":[],"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#
         let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":"nl"}]}},"schemas":"# + schemas + "}"
         let seen = Box<[String]>([])
         let geo = FeaturevisorModule(name: "geo", beforeEvaluation: { options in
@@ -63,7 +63,7 @@ final class SchemasTests: XCTestCase {
             modules: [geo]
         ))
         let s = Schemas(f)
-        let codes = { (result: ValidationResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
+        let codes = { (result: SchemaResult) in result.issues.map { "\($0.code.rawValue) \($0.path.map(\.description).joined(separator: "."))" } }
 
         // The entry about the name reads no field, so a missing VAT number does not hold it back.
         XCTAssertEqual(codes(s.validate("signUp", .object(["name": .string("Ada")]))), ["required taxId", "refine name"])
@@ -88,9 +88,9 @@ final class SchemasTests: XCTestCase {
     func testParseThrowsWithTheIssuesAndFlattensThem() throws {
         let schemas = Schemas(try instance())
         let request = Request(username: "ada", password: "long enough")
-        XCTAssertEqual(try schemas.parse("signUp", request).username, "ada")
+        XCTAssertEqual(try schemas.parse("signUp", request).asObject()?["username"], .string("ada"))
         XCTAssertThrowsError(try schemas.parse("signUp", Request(username: "ada", password: "x"))) { error in
-            let failure = error as? SchemaValidationError
+            let failure = error as? SchemaError
             XCTAssertEqual(failure?.schema, "signUp")
             XCTAssertEqual(failure?.description, #"signUp: 1 issue. Value at "password" must be at least 8 characters long (got 1)."#)
             XCTAssertEqual(failure?.flattened.fieldErrors["password"], [#"Value at "password" must be at least 8 characters long (got 1)."#])
@@ -109,7 +109,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertEqual(schemas.get("signUp", options: form).validate(password).issues.map(\.message).sorted(),
                        ["Use 8 characters or more", "Username is needed"])
 
-        let translated = Schemas(try instance(), options: SchemasOptions(translator: { issue, _ in issue.code == .required ? "Vereist" : nil }))
+        let translated = Schemas(try instance(), options: SchemasOptions(translate: { issue, _ in issue.code == .required ? "Vereist" : nil }))
         XCTAssertEqual(translated.validate("signUp", .object(["password": .string("long enough")])).issues.first?.message, "Vereist")
     }
 
@@ -123,7 +123,7 @@ final class SchemasTests: XCTestCase {
         })
         struct Down: Error {}
         let broken = Refinement("broken", path: "city") { _, _ in throw Down() }
-        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [match, taken, broken]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refine: [match, taken, broken]))
 
         let passing = try await signUp.validate(valid)
         XCTAssertTrue(passing.isValid)
@@ -141,7 +141,7 @@ final class SchemasTests: XCTestCase {
 
     func testValidatingWithoutWaitingCannotPassACheckThatAnswersLater() throws {
         let taken = Refinement("usernameFree", path: "username", asyncCheck: { _, _ in true })
-        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [taken]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refine: [taken]))
         // Outside an async context, `validate` answers at once.
         XCTAssertEqual(signUp.validate(valid).issues.map(\.code), [.refineError])
     }
@@ -229,7 +229,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertTrue(account.fields[2] === account.field("name"))
         // A key that a path would read as an index keeps its own handle.
         XCTAssertFalse(account.fields[0] === account.field("2"))
-        XCTAssertEqual(account.fields[0].path, "2")
+        XCTAssertEqual(account.fields[0].path, #"["2"]"#)
     }
 
     func testHandlesReadTheCurrentDatafileAndTellWhenTheirSchemaChanges() throws {
@@ -261,7 +261,8 @@ final class SchemasTests: XCTestCase {
             """#))
         XCTAssertTrue(schemas.isValid("list", .array([.string("a"), .array([.string("b"), .array([.string("c")])])])))
         XCTAssertEqual(schemas.validate("list", .array([.int(1)])).issues.map(\.code), [.oneOf])
-        XCTAssertTrue(schemas.isValid("tree", .string("a")))
+        // A branch that is the schema itself, at the same value, fails closed at once, so both branches take a text.
+        XCTAssertEqual(schemas.validate("tree", .string("a")).issues.map(\.code), [.oneOf])
         XCTAssertEqual(schemas.validate("tree", .int(1)).issues.map(\.code), [.oneOf])
         XCTAssertEqual(diagnostics.value.filter { $0 == "schema_reference_depth" }.count, 1)
     }
@@ -343,7 +344,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testViewFollowsContext() throws {
-        let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"required":[],"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
         let (f, _) = try make(schema)
         let view = Schemas(f).get("o").withInput(.object([:])).field("tax")
         XCTAssertFalse(view.constraints.required)
@@ -357,14 +358,15 @@ final class SchemasTests: XCTestCase {
         let (f, _) = try make(#"{"o":{"hash":"1","type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}}"#)
         let handle = Schemas(f).get("o").field("items.999999999").withInput(.object([:]))
         XCTAssertEqual(handle.renderAs, .text)
-        XCTAssertEqual(Schemas(f).get("o").field("items.99999999999999999999").path, "items.9223372036854775807")
+        // Ten digits or more are a key, as in every SDK, and a list has no keys.
+        XCTAssertEqual(Schemas(f).get("o").field("items.1000000000").validate(.string("x")).issues.map(\.code), [.schemaNotFound])
     }
 
     func testCheckErrorsReportOncePerRevision() throws {
         struct Boom: Error {}
         let (f, seen) = try make(#"{"a":{"hash":"1","type":"string"}}"#)
         let s = Schemas(f)
-        let handle = s.get("a", options: HandleOptions(refinements: [Refinement("boom", path: "", check: { _, _ in throw Boom() })]))
+        let handle = s.get("a", options: HandleOptions(refine: [Refinement("boom", path: "", check: { _, _ in throw Boom() })]))
         for _ in 0..<2 {
             let result = handle.validate(.string("x"))
             XCTAssertEqual(result.issues.map(\.code), [.refineError])
@@ -391,10 +393,10 @@ final class SchemasTests: XCTestCase {
     }
 
     func testTranslatorSeesMutationAndUnknownTypeFails() throws {
-        let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"required":[],"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
         let (f, _) = try make(schema, context: ["x": .string("1")])
         let seenMutation = Box<[String?]>([])
-        let s = Schemas(f, options: SchemasOptions(translator: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))
+        let s = Schemas(f, options: SchemasOptions(translate: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))
         XCTAssertEqual(s.validate("o", .object([:])).issues.count, 1)
         XCTAssertEqual(seenMutation.value, ["m"])
         XCTAssertEqual(s.validate("t", .null).issues.map(\.code), [.type])

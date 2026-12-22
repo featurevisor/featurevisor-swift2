@@ -209,7 +209,9 @@ extension TestCommand {
             throw reportError("test must contain exactly one of feature, segment, variable, scenario, or schema")
         }
         let execution: TestExecutionResult
-        if type == "schema" {
+        if let refusal = refusalOf(test) {
+            execution = refusedExecution(test, refusal: refusal)
+        } else if type == "schema" {
             execution = runSchemaTest(schemaKey: entityKey, test: test, options: options, datafileCache: cache)
         } else if type == "feature" {
             execution = runFeatureTest(featureKey: entityKey, test: test, options: options, datafileCache: cache)
@@ -257,6 +259,32 @@ extension TestCommand {
             "cases": cases,
         ]
         report.append(spec: spec, type: type, passed: execution.ok, cases: cases)
+    }
+
+    /// What lint refuses in a spec, which `list` gives as `_test.refusal`, or nil for a spec it accepts.
+    func refusalOf(_ test: [String: Any]) -> [[String: Any]]? {
+        guard let refusal = (test["_test"] as? [String: Any])?["refusal"] as? [[String: Any]], !refusal.isEmpty else { return nil }
+        return refusal
+    }
+
+    /// A spec lint refuses fails every one of its cases, each with the refusals under its own assertion and the
+    /// spec's own, or the spec's whole list where a case has none of its own, without building a datafile for
+    /// it, reading its references or calling a getter. The other specs run as usual.
+    func refusedExecution(_ test: [String: Any], refusal: [[String: Any]]) -> TestExecutionResult {
+        let source = (test["_test"] as? [String: Any])?["source"] as? String ?? test["key"] as? String ?? ""
+        let assertions = (test["assertions"] as? [[String: Any]]).flatMap { $0.isEmpty ? nil : $0 } ?? [[:]]
+        let reports = assertions.map { assertion -> AssertionReport in
+            let own = (assertion["_case"] as? [String: Any])?["refusal"] as? [[String: Any]]
+            let errors: [[String: Any]] = (own ?? refusal).map { entry in
+                let path = (entry["path"] as? [Any] ?? []).map { "\($0)" }.joined(separator: ".")
+                let message = "\(source)\(path.isEmpty ? "" : ", \(path)"): \(entry["message"] as? String ?? "")"
+                return ["message": message, "type": "spec", "path": entry["path"] ?? [Any](), "expected": NSNull(), "actual": NSNull(),
+                        "details": ["code": "invalid_test_spec"]]
+            }
+            return AssertionReport(description: assertion["description"] as? String ?? "assertion", passed: false,
+                                   messages: errors.compactMap { $0["message"] as? String }.map { "=> \($0)" }, errors: errors)
+        }
+        return TestExecutionResult(ok: false, passed: 0, failed: assertions.count, assertions: assertions, reports: reports)
     }
 
     private func reportTests(options: CLIOptions, listsSchemaSpecs: inout Bool) throws -> [[String: Any]] {

@@ -72,3 +72,37 @@ final class AssertionReportTests: XCTestCase {
             (try? JSONSerialization.data(withJSONObject: right, options: [.sortedKeys, .fragmentsAllowed]))
     }
 }
+
+final class RefusedSpecTests: XCTestCase {
+    func testASpecLintRefusesFailsEveryCaseWithAnErrorPerRefusalAndRunsNothing() throws {
+        let command = TestCommand()
+        let test: [String: Any] = [
+            "segment": "paid",
+            "assertions": [
+                ["description": "The ${{ row.plan }} plan", "_case": ["refusal": [["path": ["assertions", 0, "description"], "message": "Unknown matrix value \"row.plan\""]]]],
+                ["description": "Another"],
+            ],
+            "_test": [
+                "source": "tests/segments/paidMatrix.spec.yml",
+                "refusal": [
+                    ["path": ["assertions", 0, "description"], "message": "Unknown matrix value \"row.plan\""],
+                    ["path": [] as [Any], "message": "Nothing to check"],
+                ],
+            ],
+        ]
+        let refusal = try XCTUnwrap(command.refusalOf(test))
+        let result = command.refusedExecution(test, refusal: refusal)
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.failed, 2)
+        XCTAssertEqual(result.passed, 0)
+        // A case with refusals of its own gets those, and one without gets the spec's.
+        XCTAssertEqual(result.reports[0].errors.compactMap { $0["message"] as? String }, [
+            "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
+        ])
+        XCTAssertEqual(result.reports[1].errors.compactMap { $0["message"] as? String }, [
+            "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
+            "tests/segments/paidMatrix.spec.yml: Nothing to check",
+        ])
+        XCTAssertNil(command.refusalOf(["segment": "paid", "_test": ["source": "x"]]))
+    }
+}

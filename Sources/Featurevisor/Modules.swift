@@ -73,10 +73,25 @@ public struct PackageEvaluationScope {
     /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
     public let context: Context
     private let match: @Sendable (AnyValue, [String: ConditionReader]) -> Bool
+    private let reader: @Sendable (AnyValue) -> AnyValue?
 
-    public init(context: Context, matchConditions: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> Bool) {
+    public init(
+        context: Context,
+        matchConditions: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> Bool,
+        read: @escaping @Sendable (AnyValue) -> AnyValue? = { _ in nil }
+    ) {
         self.context = context
         self.match = matchConditions
+        self.reader = read
+    }
+
+    /// Reads what a condition's `valueFrom` reads, in the evaluation's one dependency session:
+    /// `{ "attribute": "country" }`, `{ "variable": "limit", "path": ["max"] }` or
+    /// `{ "feature": "checkout", "variable": "limits", "path": ["rows"] }`. Nothing is returned
+    /// for a read with no value, which differs from a JSON `null`. A read that cannot be
+    /// answered, such as a dependency cycle, reports `evaluation_error` and gives nothing.
+    public func read(_ source: AnyValue) -> AnyValue? {
+        reader(source)
     }
 
     /// Answers conditions with that context, in the evaluation's one dependency
@@ -92,22 +107,31 @@ public struct PackageEvaluationScope {
 /// `PackageEvaluationScope` has, whose `matchConditions` throws once a condition fails the
 /// evaluation. It is not `Sendable`: call it only from the body it is passed to.
 public struct PackageAnswerScope {
-    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
-    public let context: Context
+    private let known: Context
     private let state: PackageAnswerState?
     private let match: ((AnyValue, [String: ConditionReader]) throws -> Bool)?
+    private let reader: ((AnyValue) throws -> AnyValue?)?
+
+    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
+    public var context: Context { state?.context ?? known }
 
     /// A scope for testing a package's body, whose conditions `matchConditions` answers.
-    public init(context: Context, matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool) {
-        self.context = context
+    public init(
+        context: Context,
+        matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool,
+        read: @escaping (AnyValue) throws -> AnyValue? = { _ in nil }
+    ) {
+        self.known = context
         self.state = nil
         self.match = matchConditions
+        self.reader = read
     }
 
     init(context: Context, state: PackageAnswerState) {
-        self.context = context
+        self.known = context
         self.state = state
         self.match = nil
+        self.reader = nil
     }
 
     /// Answers conditions with that context, in the evaluation's one dependency session,
@@ -119,21 +143,87 @@ public struct PackageAnswerScope {
         if let state { return try state.match(conditions, readers: readers) }
         return try match?(conditions, readers) ?? false
     }
+
+    /// Reads what a condition's `valueFrom` reads, as `PackageEvaluationScope.read` does, with
+    /// no value for a source that has none. A read that cannot be answered fails the whole
+    /// evaluation as a condition does: it is thrown, and every later call throws it again.
+    public func read(_ source: AnyValue) throws -> AnyValue? {
+        if let state { return try state.read(source) }
+        return try reader?(source)
+    }
 }
 
 /// A package evaluation's conditions and the first failure, which every later condition throws.
+///
+/// Its options are made when something needs them: the first condition or read, or a module that
+/// runs after the body. An evaluation whose rules read nothing, and which no module takes part in,
+/// never makes them, nor the session and the context copy that come with them.
 final class PackageAnswerState {
-    let options: EvaluateOptions
+    private var made: EvaluateOptions?
+    private let make: (() -> EvaluateOptions)?
+    private let quickContext: (() -> Context)?
     private(set) var failure: Error?
+    /// Whether this evaluation began the session's root, which it ends.
+    private var ownsRoot = false
 
-    init(options: EvaluateOptions) { self.options = options }
+    /// Options made already, whose root `ownsRoot` says this evaluation began.
+    init(options: EvaluateOptions, ownsRoot: Bool) {
+        made = options
+        self.ownsRoot = ownsRoot
+        make = nil
+        quickContext = nil
+    }
+
+    /// `make` makes the options and starts the evaluation's root, `context` answers the context they would hold.
+    init(make: @escaping () -> EvaluateOptions, context: @escaping () -> Context) {
+        self.make = make
+        self.quickContext = context
+    }
+
+    /// Whether the options have been made.
+    var isMade: Bool { made != nil }
+
+    var options: EvaluateOptions {
+        makeOptions()
+        return made!
+    }
+
+    private func makeOptions() {
+        guard made == nil else { return }
+        let options = make!()
+        made = options
+        ownsRoot = options.dependencies.session.beginRoot(options.dependencyOf!)
+    }
+
+    /// Ends the root the evaluation began, once it has answered.
+    func end() {
+        guard ownsRoot, let made else { return }
+        made.dependencies.session.endRoot()
+        made.dependencies.stickySource?.clear()
+    }
+
+    var context: Context { made?.dependencies.context ?? quickContext!() }
 
     func match(_ conditions: AnyValue, readers: [String: ConditionReader]) throws -> Bool {
         if let failure { throw failure }
         do {
-            let matched = try packageConditionsAreMatched(conditions, options: options, readers: readers)
-            try options.dependencies.session.throwIfFatal()
+            makeOptions()
+            let matched = try packageConditionsAreMatched(conditions, options: made!, readers: readers)
+            try made!.dependencies.session.throwIfFatal()
             return matched
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+
+    func read(_ source: AnyValue) throws -> AnyValue? {
+        if let failure { throw failure }
+        do {
+            makeOptions()
+            let value = try packageRead(source, options: made!)
+            try made!.dependencies.session.throwIfFatal()
+            return value
         } catch {
             failure = error
             throw error
@@ -196,6 +286,12 @@ func answerWithoutModules(
 
 public struct FeaturevisorModuleApi: Sendable {
     public var getRevision: @Sendable () -> String
+    /// A number that grows whenever the datafile, the context, sticky values or the modules change, and
+    /// before any listener hears of it, for what a module keeps of evaluations. An API built by hand counts nothing.
+    public var getGeneration: @Sendable () -> UInt64 = { 0 }
+    /// A number that grows only when a datafile is set, for the packages beside the SDK to tell whether
+    /// what they worked out from its sections still stands without reading them.
+    package var getDatafileGeneration: @Sendable () -> UInt64 = { 0 }
     public var reportDiagnostic: @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void
     /// An entry of a datafile section, such as `getEntry("schemas", "signUp")`, or
     /// nil when the section or the entry is missing. A section is any top level
@@ -205,6 +301,7 @@ public struct FeaturevisorModuleApi: Sendable {
     public var getEntryKeys: @Sendable (_ section: String) -> [String]
     private var onDiagnosticHandler: FeaturevisorModuleOnDiagnostic
     private var matchConditionsHandler: @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool
+    private var findUnsupportedHandler: @Sendable (AnyValue, [String: ConditionReader]) -> String?
     private var readHandler: @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void
     private var evaluateHandler: @Sendable (PackageEvaluationRequest, (PackageAnswerScope) throws -> PackageAnswer) -> Evaluation
 
@@ -214,6 +311,7 @@ public struct FeaturevisorModuleApi: Sendable {
         reportDiagnostic: @escaping @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void,
         getEntry: @escaping @Sendable (_ section: String, _ key: String) -> AnyValue? = { _, _ in nil },
         getEntryKeys: @escaping @Sendable (_ section: String) -> [String] = { _ in [] },
+        findUnsupportedCondition: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> String? = { _, _ in nil },
         matchConditions: @escaping @Sendable (AnyValue, Context, MatchConditionsOptions) -> Bool = { _, _, _ in false },
         read: @escaping @Sendable (PackageEvaluationRequest, (PackageEvaluationScope) -> Void) -> Void = { request, body in
             body(PackageEvaluationScope(context: request.context, matchConditions: { _, _ in false }))
@@ -226,6 +324,7 @@ public struct FeaturevisorModuleApi: Sendable {
         self.getEntry = getEntry
         self.getEntryKeys = getEntryKeys
         self.matchConditionsHandler = matchConditions
+        self.findUnsupportedHandler = findUnsupportedCondition
         self.readHandler = read
         self.evaluateHandler = evaluate
     }
@@ -236,6 +335,15 @@ public struct FeaturevisorModuleApi: Sendable {
         options: FeaturevisorModuleDiagnosticOptions = FeaturevisorModuleDiagnosticOptions()
     ) -> FeaturevisorUnsubscribe {
         onDiagnosticHandler(handler, options)
+    }
+
+    /// The first construct in conditions this SDK does not know, such as an operator from a newer
+    /// release, in words, or nil when it knows them all, with the leaves `readers` name known too.
+    /// Conditions given as text are parsed. `matchConditions` answers such conditions as not
+    /// matching, so a package whose conditions tighten what it accepts asks this first, to fail
+    /// closed instead. It reports nothing.
+    public func findUnsupportedCondition(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) -> String? {
+        findUnsupportedHandler(conditions, readers)
     }
 
     /// Answers conditions as Core writes them in datafiles, for a package's own

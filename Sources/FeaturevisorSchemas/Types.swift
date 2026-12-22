@@ -2,7 +2,7 @@ import Featurevisor
 import Foundation
 
 /// One step of an issue's path: an object key, or an array index.
-public enum PathKey: Hashable, Sendable, CustomStringConvertible {
+public enum PathKey: Hashable, Sendable, CustomStringConvertible, Encodable {
     case key(String)
     case index(Int)
 
@@ -12,10 +12,27 @@ public enum PathKey: Hashable, Sendable, CustomStringConvertible {
         case .index(let index): return String(index)
         }
     }
+
+    /// A key as text and an index as a number, as an issue's `path` is in JSON.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .key(let key): try container.encode(key)
+        case .index(let index): try container.encode(index)
+        }
+    }
+
+    /// The step as a value of a schema's rules or an issue's path: text for a key, a number for an index.
+    var value: AnyValue {
+        switch self {
+        case .key(let key): return .string(key)
+        case .index(let index): return .int(index)
+        }
+    }
 }
 
 /// What went wrong, such as `.required`, `.minLength` or `.refine`.
-public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStringLiteral, CustomStringConvertible {
+public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStringLiteral, CustomStringConvertible, Codable {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
     public init(stringLiteral value: String) { self.rawValue = value }
@@ -39,10 +56,20 @@ public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStri
     public static let refine: IssueCode = "refine"
     public static let refineError: IssueCode = "refineError"
     public static let schemaNotFound: IssueCode = "schemaNotFound"
+    public static let exclusiveMinimum: IssueCode = "exclusiveMinimum"
+    public static let exclusiveMaximum: IssueCode = "exclusiveMaximum"
+    public static let multipleOf: IssueCode = "multipleOf"
+
+    /// Every code, in the order JavaScript lists them.
+    public static let all: [IssueCode] = [
+        .type, .const, .enum, .minimum, .maximum, .exclusiveMinimum, .exclusiveMaximum, .multipleOf, .minLength, .maxLength,
+        .pattern, .format, .minItems, .maxItems, .uniqueItems, .required, .additionalProperties, .oneOf, .refine, .refineError,
+        .schemaNotFound,
+    ]
 }
 
 /// One problem with a value, with what an application needs to word it.
-public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
+public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodable {
     /// The message, from the form's, the schema's or the application's messages, or the default.
     public let message: String
     /// Where the issue is in the value. Empty for the value itself.
@@ -56,9 +83,38 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
     public let mutation: String?
 
     /// The path as a field name with dots, such as `items.0.name`.
-    public var field: String { path.map(\.description).joined(separator: ".") }
+    public var field: String { Paths.format(path) }
 
     public var description: String { (path.isEmpty ? "" : "\(field): ") + "\(message) (\(code))" }
+
+    /// An issue of your own, such as a server's finding with a code of its own, which `orderIssues` places as it places the package's.
+    public init(message: String, path: [PathKey], code: IssueCode, params: [String: AnyValue] = [:], schema: String = "", mutation: String? = nil) {
+        self.message = message
+        self.path = path
+        self.code = code
+        self.params = params
+        self.schema = schema
+        self.mutation = mutation
+    }
+
+    /// An issue of your own from where it is, what it is and what it says, with no params and no schema, as
+    /// every SDK builds one: `SchemaIssue(path: [.key("email")], code: "taken", message: "That email is registered")`.
+    public init(path: [PathKey], code: IssueCode, message: String) {
+        self.init(message: message, path: path, code: code)
+    }
+
+    private enum CodingKeys: String, CodingKey { case message, path, code, params, schema, mutation }
+
+    /// As JSON in the JavaScript package's shape: `message`, `path`, `code`, `params` and `schema`, with `mutation` when one set the rule.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(message, forKey: .message)
+        try container.encode(path, forKey: .path)
+        try container.encode(code, forKey: .code)
+        try container.encode(params, forKey: .params)
+        try container.encode(schema, forKey: .schema)
+        try container.encodeIfPresent(mutation, forKey: .mutation)
+    }
 
     func with(message: String? = nil, mutation: String? = nil) -> SchemaIssue {
         SchemaIssue(message: message ?? self.message, path: path, code: code, params: params, schema: schema,
@@ -66,10 +122,13 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-/// What validating a value found: the value when it passes, or its issues.
-public struct ValidationResult: Sendable {
-    /// The value as it was given, whether or not it passed.
-    public let value: AnyValue
+/// What validating a value found: the value to send or store when it passes, or its issues.
+public struct SchemaResult: Sendable, Encodable {
+    /// The value as the rules read it: without fields that are excluded or blank, and with text trimmed
+    /// where the schema says, so nothing in it went unchecked. A value they read as it is comes back as
+    /// it was given, and the one given never changes. Never coerces, fills in defaults or drops a key
+    /// the schema allows. When the value has issues, it is the one given. Nothing for a field that is not there.
+    public let value: AnyValue?
     /// The issues found, empty when the value passes.
     public let issues: [SchemaIssue]
 
@@ -77,10 +136,31 @@ public struct ValidationResult: Sendable {
 
     /// The issues by field, for showing them next to inputs or in an error response.
     public var flattened: FlattenedIssues { FlattenedIssues(issues) }
+
+    private enum CodingKeys: String, CodingKey { case value, issues }
+
+    /// As JSON in Standard Schema's shape, as every SDK writes it: `{"value": ...}` when it passes and
+    /// `{"issues": [...]}` when it does not, and nothing else.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if issues.isEmpty { try container.encodeIfPresent(value, forKey: .value) } else { try container.encode(issues, forKey: .issues) }
+    }
+}
+
+/// What a form has yet to fill: every field required now, by dots with each row's index, such as
+/// `guests.1.email`, and those of them without a value.
+public struct SchemaProgress: Equatable, Sendable, Encodable {
+    public let required: [String]
+    public let missing: [String]
+
+    public init(required: [String], missing: [String]) {
+        self.required = required
+        self.missing = missing
+    }
 }
 
 /// Issues' messages grouped by field, in the shape of Zod's `flattenError`.
-public struct FlattenedIssues: Equatable, Sendable {
+public struct FlattenedIssues: Equatable, Sendable, Encodable {
     /// Messages about the value as a whole.
     public let formErrors: [String]
     /// Messages by field name with dots, such as `displayName` or `items.0.name`.
@@ -99,7 +179,7 @@ public struct FlattenedIssues: Equatable, Sendable {
 }
 
 /// Thrown by `parse` when a value fails, with the issues found.
-public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
+public struct SchemaError: Error, Sendable, CustomStringConvertible {
     /// The key of the schema validated, such as `signUp`.
     public let schema: String
     public let issues: [SchemaIssue]
@@ -112,9 +192,10 @@ public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// What a message function and a translator get besides the issue: the context validation uses.
+/// What a message function and a translate get besides the issue: the context validation uses.
 public final class MessageInfo: @unchecked Sendable {
-    private let lock = NSLock()
+    /// A few locks shared by every info, since one is made per validation and an object's own lock costs more than it guards.
+    private static let locks = (0..<16).map { _ in NSLock() }
     private let make: @Sendable () -> Context
     private var merged: Context?
 
@@ -124,6 +205,7 @@ public final class MessageInfo: @unchecked Sendable {
 
     /// The instance's context, with any given to the validation merged over it, merged only when read.
     public var context: Context {
+        let lock = Self.locks[(ObjectIdentifier(self).hashValue >> 4) & 15]
         lock.lock()
         defer { lock.unlock() }
         if let merged { return merged }
@@ -134,9 +216,10 @@ public final class MessageInfo: @unchecked Sendable {
 }
 
 /// A message: a template such as `"Use at least {minLength} characters"`, or one worded in code.
-public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
+public enum Message: Sendable, ExpressibleByStringLiteral {
     case template(String)
-    case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String)
+    /// A function that answers no text passes to the next message.
+    case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String?)
 
     public init(stringLiteral value: String) { self = .template(value) }
 }
@@ -144,16 +227,16 @@ public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
 /// Options for every schema of a `Schemas` instance.
 public struct SchemasOptions: Sendable {
     /// A message per issue code, used where neither a form nor a schema words the issue.
-    public var messages: [IssueCode: SchemaMessage]
+    public var messages: [IssueCode: Message]
     /// The last step for every issue, such as translating its message. Returning nil keeps it.
-    public var translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)?
+    public var translate: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)?
 
     public init(
-        messages: [IssueCode: SchemaMessage] = [:],
-        translator: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)? = nil
+        messages: [IssueCode: Message] = [:],
+        translate: (@Sendable (_ issue: SchemaIssue, _ info: MessageInfo) -> String?)? = nil
     ) {
         self.messages = messages
-        self.translator = translator
+        self.translate = translate
     }
 }
 
@@ -179,6 +262,15 @@ public struct CheckInfo: Sendable {
     }
 }
 
+/// What a check in code answers: `.pass`, or `.fail(params:)`, whose params join the issue's and fill its
+/// message, such as the slug that is taken. A boolean literal is `true` for a pass and `false` for a failure.
+public enum CheckAnswer: Sendable, ExpressibleByBooleanLiteral {
+    case pass
+    case fail(params: [String: AnyValue] = [:])
+
+    public init(booleanLiteral value: Bool) { self = value ? .pass : .fail() }
+}
+
 /// A check in code that rules cannot express, such as whether a username is taken.
 ///
 /// It gets the value at its path and passes with `true`. It runs after the
@@ -192,8 +284,8 @@ public struct CheckInfo: Sendable {
 /// ```
 public struct Refinement: Sendable {
     enum Check: Sendable {
-        case sync(@Sendable (AnyValue, CheckInfo) throws -> Bool)
-        case async(@Sendable (AnyValue, CheckInfo) async throws -> Bool)
+        case sync(@Sendable (AnyValue, CheckInfo) throws -> CheckAnswer)
+        case async(@Sendable (AnyValue, CheckInfo) async throws -> CheckAnswer)
     }
 
     public let key: String
@@ -217,7 +309,37 @@ public struct Refinement: Sendable {
         self.path = path
         self.reads = reads
         self.message = message
-        self.check = .sync(check)
+        self.check = .sync { value, info in try check(value, info) ? .pass : .fail() }
+    }
+
+    /// A check that answers at once with a `CheckAnswer`, so a failure can give params for its message.
+    public static func answering(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        _ answer: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) throws -> CheckAnswer
+    ) -> Refinement {
+        Refinement(key, path: path, reads: reads, message: message, made: .sync(answer))
+    }
+
+    /// A check that answers later with a `CheckAnswer`, so a failure can give params for its message.
+    public static func answeringLater(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        _ answer: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) async throws -> CheckAnswer
+    ) -> Refinement {
+        Refinement(key, path: path, reads: reads, message: message, made: .async(answer))
+    }
+
+    private init(_ key: String, path: String, reads: [String], message: String?, made: Check) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.check = made
     }
 
     /// A check that answers later, such as one asking a server. Only the asynchronous `validate` waits for it.
@@ -232,7 +354,7 @@ public struct Refinement: Sendable {
         self.path = path
         self.reads = reads
         self.message = message
-        self.check = .async(asyncCheck)
+        self.check = .async { value, info in try await asyncCheck(value, info) ? .pass : .fail() }
     }
 }
 
@@ -293,27 +415,46 @@ public struct OptionSource: Sendable {
     }
 }
 
+/// A form's messages written as a schema's `messages` are: a key holding a message is an issue code, and a
+/// key holding a map is a field, so `["address": ["city": ["minLength": "Too short"]]]` words the same field
+/// as `"address.city"` written out. An item is `[]` at any index, and an open object's values are `*`.
+public indirect enum FormMessage: Sendable, ExpressibleByStringLiteral, ExpressibleByDictionaryLiteral {
+    case message(Message)
+    case fields([String: FormMessage])
+
+    public init(stringLiteral value: String) { self = .message(.template(value)) }
+
+    public init(dictionaryLiteral elements: (String, FormMessage)...) {
+        self = .fields(Dictionary(elements, uniquingKeysWith: { _, new in new }))
+    }
+}
+
 /// What a form brings to a schema's handle: its own messages by field, refinements, and option sources.
 public struct HandleOptions: Sendable {
     /// Messages by field path, then issue code, such as `["password": ["minLength": "Use 8 characters or more"]]`.
     /// An empty path is the value itself, `items[].name` every item's name, and `labels.*` every value of an open object.
-    public var messages: [String: [IssueCode: SchemaMessage]]
-    public var refinements: [Refinement]
+    public var messages: [String: [IssueCode: Message]]
+    /// The same messages written as a schema's `messages` are, nested by field, which `messages` takes written out.
+    /// Both can be given, and the nested ones win where they word the same thing.
+    public var nestedMessages: [String: FormMessage]
+    public var refine: [Refinement]
     public var optionSources: [OptionSource]
 
     public init(
-        messages: [String: [IssueCode: SchemaMessage]] = [:],
-        refinements: [Refinement] = [],
+        messages: [String: [IssueCode: Message]] = [:],
+        nestedMessages: [String: FormMessage] = [:],
+        refine: [Refinement] = [],
         optionSources: [OptionSource] = []
     ) {
         self.messages = messages
-        self.refinements = refinements
+        self.nestedMessages = nestedMessages
+        self.refine = refine
         self.optionSources = optionSources
     }
 }
 
 /// The HTML validation attributes a field's rules imply, such as `required` and `maxlength`. Nil when the rules do not set one.
-public struct FieldConstraints: Equatable, Sendable {
+public struct FieldConstraints: Equatable, Sendable, Encodable {
     /// Whether an input left empty fails the rules.
     public var required = false
     public var minLength: Int?
@@ -324,12 +465,32 @@ public struct FieldConstraints: Equatable, Sendable {
     public var step: Double?
     /// Whether the field is a list, as a multiple select is.
     public var multiple = false
+    /// The fewest items a list takes, for a counter such as "1 of 3 at least".
+    public var minItems: Int?
+    /// The most items a list takes, so an add button can stop there.
+    public var maxItems: Int?
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey { case required, minLength, maxLength, min, max, step, multiple, minItems, maxItems }
+
+    /// As JSON in the JavaScript package's shape, leaving out what is unset.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if required { try container.encode(true, forKey: .required) }
+        try container.encodeIfPresent(minLength, forKey: .minLength)
+        try container.encodeIfPresent(maxLength, forKey: .maxLength)
+        try container.encodeIfPresent(min, forKey: .min)
+        try container.encodeIfPresent(max, forKey: .max)
+        try container.encodeIfPresent(step, forKey: .step)
+        if multiple { try container.encode(true, forKey: .multiple) }
+        try container.encodeIfPresent(minItems, forKey: .minItems)
+        try container.encodeIfPresent(maxItems, forKey: .maxItems)
+    }
 }
 
 /// A choice a field allows, as its value with what the schema says about it, such as its `title`.
-public struct SchemaOption: Equatable, Sendable {
+public struct SchemaOption: Equatable, Sendable, Encodable {
     public let value: AnyValue
     /// What the schema or the source says about the choice, `value` included.
     public let fields: [String: AnyValue]
@@ -346,6 +507,11 @@ public struct SchemaOption: Equatable, Sendable {
 
     public subscript(field: String) -> AnyValue? { fields[field] }
 
+    /// As JSON the way the JavaScript package's option is: `value` with everything else the schema says about it.
+    public func encode(to encoder: Encoder) throws {
+        try fields.encode(to: encoder)
+    }
+
     public static func == (lhs: SchemaOption, rhs: SchemaOption) -> Bool {
         JSON.same(.object(lhs.fields), .object(rhs.fields))
     }
@@ -359,6 +525,7 @@ public struct RenderAs: RawRepresentable, Hashable, Sendable {
     public init(rawValue: String) { self.rawValue = rawValue }
 
     public static let text = RenderAs(rawValue: "text")
+    public static let date = RenderAs(rawValue: "date")
     public static let dateTime = RenderAs(rawValue: "date-time")
     public static let version = RenderAs(rawValue: "version")
     public static let number = RenderAs(rawValue: "number")
@@ -367,4 +534,10 @@ public struct RenderAs: RawRepresentable, Hashable, Sendable {
     public static let multiselect = RenderAs(rawValue: "multiselect")
     public static let object = RenderAs(rawValue: "object")
     public static let list = RenderAs(rawValue: "list")
+
+    /// Every kind, in the order JavaScript lists them.
+    public static let all: [RenderAs] = [.text, .date, .dateTime, .version, .number, .boolean, .select, .multiselect, .object, .list]
 }
+
+/// Groups any list of issues by field, such as the package's with a server's own, in the shape of Zod's `flattenError`.
+public func flattenIssues(_ issues: [SchemaIssue]) -> FlattenedIssues { FlattenedIssues(issues) }

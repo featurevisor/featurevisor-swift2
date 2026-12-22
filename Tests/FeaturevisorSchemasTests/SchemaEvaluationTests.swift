@@ -145,7 +145,7 @@ final class SchemaEvaluationTests: XCTestCase {
     }
 
     func testWordsTheIssueOfAValueFailedClosedThroughTheApplicationsTranslator() throws {
-        let made = try make(cyclic: true, options: SchemasOptions(translator: { issue, _ in "translated \(issue.code.rawValue)" }))
+        let made = try make(cyclic: true, options: SchemasOptions(translate: { issue, _ in "translated \(issue.code.rawValue)" }))
         defer { made.f.close() }
 
         let result = made.s.validate("signUp", try json(#"{"email":"ada@example.com"}"#))
@@ -160,7 +160,7 @@ final class SchemaEvaluationTests: XCTestCase {
                 worded.mutate { $0.append("message minLength") }
                 return "too short"
             }],
-            translator: { issue, _ in
+            translate: { issue, _ in
                 worded.mutate { $0.append("translate \(issue.code.rawValue)") }
                 return nil
             }
@@ -182,7 +182,7 @@ final class SchemaEvaluationTests: XCTestCase {
         let checked = Box(0)
         let made = try make([schemaObserver(seen)])
         defer { made.f.close() }
-        let handle = made.s.get("signUp", options: HandleOptions(refinements: [
+        let handle = made.s.get("signUp", options: HandleOptions(refine: [
             Refinement("known", path: "email", reads: ["country"]) { _, _ in
                 checked.mutate { $0 += 1 }
                 return true
@@ -200,7 +200,7 @@ final class SchemaEvaluationTests: XCTestCase {
         let seen = Box<[Evaluation]>([])
         let made = try make([schemaObserver(seen)])
         defer { made.f.close() }
-        let handle = made.s.get("signUp", options: HandleOptions(refinements: [
+        let handle = made.s.get("signUp", options: HandleOptions(refine: [
             Refinement("broken", path: "email") { _, _ in throw CocoaError(.featureUnsupported) },
         ]))
 

@@ -1,128 +1,670 @@
 import Featurevisor
 import Foundation
 
-/// What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
-enum Views {
-    typealias Adjust = (AnyValue?, AnyValue?) -> AnyValue?
+/// Applies a node's mutations whose conditions match the value at it and the context.
+struct Adjust {
+    /// Answers a mutation's conditions, or nil for nodes that stay as they are, mutations and all.
+    let match: Matcher?
+    /// What the validation already asked, when there is one.
+    var memo: MatchMemo?
 
-    /// Applies a node's mutations whose conditions match the value at it and the context.
-    static func adjuster(_ match: @escaping Matcher) -> Adjust {
-        { node, value in
-            guard let map = JSON.object(node), Engine.hasMutations(map) else { return node }
-            let id = Engine.matchingMutations(map, value ?? .null, match)
-            return (try? Engine.mutatedRules(map, id: id)).map { .object($0) } ?? node
-        }
+    init(match: Matcher?, memo: MatchMemo? = nil) {
+        self.match = match
+        self.memo = memo
     }
 
-    /// A child mapped: a property with its key, items and an open object's values with `[]` or `*`, a branch with neither.
-    private static func mapChildren(_ node: Node, _ map: (AnyValue, String?, String?) -> AnyValue) -> Node {
-        var copy = node
+    /// Leaves every node as it is, for what describes a schema without an input.
+    static var unchanged: Adjust { Adjust(match: nil) }
+
+    /// Applies the mutations that always apply, for what describes a schema without an input.
+    static var always: Adjust { Adjust(match: { conditions, _ in conditions == .string("*") }) }
+
+    /// Which of a node's mutations match the value at it, as an id such as `0,2,`, or nil for a node without any.
+    func matched(_ node: AnyValue?, _ value: AnyValue?) -> String? {
+        guard let match, let map = JSON.object(node), Engine.hasMutations(map) else { return nil }
+        return Engine.matchingMutations(map, value ?? .null, match, memo)
+    }
+
+    /// The node with the mutations an id names applied. One that cannot be applied stays as it is, since a
+    /// view describes a form and validating reports the failure.
+    func rules(_ node: AnyValue?, _ matched: String?) -> AnyValue? {
+        guard let matched, let map = JSON.object(node) else { return node }
+        return (try? Engine.mutatedRules(map, id: matched)).map { .object($0) } ?? node
+    }
+
+    func callAsFunction(_ node: AnyValue?, _ value: AnyValue?) -> AnyValue? {
+        rules(node, matched(node, value))
+    }
+}
+
+/// What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
+enum Views {
+    /// The key a node of a view keeps the schemas it came through under, which `resolveTree` put it in place of.
+    static let inlined = "\u{0}inlined"
+
+    /// A node's children, each with its key, or `[]` or `*` for the items and an open object's values, a `oneOf` branch with none.
+    static func children(_ node: Node, _ visit: (AnyValue, String?, String?) -> Void) {
         if let properties = JSON.object(node["properties"]) {
-            var mapped: Node = [:]
-            for (key, property) in properties { mapped[key] = map(property, key, nil) }
-            copy["properties"] = .object(mapped)
+            for key in JSON.sorted(properties.keys) { visit(properties[key]!, key, nil) }
         }
-        if let items = node["items"], JSON.object(items) != nil { copy["items"] = map(items, nil, "[]") }
+        if let items = node["items"], JSON.object(items) != nil { visit(items, nil, "[]") }
+        if let additional = node["additionalProperties"], JSON.object(additional) != nil { visit(additional, nil, "*") }
+        for branch in JSON.array(node["oneOf"]) ?? [] { visit(branch, nil, nil) }
+    }
+
+    /// A copy of a node with each child mapped, or nil when every child maps to itself, so a node nothing
+    /// changes is the node and not a copy of it.
+    private static func mapChildren(_ node: Node, _ map: (AnyValue, String?, String?) -> AnyValue) -> Node? {
+        var copy: Node?
+        if let properties = JSON.object(node["properties"]) {
+            var mapped: Node?
+            for (key, property) in properties {
+                let result = map(property, key, nil)
+                if mapped == nil, !JSON.sameStorage(result, property) { mapped = properties }
+                if mapped != nil { mapped![key] = result }
+            }
+            if let mapped {
+                if copy == nil { copy = node }
+                copy!["properties"] = .object(mapped)
+            }
+        }
+        if let items = node["items"], JSON.object(items) != nil {
+            let result = map(items, nil, "[]")
+            if !JSON.sameStorage(result, items) {
+                if copy == nil { copy = node }
+                copy!["items"] = result
+            }
+        }
         if let additional = node["additionalProperties"], JSON.object(additional) != nil {
-            copy["additionalProperties"] = map(additional, nil, "*")
+            let result = map(additional, nil, "*")
+            if !JSON.sameStorage(result, additional) {
+                if copy == nil { copy = node }
+                copy!["additionalProperties"] = result
+            }
         }
-        if let branches = JSON.array(node["oneOf"]) { copy["oneOf"] = .array(branches.map { map($0, nil, nil) }) }
+        if let branches = JSON.array(node["oneOf"]) {
+            var mapped: [AnyValue]?
+            for (index, branch) in branches.enumerated() {
+                let result = map(branch, nil, nil)
+                if mapped == nil, !JSON.sameStorage(result, branch) { mapped = branches }
+                if mapped != nil { mapped![index] = result }
+            }
+            if let mapped {
+                if copy == nil { copy = node }
+                copy!["oneOf"] = .array(mapped)
+            }
+        }
         return copy
     }
 
-    /// A node's subtree for a value, with the matching mutations applied at every
-    /// node for the value there. References are inlined, so each use of a schema,
-    /// such as a billing and a shipping address, resolves for its own value. Items
-    /// and the values of an open object resolve for no value, since each is its own.
-    static func resolveTree(_ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver, seen: [String] = []) -> AnyValue? {
-        let current = adjust(node, value)
-        guard let map = JSON.object(current) else { return current }
-        guard let key = JSON.string(map["schema"]) else {
-            return .object(mapChildren(map) { child, name, many in
-                resolveTree(child, many != nil ? nil : name.map { JSON.object(value)?[$0] } ?? value, adjust, resolve, seen: seen) ?? child
-            })
+    /// Whether a test holds for a node or any under it, at any depth and through references. A schema
+    /// that is a branch of itself ends, since each reference is followed once.
+    static func someNode(_ node: AnyValue?, _ resolve: Resolver, seen: [String] = [], _ test: (Node) -> Bool) -> Bool {
+        var seen = seen
+        return some(node, resolve, &seen, 0, test)
+    }
+
+    private static func some(_ node: AnyValue?, _ resolve: Resolver, _ seen: inout [String], _ depth: Int, _ test: (Node) -> Bool) -> Bool {
+        guard let object = JSON.object(node), depth < Engine.maxValueDepth else { return false }
+        if test(object) { return true }
+        if let key = JSON.string(object["schema"]), !seen.contains(key) {
+            seen.append(key)
+            if some(Engine.referenceOf(object, resolve).map { .object($0) }, resolve, &seen, depth + 1, test) { return true }
         }
-        guard !seen.contains(key), let target = resolve.node(key) else { return current }
-        var inner = JSON.object(resolveTree(.object(target), value, adjust, resolve, seen: seen + [key])) ?? [:]
+        var found = false
+        children(object) { child, _, _ in
+            if !found { found = some(child, resolve, &seen, depth + 1, test) }
+        }
+        return found
+    }
+
+    /// Whether a schema has `issues` entries at any depth, or a mutation that writes them, through references too.
+    static func holdsEntries(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            if !(JSON.array(each["issues"]) ?? []).isEmpty { return true }
+            return (JSON.array(each["mutations"]) ?? []).contains { mutation in
+                (JSON.array(JSON.object(mutation)?["operations"]) ?? []).contains { operation in
+                    (JSON.array(JSON.object(operation)?["path"]) ?? []).contains(.string("issues"))
+                }
+            }
+        }
+    }
+
+    /// Whether a schema has mutations that always apply, at any depth, which the build could not apply itself.
+    static func alwaysChanges(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            JSON.array(each["mutations"])?.contains { JSON.object($0)?["conditions"] == .string("*") } ?? false
+        }
+    }
+
+    /// What a schema reads from outside its value, at any depth, through references and what its mutations
+    /// write: the leaves of its mutations' and issue entries' conditions, each alone, and every attribute,
+    /// variable or table its keywords, defaults and entries' params read. Answering them tells whether the
+    /// same value could validate otherwise, without the context itself.
+    struct OutsideReads {
+        var conditions: [AnyValue] = []
+        var sources: [AnyValue] = []
+    }
+
+    /// The parts of a source that read outside the value: an attribute or a variable, and a lookup's table and key.
+    private static func outsideSources(_ source: AnyValue?, _ into: inout [AnyValue]) {
+        guard let object = JSON.object(source), !(object["input"].map { JSON.string($0) != nil } ?? false) else { return }
+        if let lookup = JSON.object(object["lookup"]) {
+            if JSON.object(lookup["table"]) == nil { outsideSources(.object(lookup), &into) }
+            outsideSources(object["key"], &into)
+            return
+        }
+        into.append(.object(object))
+    }
+
+    /// The leaves of conditions that read outside the value, each alone, and the sources compared with it.
+    private static func outsideLeaves(_ conditions: AnyValue?, _ reads: inout OutsideReads, _ depth: Int = 0) {
+        guard depth < Engine.maxValueDepth, let tree = Engine.conditionTree(conditions) else { return }
+        switch tree {
+        case .array(let items): for item in items { outsideLeaves(item, &reads, depth + 1) }
+        case .string(let text): if text != "*" { reads.conditions.append(tree) }
+        case .object(let object):
+            let groups = ["and", "or", "not"].filter { object[$0] != nil }
+            if !groups.isEmpty {
+                for group in groups { outsideLeaves(object[group], &reads, depth + 1) }
+                return
+            }
+            let from = object["valueFrom"]
+            if JSON.string(object["input"]) != nil {
+                // The value's own side is the input, so only the other side reads outside.
+                outsideSources(from, &reads.sources)
+            } else if let fromObject = JSON.object(from), JSON.string(fromObject["input"]) != nil {
+                // Compared with a field, so what the leaf's own side reads is what can change.
+                if case .string(let attribute)? = object["attribute"] {
+                    reads.sources.append(.object(["attribute": .string(attribute)]))
+                } else if case .string(let variable)? = object["variable"] {
+                    var source: Node = ["variable": .string(variable)]
+                    if let feature = object["feature"] { source["feature"] = feature }
+                    if let path = object["path"] { source["path"] = path }
+                    reads.sources.append(.object(source))
+                }
+            } else {
+                reads.conditions.append(tree)
+            }
+        default: break
+        }
+    }
+
+    static func outsideReads(_ node: AnyValue?, _ resolve: Resolver) -> OutsideReads {
+        var reads = OutsideReads()
+        var seen: [Node] = []
+        func collect(_ each: Node) -> Bool {
+            if seen.contains(where: { JSON.sameStorage($0, each) }) { return false }
+            seen.append(each)
+            for keyword in Keywords.names(each) { outsideSources(each[keyword], &reads.sources) }
+            if Keywords.isDefaultRead(each) { outsideSources(JSON.object(each["annotations"])?["default"], &reads.sources) }
+            for list in [each["mutations"], each["issues"]] {
+                for entry in JSON.array(list) ?? [] {
+                    guard let entry = JSON.object(entry) else { continue }
+                    outsideLeaves(entry["conditions"], &reads)
+                    for name in JSON.sorted((JSON.object(entry["params"]) ?? [:]).keys) { outsideSources(JSON.object(entry["params"])?[name], &reads.sources) }
+                }
+            }
+            for write in writesOf(each, resolve) {
+                if let part = write.written.part, JSON.object(part) != nil { _ = someNode(part, resolve, collect) }
+            }
+            return false
+        }
+        _ = someNode(node, resolve, collect)
+        return reads
+    }
+
+    /// Whether conditions read the value at their node, through `input` or a `valueFrom` that reads it.
+    static func readsInputCondition(_ conditions: AnyValue?) -> Bool {
+        var found = false
+        inputs(conditions) { _ in found = true }
+        return found
+    }
+
+    /// A matcher for what describes a schema without an input: conditions that read the input do not
+    /// match, and those that read only the context, or nothing, as `*`, are answered.
+    static func contextOnly(_ match: @escaping Matcher) -> Matcher {
+        { conditions, input in !readsInputCondition(conditions) && match(conditions, input) }
+    }
+
+    /// Whether a schema has mutations, at any depth and through references, whose conditions read the context alone.
+    static func contextMutates(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            JSON.array(each["mutations"])?.contains { mutation in
+                let conditions = JSON.object(mutation)?["conditions"]
+                return conditions != .string("*") && !readsInputCondition(conditions)
+            } ?? false
+        }
+    }
+
+    /// Whether a schema has mutations or variants at any depth, through references, so how its form data reads depends on what was read.
+    static func readsFormAgain(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in !(JSON.array(each["mutations"]) ?? []).isEmpty || Variants.of(each, resolve) != nil }
+    }
+
+    /// Whether a schema has mutations at any depth, through references, which can change how its form data reads.
+    static func holdsMutations(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { !(JSON.array($0["mutations"]) ?? []).isEmpty }
+    }
+
+    /// The keys of the schemas a node references, one through another and through a nullable one's branch.
+    static func referencesOf(_ node: AnyValue?, _ resolve: Resolver) -> [String] {
+        guard let object = JSON.object(node) else { return [] }
+        if let branches = JSON.array(object["oneOf"]) {
+            let others = branches.filter { JSON.object($0)?["const"] != .null }
+            return others.count == 1 ? referencesOf(others[0], resolve) : []
+        }
+        var keys = (JSON.array(object[inlined]) ?? []).compactMap(JSON.string)
+        var current: Node? = object
+        while let reference = current, let key = JSON.string(reference["schema"]), !keys.contains(key) {
+            keys.append(key)
+            current = Engine.referenceOf(reference, resolve)
+        }
+        return keys
+    }
+
+    /// A node's subtree for a value, with the matching mutations applied at every node for the value
+    /// there, and what its keywords read in their place. References are inlined, so each use of a
+    /// schema, such as a billing and a shipping address, resolves for its own value. Items and the
+    /// values of an open object resolve for no value, since each is its own, and keep every variant to
+    /// choose from, as a node does outside a view. `hops` counts the steps taken since the walk last went
+    /// into a field, which a schema that is a variant of itself would take without end.
+    static func resolveTree(
+        _ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver,
+        read: Reader? = nil, around: AnyValue? = nil, open: Bool = false, seen: [String] = [], hops: Int = 0
+    ) -> AnyValue? {
+        let adjusted = adjust(node, value)
+        guard hops <= Engine.maxReferenceDepth, var current = JSON.object(adjusted) else { return adjusted }
+        if let read, !Keywords.names(current).isEmpty || Keywords.isDefaultRead(current) {
+            current = Keywords.describe(current, read, around)
+        }
+        let key = JSON.string(current["schema"])
+        if !open, key == nil, let variant = Variants.variantFor(current, value, resolve) {
+            return resolveTree(.object(variant), value, adjust, resolve, read: read, around: around, open: open, seen: seen, hops: hops + 1)
+        }
+        guard let key else {
+            // What the value's own keys bring is required of it as any key is.
+            if JSON.object(current["dependentRequired"]) != nil {
+                current["required"] = .array(Engine.requiredKeys(current, value).map { .string($0.key) })
+            }
+            let mapped = mapChildren(current) { child, name, many in
+                resolveTree(
+                    child,
+                    many != nil ? nil : name.map { JSON.object(value)?[$0] } ?? value,
+                    adjust, resolve, read: read,
+                    // A field's and an open value's is this object. An item's is the one around its list.
+                    around: name != nil || many == "*" ? value : around,
+                    open: open || many != nil, seen: seen, hops: 0
+                ) ?? child
+            }
+            return .object(mapped ?? current)
+        }
+        guard !seen.contains(key), let target = Engine.referenceOf(current, resolve) else { return .object(current) }
+        var inner = JSON.object(resolveTree(.object(target), value, adjust, resolve, read: read, around: around, open: open, seen: seen + [key], hops: hops + 1)) ?? [:]
         // The reference's own annotations win over the referenced schema's, as they do outside a view.
-        let annotations = (JSON.object(inner["annotations"]) ?? [:]).merging(JSON.object(map["annotations"]) ?? [:]) { _, new in new }
-        inner["annotations"] = .object(annotations)
+        inner["annotations"] = .object(JSON.merged(inner["annotations"], current["annotations"]))
+        inner[inlined] = .array([.string(key)] + (JSON.array(inner[inlined]) ?? []))
         return .object(inner)
     }
 
-    /// How far past the end of a list a value is placed, filling the gap with `null`.
-    private static let maxPadding = 10_000
+    /// Whether a value a mutation writes holds a keyword that reads, at any depth.
+    private static func writesReads(_ value: AnyValue?) -> Bool {
+        switch value {
+        case .array(let items)?: return items.contains { writesReads($0) }
+        case .object(let object)?: return !Keywords.names(object).isEmpty || Keywords.isDefaultRead(object) || object.values.contains { writesReads($0) }
+        default: return false
+        }
+    }
 
-    /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and `*` name no one place.
-    static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue) -> AnyValue {
+    /// Whether a mutation's operation can leave a keyword that reads: one it writes, or one in a node it writes.
+    private static func operationReads(_ operation: Node) -> Bool {
+        let last = JSON.array(operation["path"])?.last
+        let value = operation["value"]
+        if writesReads(value) { return true }
+        if JSON.object(value) != nil, let last, Keywords.read.contains(last.asString() ?? "") || last == .string("default") { return true }
+        return last == .string("annotations") && JSON.object(value).map { Keywords.isDefaultRead(["annotations": .object($0)]) } == true
+    }
+
+    /// Whether a node's own keywords or `default` are read, or can be once one of its mutations matches.
+    private static func holdsReads(_ node: Node) -> Bool {
+        !Keywords.names(node).isEmpty || Keywords.isDefaultRead(node)
+            || (JSON.array(node["mutations"]) ?? []).contains { JSON.array(JSON.object($0)?["operations"])?.contains { operationReads(JSON.object($0) ?? [:]) } ?? false }
+    }
+
+    /// Whether a key of an object requires others, at any depth and through references.
+    static func requiresByKey(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { $0["dependentRequired"] != nil }
+    }
+
+    /// Whether any keyword of a node, at any depth and through references, or any `default` beside
+    /// them, is read rather than written, or can be once a mutation matches, so what describes the node
+    /// depends on the context.
+    static func readsValues(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve, holdsReads)
+    }
+
+    /// Whether a node's answers follow the context, at any depth and through references: through what
+    /// its keywords read, or through a condition of its mutations or issues that reads more than the
+    /// value validated.
+    static func followsContext(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            holdsReads(each) || ["mutations", "issues"].contains { list in
+                JSON.array(each[list])?.contains { Engine.readsOutside(JSON.object($0)?["conditions"]) } ?? false
+            }
+        }
+    }
+
+    /// How far past the end of a list a value is placed, filling the gap with `null`.
+    private static let maxPadding = 1_024
+
+    /// Whether `place` can put a value at a path in the values, which it cannot for an index far past the end of a list.
+    static func canPlace(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>) -> Bool {
+        if steps.count > Paths.maxSteps { return false }
+        var current = values
+        for step in steps {
+            switch step {
+            case .key(let key): current = JSON.object(current)?[key]
+            case .index(let index):
+                let list = JSON.array(current) ?? []
+                if index > list.count + maxPadding { return false }
+                current = index < list.count ? list[index] : nil
+            default: return true
+            }
+        }
+        return true
+    }
+
+    /// Whether two values are one: the same list or map, or equal otherwise.
+    static func unchanged(_ first: AnyValue?, _ second: AnyValue?) -> Bool {
+        switch (first, second) {
+        case (nil, nil): return true
+        case (let a?, let b?): return JSON.sameStorage(a, b)
+        default: return false
+        }
+    }
+
+    /// Values with a value at a path, so the fields around it read as they will: the values themselves
+    /// where they hold it already, as they do for every field of a form but the one that changes, or a
+    /// copy. `[]` and `*` name no one place.
+    static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue?) -> AnyValue? {
         guard let step = steps.first else { return value }
         let rest = steps.dropFirst()
         switch step {
         case .key(let key):
             var copy = JSON.object(values) ?? [:]
-            copy[key] = place(copy[key], rest, value)
+            let held = copy[key]
+            let placed = place(held, rest, value)
+            if unchanged(held, placed), JSON.object(values) != nil { return values }
+            copy[key] = placed
             return .object(copy)
         case .index(let index):
             var list = JSON.array(values) ?? []
             // An index far beyond the list names no place a form could fill, and padding up to it would
             // allocate that much, so the values stay as they are.
-            guard index <= list.count + maxPadding else { return values ?? .null }
+            guard index <= list.count + maxPadding else { return values }
+            let held = index < list.count ? list[index] : nil
+            let placed = place(held, rest, value)
+            if index < list.count, unchanged(held, placed ?? .null) { return values }
             while list.count <= index { list.append(.null) }
-            list[index] = place(list[index], rest, value)
+            list[index] = placed ?? .null
             return .array(list)
         default:
-            return values ?? .null
+            return values
         }
     }
 
     /// Calls back with the input paths conditions read, in `input` and `valueFrom`, through every group.
     static func inputs(_ conditions: AnyValue?, _ found: (String) -> Void) {
-        var conditions = conditions
-        // Datafiles can carry conditions as JSON text, as features' are.
-        if case .string(let text)? = conditions {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") || trimmed.hasPrefix("\""),
-                  let parsed = try? JSONDecoder().decode(AnyValue.self, from: Data(trimmed.utf8)) else { return }
-            conditions = parsed
-        }
-        if let items = JSON.array(conditions) {
-            for item in items { inputs(item, found) }
-            return
-        }
-        guard let map = JSON.object(conditions) else { return }
-        if let path = JSON.string(map["input"]) { found(path) }
-        if let path = JSON.string(JSON.object(map["valueFrom"])?["input"]) { found(path) }
-        for group in ["and", "or", "not"] { inputs(map[group], found) }
+        inputs(conditions, found, depth: 0)
     }
 
-    /// The fields, relative to a node, that the conditions of its mutations and
-    /// issues read, at any depth and through references, as `field` takes paths:
-    /// `accountType`, `address.country` or `items[].room`.
-    static func reads(_ node: AnyValue?, _ resolve: Resolver) -> [String] {
+    private static func inputs(_ conditions: AnyValue?, _ found: (String) -> Void, depth: Int) {
+        guard depth < Engine.maxValueDepth, let tree = Engine.conditionTree(conditions) else { return }
+        if let items = JSON.array(tree) {
+            for item in items { inputs(item, found, depth: depth + 1) }
+            return
+        }
+        guard let map = JSON.object(tree) else { return }
+        if let path = JSON.string(map["input"]) { found(path) }
+        if let path = JSON.string(JSON.object(map["valueFrom"])?["input"]) { found(path) }
+        for group in ["and", "or", "not"] { inputs(map[group], found, depth: depth + 1) }
+    }
+
+    // MARK: What a mutation writes
+
+    /// The part of a node that a mutation's operation writes.
+    struct Written {
+        /// The field it writes into, relative to the mutation's node, or an empty path for that node.
+        var at = ""
+        /// The object that field sits in, when it is not the mutation's node itself.
+        var owner: String?
+        /// What the field's node holds where nothing matches.
+        var before: AnyValue?
+        /// The path left inside the field's node: empty when the whole node is written.
+        var rest: [AnyValue] = []
+        /// The field's node as the operation writes it, with nothing but what it writes.
+        var part: AnyValue?
+        /// Whether the field is one branch's of the object's `oneOf`, so choosing another takes it away.
+        var inBranch = false
+        /// The schemas its path goes past, each with the field that references it.
+        var past: [(at: String, node: Node)] = []
+    }
+
+    struct Write {
+        let mutation: Node
+        let operation: Node
+        let written: Written
+    }
+
+    /// A field path joined as `readsOf` writes them: dots between keys.
+    static func join(_ at: String, _ path: String) -> String { at.isEmpty ? path : "\(at).\(path)" }
+
+    /// A dot path, as conditions and entries write the fields they read, from a node's path, written as `field`
+    /// takes paths, a key quoted where a path would read it otherwise.
+    static func joinDots(_ at: String, _ path: String) -> String {
+        if path.isEmpty { return at }
+        return path.split(separator: ".", omittingEmptySubsequences: false).reduce(at) { joinKey($0, String($1)) }
+    }
+
+    /// A key after a path, quoted where a path would read it otherwise.
+    static func joinKey(_ at: String, _ key: String) -> String { Paths.joinKey(at, key) }
+
+    /// A path relative to a node, which may be the node's own or start at its items, joined to the node's.
+    static func placed(_ at: String, _ path: String) -> String {
+        if path.isEmpty { return at }
+        return path.hasPrefix("[") ? at + path : join(at, path)
+    }
+
+    /// The operations that write one item into a list, where the others write what their path names.
+    private static let addsItem: [AnyValue] = [.string("append"), .string("prepend"), .string("appendUnique")]
+
+    /// Follows an operation's path through `properties`, `items` and references to the field it writes into.
+    private static func writtenBy(_ operation: Node, _ node: Node, _ resolve: Resolver) -> Written {
+        let path = JSON.array(operation["path"]) ?? []
+        var written = Written(before: .object(node))
+        var index = 0
+        var entered = false
+        while index < path.count {
+            let next = index + 1 < path.count ? path[index + 1] : nil
+            var passed: [Node] = []
+            var each = written.before
+            while let reference = JSON.object(each), JSON.string(reference["schema"]) != nil {
+                each = Engine.referenceOf(reference, resolve).map { .object($0) }
+                guard let target = JSON.object(each), !passed.contains(where: { $0 == target }) else { break }
+                passed.append(target)
+                written.past.append((written.at, target))
+            }
+            written.before = Engine.followNode(written.before, resolve).map { .object($0) }
+            if path[index] == .string("properties"), case .string(let name)? = next {
+                written.owner = written.at
+                written.at = joinKey(written.at, name)
+                written.before = JSON.object(JSON.object(written.before)?["properties"])?[name]
+                written.inBranch = entered
+                entered = false
+                index += 2
+            } else if path[index] == .string("items") {
+                written.at += "[]"
+                written.before = JSON.object(written.before)?["items"]
+                written.inBranch = false
+                entered = false
+                index += 1
+            } else if path[index] == .string("oneOf"), case .int(let branch)? = next, index + 2 < path.count {
+                // A branch's fields sit where the node's do. A whole branch is a change to the list.
+                let branches = JSON.array(JSON.object(written.before)?["oneOf"])
+                written.before = branches.flatMap { $0.indices.contains(branch) ? $0[branch] : nil }
+                entered = true
+                index += 2
+            } else {
+                break
+            }
+        }
+        written.rest = Array(path[index...])
+        var part = operation["value"]
+        if let op = operation["op"], addsItem.contains(op) { part = .array([part ?? .null]) }
+        for key in written.rest.reversed() {
+            if case .string(let name) = key { part = .object([name: part ?? .null]) } else { part = .array([part ?? .null]) }
+        }
+        written.part = part
+        return written
+    }
+
+    /// Every operation of a node's mutations, with its mutation and what it writes.
+    static func writesOf(_ node: Node, _ resolve: Resolver) -> [Write] {
+        var writes: [Write] = []
+        for item in JSON.array(node["mutations"]) ?? [] {
+            guard let mutation = JSON.object(item) else { continue }
+            for each in JSON.array(mutation["operations"]) ?? [] {
+                guard let operation = JSON.object(each), JSON.array(operation["path"]) != nil else { continue }
+                writes.append(Write(mutation: mutation, operation: operation, written: writtenBy(operation, node, resolve)))
+            }
+        }
+        return writes
+    }
+
+    /// The object around the field an operation writes into, whose fields a lookup there reads.
+    static func ownerOf(_ at: String, _ written: Written, _ owner: String?) -> String? {
+        written.owner.map { placed(at, $0) } ?? owner
+    }
+
+    // MARK: Reads and dependents
+
+    /// The fields, relative to a node, that its rules read beside the one they judge: those the
+    /// conditions of its mutations and issues name, those that bring others through
+    /// `dependentRequired`, and those a keyword looks up its value by, at any depth and through
+    /// references, as `field` takes paths: `accountType`, `address.country` or `items[].room`.
+    static func readsOf(_ node: AnyValue?, _ resolve: Resolver) -> [String] {
         var reads: [String] = []
-        func join(_ at: String, _ path: String) -> String { at.isEmpty ? path : "\(at).\(path)" }
-        func visit(_ node: AnyValue?, _ at: String, _ seen: [String]) {
-            guard let current = JSON.object(node) else { return }
+        func add(_ read: String) { if !reads.contains(read) { reads.append(read) } }
+        func visit(_ node: AnyValue?, _ at: String, _ seen: [String], _ owner: String?, _ depth: Int) {
+            guard depth < Engine.maxValueDepth, let current = JSON.object(node) else { return }
+            // A lookup's key is a field beside this one, which nothing names from the field itself.
+            if let owner {
+                for keyword in Keywords.names(current) { Keywords.inputs(current[keyword]) { add(joinDots(owner, $0)) } }
+            }
             for list in ["mutations", "issues"] {
-                for entry in JSON.array(current[list]) ?? [] {
-                    inputs(JSON.object(entry)?["conditions"]) { path in
-                        let joined = join(at, path)
-                        if !reads.contains(joined) { reads.append(joined) }
-                    }
-                }
+                for entry in JSON.array(current[list]) ?? [] { inputs(JSON.object(entry)?["conditions"]) { add(joinDots(at, $0)) } }
+            }
+            // What a mutation writes reads once it matches, as what the node holds does.
+            for write in writesOf(current, resolve) {
+                visit(write.written.part, placed(at, write.written.at), seen, ownerOf(at, write.written, owner), depth + 1)
+            }
+            // What tells variants apart is read, to know which fields there are.
+            if let variants = Variants.of(current, resolve) { add(joinKey(at, variants.key)) }
+            // A key that brings others is read, to know whether they are required.
+            if let dependent = JSON.object(current["dependentRequired"]) {
+                for trigger in JSON.sorted(dependent.keys) { add(joinKey(at, trigger)) }
             }
             if let key = JSON.string(current["schema"]), !seen.contains(key) {
-                visit(resolve.node(key).map { .object($0) }, at, seen + [key])
+                visit(Engine.referenceOf(current, resolve).map { .object($0) }, at, seen + [key], owner, depth + 1)
             }
-            // Children in a stable order, since Swift's dictionaries have none.
-            if let properties = JSON.object(current["properties"]) {
-                for key in JSON.sorted(properties.keys) { visit(properties[key], join(at, key), seen) }
+            children(current) { child, name, many in
+                visit(
+                    child,
+                    name.map { joinKey(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at),
+                    seen,
+                    name != nil || many == "*" ? at : owner,
+                    depth + 1
+                )
             }
-            if let items = current["items"] { visit(items, at + "[]", seen) }
-            if let additional = current["additionalProperties"] { visit(additional, join(at, "*"), seen) }
-            for branch in JSON.array(current["oneOf"]) ?? [] { visit(branch, at, seen) }
         }
-        visit(node, "", [])
+        visit(node, "", [], nil, 0)
         return reads
+    }
+
+    // MARK: Progress
+
+    /// Whether a value is one of a field's choices now, or the field has none. A list of choices is,
+    /// while one of its items still is.
+    private static func isChoice(_ field: AnyValue?, _ value: AnyValue, _ resolve: Resolver) -> Bool {
+        let options = Derived.options(field, resolve)
+        if options.isEmpty { return true }
+        let offered = { (item: AnyValue) in options.contains { JSON.same($0.value, item) } }
+        if case .array(let items) = value { return items.contains(where: offered) }
+        return offered(value)
+    }
+
+    /// The fields required now in a value, by dots with each row's index, with each node's matching
+    /// mutations applied for the value at it, inside the objects, open keys and rows the value holds,
+    /// and those of them without a value. A field that is absent is not there, as validation reads it.
+    static func progressOf(_ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver, read: Reader? = nil) -> SchemaProgress {
+        var required: [String] = []
+        var missing: [String] = []
+        // `seen` is the schemas followed at this place in the value, which going deeper into it starts
+        // again, so a schema that holds itself counts at every depth, as far as validating follows one.
+        func visit(_ current: AnyValue?, _ at: String, _ value: AnyValue?, _ depth: Int = 0, _ seen: [String] = []) {
+            guard depth <= Engine.maxReferenceDepth else { return }
+            var resolved = adjust(current, value)
+            var followed = seen
+            while let reference = JSON.object(resolved), let key = JSON.string(reference["schema"]) {
+                if followed.contains(key) { return }
+                followed.append(key)
+                resolved = adjust(Engine.referenceOf(reference, resolve).map { .object($0) }, value)
+            }
+            // The variant the value says it is, or the branch that takes it, such as a nullable object's.
+            guard let rules = JSON.object(resolved) else { return }
+            if let variant = Variants.variantFor(rules, value, resolve) {
+                return visit(.object(variant), at, value, depth, followed)
+            }
+            if JSON.array(rules["oneOf"]) != nil, let value, let branch = Engine.soleBranch(rules, value, resolve) {
+                return visit(branch, at, value, depth, followed)
+            }
+            if let list = JSON.array(value) {
+                guard let items = rules["items"] else { return }
+                for (index, item) in list.enumerated() { visit(items, join(at, String(index)), item, depth + 1) }
+                return
+            }
+            guard case .object(let object)? = value else { return }
+            let properties = JSON.object(rules["properties"])
+            let keys = Engine.requiredKeys(rules, value)
+            let asked = Set(keys.map(\.key))
+            for (name, _) in keys {
+                let field = properties?[name]
+                // An object is no field to fill: its own required fields are, below.
+                if JSON.object(field)?["excluded"] == .bool(true) || Reading.holdsObject(field, resolve) { continue }
+                let path = joinKey(at, name)
+                let given = object[name]
+                required.append(path)
+                // The choices it has now, such as those a lookup by another field gives.
+                var choices = field
+                if let read, let object = JSON.object(field), !Keywords.names(object).isEmpty { choices = .object(Keywords.describe(object, read, value)) }
+                if given == nil || given == .array([]) || !isChoice(choices, given!, resolve) { missing.append(path) }
+            }
+            // In name order, which every SDK can follow whatever its maps keep. A required object
+            // nothing was entered for counts what it asks for.
+            for name in JSON.sorted((properties ?? [:]).keys) {
+                let field = properties![name]
+                if let child = object[name] { visit(field, joinKey(at, name), child, depth + 1) }
+                else if asked.contains(name), JSON.object(field)?["excluded"] != .bool(true), Reading.holdsObject(field, resolve) {
+                    visit(field, joinKey(at, name), .object([:]), depth + 1, followed)
+                }
+            }
+            if let values = rules["additionalProperties"], case .object = values {
+                for name in JSON.sorted(object.keys) where properties.flatMap({ JSON.entry($0, name) }) == nil {
+                    visit(values, joinKey(at, name), object[name], depth + 1)
+                }
+            }
+        }
+        visit(node, "", value)
+        return SchemaProgress(required: required, missing: missing)
     }
 }

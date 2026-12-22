@@ -45,6 +45,7 @@ public final class Featurevisor: @unchecked Sendable {
     private var stickyFeatures: StickyFeatures?
     private var stickyVariables: StickyVariables?
     private var stateGeneration: UInt64 = 0
+    private var datafileGeneration: UInt64 = 0
     /// The identity of the sticky maps an evaluation begins with. A session compares it only with
     /// the tokens of maps a module puts in their place, which are new each time, and tells this
     /// instance's maps before and after a setter by `stateGeneration`, so one identity serves every
@@ -138,6 +139,7 @@ public final class Featurevisor: @unchecked Sendable {
             self.datafile = storedDatafile
             self.evaluationData = newInstanceEvaluationDataProvider
             stateGeneration &+= 1
+            datafileGeneration &+= 1
             return true
         }
         guard accepted else { return false }
@@ -272,7 +274,7 @@ public final class Featurevisor: @unchecked Sendable {
     }
 
     private func getModuleApi(_ module: FeaturevisorModule) -> FeaturevisorModuleApi {
-        FeaturevisorModuleApi(
+        var api = FeaturevisorModuleApi(
             getRevision: { [weak self] in
                 self?.getRevision() ?? "unknown"
             },
@@ -315,6 +317,16 @@ public final class Featurevisor: @unchecked Sendable {
                 guard let self else { return [] }
                 return self.lock.withLock { self.datafile.section(section).map { Array($0.keys) } ?? [] }
             },
+            findUnsupportedCondition: { conditions, readers in
+                // Text that is no JSON, such as a segment key, is a construct every SDK knows.
+                var tree = conditions
+                if case .string(let text) = conditions {
+                    guard let first = text.unicodeScalars.first(where: { !$0.properties.isWhitespace }), first == "{" || first == "[" || first == "\"",
+                          let parsed = try? JSONDecoder().decode(AnyValue.self, from: Data(text.utf8)) else { return nil }
+                    tree = parsed
+                }
+                return findUnsupportedCondition(tree, readers: readers)
+            },
             matchConditions: { [weak self] conditions, context, options in
                 self?.matchPackageConditions(conditions, context: context, options: options, module: module) ?? false
             },
@@ -330,6 +342,16 @@ public final class Featurevisor: @unchecked Sendable {
                 return self.answerPackage(request, body)
             }
         )
+        api.getDatafileGeneration = { [weak self] in
+            guard let self else { return 0 }
+            return self.lock.withLock { self.datafileGeneration }
+        }
+        api.getGeneration = { [weak self] in
+            guard let self else { return 0 }
+            // Both only grow, so their sum does.
+            return self.lock.withLock { self.stateGeneration } &+ self.modulesManager.getRevision()
+        }
+        return api
     }
 
     /// The options a package's evaluation of its own entry begins with, in a session of its own
@@ -370,44 +392,74 @@ public final class Featurevisor: @unchecked Sendable {
                 details: ["type": .string(request.type), "key": .string(request.key)]
             ))
         }
-        body(PackageEvaluationScope(context: evaluated.dependencies.context) { [weak self] conditions, readers in
-            do {
-                let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
-                try session.throwIfFatal()
-                return matched
-            } catch {
-                session.clearFatal()
-                self?.reportPackageError(error, type: request.type, key: request.key)
-                return false
+        body(PackageEvaluationScope(
+            context: evaluated.dependencies.context,
+            matchConditions: { [weak self] conditions, readers in
+                do {
+                    let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
+                    try session.throwIfFatal()
+                    return matched
+                } catch {
+                    session.clearFatal()
+                    self?.reportPackageError(error, type: request.type, key: request.key)
+                    return false
+                }
+            },
+            read: { [weak self] source in
+                do {
+                    let value = try packageRead(source, options: evaluated)
+                    try session.throwIfFatal()
+                    return value
+                } catch {
+                    session.clearFatal()
+                    self?.reportPackageError(error, message: "read failed", type: request.type, key: request.key)
+                    return nil
+                }
             }
-        })
+        ))
     }
 
     /// A package's answer for its own entry, through every phase: `beforeEvaluation`, the body,
     /// `afterEvaluation` and, once the session has ended, `observeEvaluation`. The first failure,
     /// in any phase, is kept, and the evaluation answers `.error` with it.
+    ///
+    /// Where no module takes part in evaluations, nothing is made for the body until it asks: the
+    /// context copy, the session and the options come with the first condition or read, so a
+    /// package whose rules read nothing pays for none of them.
     private func answerPackage(
         _ request: PackageEvaluationRequest,
         _ body: (PackageAnswerScope) throws -> PackageAnswer
     ) -> Evaluation {
-        let options = packageOptions(request)
-        let session = options.dependencies.session
-        let ownsRoot = session.beginRoot(options.dependencyOf!)
-        // Holds the options after every beforeEvaluation, which apply whole or not at all.
+        let entry = DependencyEntry(type: request.type, key: request.key)
         var state: PackageAnswerState?
         var evaluation: Evaluation
         // The observers as the after phase found them, kept while no afterEvaluation runs.
         var observers: [ModuleObserver]?
+        // The options as asked for, before any module's `beforeEvaluation`, which a failed phase falls back to.
+        var asked: EvaluateOptions?
+        var askedOwns = false
         do {
-            let scope = PackageAnswerState(options: try beforeModules(options))
+            let scope: PackageAnswerState
+            if modulesManager.getEvaluationModules().isEmpty {
+                // Nothing took part before the body, and these options are read from the instance
+                // when needed, so there is nothing to run or refresh.
+                scope = PackageAnswerState(make: { [unowned self] in self.packageOptions(request) },
+                                           context: { [unowned self] in self.getContext(request.context) })
+            } else {
+                let options = packageOptions(request)
+                asked = options
+                askedOwns = options.dependencies.session.beginRoot(options.dependencyOf!)
+                scope = PackageAnswerState(options: try beforeModules(options), ownsRoot: askedOwns)
+                askedOwns = false
+            }
             state = scope
-            let answer = try body(PackageAnswerScope(context: scope.options.dependencies.context, state: scope))
+            let answer = try body(PackageAnswerScope(context: [:], state: scope))
             // A failed condition fails the answer whatever the body did with it.
             if let failure = scope.failure { throw failure }
             // An error is thrown, so it has its error and its diagnostic, and afterEvaluation never gets it.
             if answer.reason == "error" { throw PackageAnswerError(type: request.type, key: request.key) }
             // Text naming one of the SDK's own reasons is that reason, so a `switch` matches it.
-            evaluation = Evaluation(entry: options.entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason), details: answer.details)
+            evaluation = Evaluation(entry: entry, reason: EvaluationReason(rawValue: answer.reason) ?? .package(answer.reason), details: answer.details)
             let membership = modulesManager.getMembership()
             observers = membership.observers
             for module in membership.evaluation {
@@ -415,12 +467,12 @@ public final class Featurevisor: @unchecked Sendable {
                 observers = nil
                 evaluation = try after(evaluation, scope.options)
                 // A new evaluation keeps the entry's key, before the next module or an observer sees it.
-                evaluation.keepKey(of: options)
+                evaluation.keepKey(of: asked ?? scope.options)
             }
         } catch {
             observers = nil
             let failure = state?.failure ?? error
-            evaluation = Evaluation(entry: options.entry, reason: .error, error: errorText(failure))
+            evaluation = Evaluation(entry: entry, reason: .error, error: errorText(failure))
             // Every subscriber hears it, the package's own module included, as in JavaScript.
             reportDiagnostic(FeaturevisorDiagnostic(
                 level: .error,
@@ -430,28 +482,34 @@ public final class Featurevisor: @unchecked Sendable {
                 details: ["type": .string(request.type), "key": .string(request.key)]
             ))
         }
-        if ownsRoot {
-            session.endRoot()
-            options.dependencies.stickySource?.clear()
-        }
         let observing = observers ?? modulesManager.getObservers()
-        if !observing.isEmpty {
+        // Observers see the context the modules left, so the options exist for them.
+        if !observing.isEmpty, let state, !state.isMade { _ = state.options }
+        state?.end()
+        if askedOwns, let asked {
+            // A module's `beforeEvaluation` failed, so no state holds the root.
+            asked.dependencies.session.endRoot()
+            asked.dependencies.stickySource?.clear()
+        }
+        if !observing.isEmpty, let state, state.isMade {
             // The context the modules left, or the one it began with when their phase failed.
-            let context = state?.options.dependencies.context ?? options.dependencies.context
-            observe(evaluation, by: observing, source: .application, context: context, dependencies: options.dependencies)
+            let options = state.options
+            observe(evaluation, by: observing, source: .application, context: options.dependencies.context, dependencies: options.dependencies)
+        } else if !observing.isEmpty, let asked {
+            observe(evaluation, by: observing, source: .application, context: asked.dependencies.context, dependencies: asked.dependencies)
         }
         return evaluation
     }
 
     /// A package's condition that could not be answered, reported by the instance, as JavaScript
     /// reports it, so every subscriber hears it, the calling module's own included.
-    private func reportPackageError(_ error: Error, type: String, key: String?) {
+    private func reportPackageError(_ error: Error, message: String = "matchConditions failed", type: String, key: String?) {
         var details: [String: AnyValue] = ["type": .string(type)]
         if let key { details["key"] = .string(key) }
         reportDiagnostic(FeaturevisorDiagnostic(
             level: .error,
             code: "evaluation_error",
-            message: "matchConditions failed",
+            message: message,
             originalError: errorText(error),
             details: details
         ))

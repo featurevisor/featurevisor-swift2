@@ -33,31 +33,66 @@ public final class Schemas: @unchecked Sendable {
             if let handle = handles[key] { return handle }
             let handle = SchemaHandle(store: store, instanceOptions: options, key: key, options: nil)
             // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
-            if store.entry(key) != nil { handles[key] = handle }
+            // Bounded, since a request can name any key.
+            if store.entry(key) != nil {
+                if handles.count >= 1024 { handles.removeAll() }
+                handles[key] = handle
+            }
             return handle
         }
     }
 
-    public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> ValidationResult {
+    /// Validates a value against a schema, as its handle's `validate` does.
+    public func validate(_ key: String, _ value: AnyValue, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
-    public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> ValidationResult {
+    /// Validates anything `Encodable` against a schema.
+    public func validate<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> SchemaResult {
         get(key).validate(value, context: context)
     }
 
+    /// Whether a value passes a schema.
     public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) -> Bool {
         get(key).isValid(value, context: context)
     }
 
+    /// Whether anything `Encodable` passes a schema.
     public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) -> Bool {
         get(key).isValid(value, context: context)
     }
 
-    /// The value, or a `SchemaValidationError` with the issues found.
+    /// The value as the rules read it, which `validate` answers with, or a `SchemaError` with the
+    /// issues found. A request's `Codable` struct comes back as the values the package works with.
     @discardableResult
-    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> T {
-        try get(key).parse(value, context: context)
+    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> AnyValue {
+        try get(key).parse(value, context: context) ?? .null
+    }
+
+    /// Whether a value passes a schema, waiting for every check in code.
+    public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) async throws -> Bool {
+        try await get(key).isValid(value, context: context)
+    }
+
+    /// Whether anything `Encodable` passes a schema, waiting for every check in code.
+    public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> Bool {
+        try await get(key).isValid(value, context: context)
+    }
+
+    /// `parse`, waiting for every check in code.
+    @discardableResult
+    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> AnyValue {
+        try await get(key).parse(value, context: context) ?? .null
+    }
+
+    /// `parse` into a type of your own, waiting for every check in code.
+    public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) async throws -> Output {
+        try await get(key).parse(value, as: type, context: context)
+    }
+
+    /// What `parse` answers with, decoded into a type of your own, from the value as the rules read it.
+    public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) throws -> Output {
+        try get(key).parse(value, as: type, context: context)
     }
 
     /// The keys of the schemas the datafile carries.

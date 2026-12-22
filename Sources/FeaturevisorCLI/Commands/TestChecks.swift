@@ -834,6 +834,8 @@ private func referenceLabel(_ reference: [String: Any], ownerVariable: String?) 
 private func checkError(_ message: String) -> NSError { NSError(domain: "FeaturevisorCLICheck", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 
 private func portableDate(_ value: String) -> Date? {
+    // A date alone is midnight UTC of that day.
+    let value = value.utf16.count == 10 ? value + "T00:00:00Z" : value
     let pattern = #"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$"#
     guard let regex = try? NSRegularExpression(pattern: pattern),
           let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) else { return nil }

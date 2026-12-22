@@ -22,19 +22,39 @@ enum Messages {
     /// What wording an instance and a form bring, for one validation.
     struct Sources {
         /// A form's messages by message path, joined.
-        let form: [String: [IssueCode: SchemaMessage]]
-        let app: [IssueCode: SchemaMessage]
+        let form: [String: [IssueCode: Message]]
+        let app: [IssueCode: Message]
         let info: MessageInfo
     }
 
     static let separator = "\u{1F}"
 
     /// A form's messages by their message path, joined, as `choose` looks them up.
-    static func formMessages(_ messages: [String: [IssueCode: SchemaMessage]]) -> [String: [IssueCode: SchemaMessage]] {
-        var byPath: [String: [IssueCode: SchemaMessage]] = [:]
+    static func formMessages(_ messages: [String: [IssueCode: Message]]) -> [String: [IssueCode: Message]] {
+        var byPath: [String: [IssueCode: Message]] = [:]
         for (field, codes) in messages {
             byPath[Paths.messagePath(field).joined(separator: separator), default: [:]].merge(codes) { _, new in new }
         }
+        return byPath
+    }
+
+    /// A form's messages in both shapes as one map by message path, joined: the nested ones read as
+    /// `field` reads a path, so `address.city` written out and `address` holding `city` word one field.
+    static func formMessages(_ messages: [String: [IssueCode: Message]], nested: [String: FormMessage]) -> [String: [IssueCode: Message]] {
+        var byPath = formMessages(messages)
+        func walk(_ tree: [String: FormMessage], _ path: String) {
+            var codes: [IssueCode: Message] = [:]
+            var fields: [(String, [String: FormMessage])] = []
+            for (name, value) in tree {
+                switch value {
+                case .message(let message): codes[IssueCode(rawValue: name)] = message
+                case .fields(let inner): fields.append((name, inner))
+                }
+            }
+            if !codes.isEmpty { byPath[Paths.messagePath(path).joined(separator: separator), default: [:]].merge(codes) { _, new in new } }
+            for (name, inner) in fields.sorted(by: { JSON.precedes($0.0, $1.0) }) { walk(inner, path.isEmpty ? name : "\(path).\(name)") }
+        }
+        walk(nested, "")
         return byPath
     }
 
@@ -84,7 +104,8 @@ enum Messages {
         return out
     }
 
-    private static func apply(_ message: SchemaMessage, _ params: [String: AnyValue], _ info: MessageInfo) -> String {
+    /// What a message says, or nil for a function that answers no text, which the next message then words.
+    private static func apply(_ message: Message, _ params: [String: AnyValue], _ info: MessageInfo) -> String? {
         switch message {
         case .template(let template): return fill(template, params)
         case .custom(let format): return format(params, info)
@@ -116,8 +137,61 @@ enum Messages {
         JSON.number(count) == 1 ? "item" : "items"
     }
 
-    /// The default wording of each issue, in lint's English.
-    static func defaultMessage(_ code: IssueCode, _ params: [String: AnyValue], _ path: [PathKey]) -> String {
+    private static func characters(_ count: AnyValue?) -> String {
+        JSON.number(count) == 1 ? "character" : "characters"
+    }
+
+    private static let formats: [String: String] = [
+        "date": "a date such as 2026-01-31",
+        "date-time": "a timestamp such as 2026-01-31T09:00:00Z",
+        "semver": "a version such as 1.2.3",
+    ]
+
+    /// What a value of each type is to someone filling in a form.
+    private static let kinds: [String: String] = ["string": "text", "integer": "a whole number", "number": "a number", "boolean": "yes or no"]
+
+    /// The choices an `enum` names, or nil for none, as for an option source or a list read from a table
+    /// with no entry: their titles when every one has one, since those are what a person picks from.
+    private static func choices(_ params: [String: AnyValue]) -> String? {
+        guard let listed = JSON.array(params["titles"] ?? params["options"]), !listed.isEmpty else { return nil }
+        return listed.map { JSON.string($0) ?? JSON.stringify($0) }.joined(separator: ", ")
+    }
+
+    /// The default wording for a field that has a title: what is wrong, in the words of the form it is
+    /// in. What was found stays in the issue's params, since whoever typed it can see it.
+    private static func titledMessage(_ title: String, _ code: IssueCode, _ params: [String: AnyValue]) -> String? {
+        switch code {
+        case .type:
+            return JSON.string(params["type"]).flatMap { kinds[$0] }.map { "\(title) must be \($0)." } ?? "\(title) is not valid."
+        case .const:
+            // A box that has to be ticked.
+            return params["const"] == .bool(true) ? "\(title) is required." : "\(title) must be \(params["const"].map(formatParam) ?? "")."
+        case .enum:
+            return choices(params).map { "\(title) must be one of \($0)." } ?? "\(title) is not one of its choices."
+        case .minimum: return "\(title) must be at least \(text(params["minimum"]))."
+        case .maximum: return "\(title) must be at most \(text(params["maximum"]))."
+        case .exclusiveMinimum: return "\(title) must be more than \(text(params["exclusiveMinimum"]))."
+        case .exclusiveMaximum: return "\(title) must be less than \(text(params["exclusiveMaximum"]))."
+        case .multipleOf: return "\(title) must be a multiple of \(text(params["multipleOf"]))."
+        case .minLength: return "\(title) must be at least \(text(params["minLength"])) \(characters(params["minLength"])) long."
+        case .maxLength: return "\(title) must be at most \(text(params["maxLength"])) \(characters(params["maxLength"])) long."
+        case .pattern: return "\(title) is not in the expected format."
+        case .format: return "\(title) must be \(JSON.string(params["format"]).flatMap { formats[$0] } ?? "undefined")."
+        case .minItems: return "\(title) must have at least \(text(params["minItems"])) \(items(params["minItems"]))."
+        case .maxItems: return "\(title) must have at most \(text(params["maxItems"])) \(items(params["maxItems"]))."
+        case .uniqueItems: return "\(title) must not have the same item twice."
+        case .required: return "\(title) is required."
+        case .oneOf, .refine: return "\(title) is not valid."
+        case .refineError: return "\(title) could not be checked."
+        default: return nil
+        }
+    }
+
+    /// The default wording of each issue: a titled field's own, or else lint's English, which names the
+    /// path and what was found for whoever wrote the code.
+    static func defaultMessage(_ code: IssueCode, _ params: [String: AnyValue], _ path: [PathKey], _ mpath: [String]) -> String {
+        // A schema's own title names the whole form, not a field in it.
+        if !mpath.isEmpty, case .string(let title)? = params["title"], let titled = titledMessage(title, code, params) { return titled }
         let at = subject(path)
         switch code {
         case .type:
@@ -126,23 +200,25 @@ enum Messages {
             return "\(at) must equal \(JSON.stringify(params["const"]))."
         case .enum:
             // An option source's lookup knows no list to name.
-            guard let listed = JSON.array(params["titles"] ?? params["options"]) else { return "\(at) is not one of its choices." }
-            let names = listed.map { JSON.string($0) ?? JSON.stringify($0) }
-            return "\(at) must be one of \(names.joined(separator: ", "))."
+            return choices(params).map { "\(at) must be one of \($0)." } ?? "\(at) is not one of its choices."
         case .minimum:
             return "\(at) must be at least \(text(params["minimum"])) (got \(text(params["value"])))."
         case .maximum:
             return "\(at) must be at most \(text(params["maximum"])) (got \(text(params["value"])))."
+        case .exclusiveMinimum:
+            return "\(at) must be more than \(text(params["exclusiveMinimum"])) (got \(text(params["value"])))."
+        case .exclusiveMaximum:
+            return "\(at) must be less than \(text(params["exclusiveMaximum"])) (got \(text(params["value"])))."
+        case .multipleOf:
+            return "\(at) must be a multiple of \(text(params["multipleOf"])) (got \(text(params["value"])))."
         case .minLength:
-            return "\(at) must be at least \(text(params["minLength"])) characters long (got \(text(params["length"])))."
+            return "\(at) must be at least \(text(params["minLength"])) \(characters(params["minLength"])) long (got \(text(params["length"])))."
         case .maxLength:
-            return "\(at) must be at most \(text(params["maxLength"])) characters long (got \(text(params["length"])))."
+            return "\(at) must be at most \(text(params["maxLength"])) \(characters(params["maxLength"])) long (got \(text(params["length"])))."
         case .pattern:
             return "\(at) does not match the expected pattern."
         case .format:
-            return JSON.string(params["format"]) == "date-time"
-                ? "\(at) must be a timestamp such as 2026-01-31T09:00:00Z."
-                : "\(at) must be a version such as 1.2.3."
+            return "\(at) must be \(JSON.string(params["format"]).flatMap { formats[$0] } ?? "undefined")."
         case .minItems:
             return "\(at) must have at least \(text(params["minItems"])) \(items(params["minItems"])) (got \(text(params["count"])))."
         case .maxItems:
@@ -171,7 +247,7 @@ enum Messages {
         }
     }
 
-    private static func fits(_ message: SchemaMessage, listless: Bool) -> Bool {
+    private static func fits(_ message: Message, listless: Bool) -> Bool {
         guard listless, case .template(let template) = message else { return true }
         return !template.contains("{options}") && !template.contains("{titles}")
     }
@@ -192,8 +268,9 @@ enum Messages {
         // An option source's `enum` names no list, so a wording that fills one in is passed over.
         let listless = code == .enum && params["options"] == nil && params["titles"] == nil
 
-        if let form = sources.form[lookup.mpath.joined(separator: separator)]?[code], fits(form, listless: listless) {
-            return apply(form, params, sources.info)
+        if !sources.form.isEmpty, let form = sources.form[lookup.mpath.joined(separator: separator)]?[code], fits(form, listless: listless),
+           let said = apply(form, params, sources.info) {
+            return said
         }
         for scope in lookup.scopes where scope.base <= lookup.mpath.count {
             if let messages = navigate(scope.messages, lookup.mpath, from: scope.base),
@@ -203,7 +280,7 @@ enum Messages {
             }
         }
         if let own = lookup.own, fits(.template(own), listless: listless) { return fill(own, params) }
-        if let app = sources.app[code], fits(app, listless: listless) { return apply(app, params, sources.info) }
-        return defaultMessage(code, params, path)
+        if let app = sources.app[code], fits(app, listless: listless), let said = apply(app, params, sources.info) { return said }
+        return defaultMessage(code, params, path, lookup.mpath)
     }
 }

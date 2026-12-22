@@ -1,9 +1,8 @@
 name: Checks
 
+# The only runs on macOS, which the OpenFeature provider needs for Combine. Nothing
+# runs again after a merge, and a release only accepts a commit that is on main.
 on:
-  push:
-    branches:
-      - main
   pull_request:
 
 permissions:
