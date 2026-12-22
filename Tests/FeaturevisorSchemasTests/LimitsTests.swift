@@ -179,11 +179,15 @@ final class LimitsTests: XCTestCase {
         var value = AnyValue.object(["children": .array(Array(repeating: .object(["children": .array([])]), count: 4000))])
         for _ in 1..<16 { value = .object(["children": .array([value])]) }
         let built = value
-        onSmallThread {
-            let start = Date()
-            XCTAssertTrue(s.validate("tree", built).isValid)
-            XCTAssertLessThan(Date().timeIntervalSince(start), 0.08)
+        // The threads are counted as they end, since the time they take depends on the machine and a sanitizer.
+        let ended = DispatchSemaphore(value: 0)
+        let observer = NotificationCenter.default.addObserver(forName: .NSThreadWillExit, object: nil, queue: nil) { note in
+            if (note.object as? Thread)?.stackSize == 32 << 20 { ended.signal() }
         }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        onSmallThread { XCTAssertTrue(s.validate("tree", built).isValid) }
+        XCTAssertEqual(ended.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(ended.wait(timeout: .now() + 0.2), .timedOut)
     }
 
     func testARecordSavedAHundredLevelsDeepStartsAFormOnASmallThread() {
