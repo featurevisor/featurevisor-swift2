@@ -172,4 +172,67 @@ final class ApiRoundTests: XCTestCase {
         XCTAssertNotEqual(JSON.fingerprint(.array([.null])), JSON.fingerprint(.array([.int(0)])))
         XCTAssertNotEqual(JSON.fingerprint(.bool(false)), JSON.fingerprint(.int(0)))
     }
+
+    func testAFormsMessagesCanBeNestedAsASchemasAre() throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"object","properties":{"address":{"type":"object","properties":{"city":{"type":"string","minLength":3}}},"rows":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":3}}}}}}}"#)
+        let nested = s.get("a", options: HandleOptions(nestedMessages: [
+            "address": ["city": ["minLength": "City is short"]],
+            "rows": ["[]": ["name": ["minLength": "Row name is short"]]],
+        ]))
+        let written = s.get("a", options: HandleOptions(messages: [
+            "address.city": [.minLength: "City is short"], "rows[].name": [.minLength: "Row name is short"],
+        ]))
+        let value = try value(#"{"address":{"city":"x"},"rows":[{"name":"y"},{"name":"zz"}]}"#)
+        let first = nested.validate(value).issues.map(\.message).sorted()
+        XCTAssertEqual(first, ["City is short", "Row name is short", "Row name is short"])
+        XCTAssertEqual(first, written.validate(value).issues.map(\.message).sorted())
+        let both = s.get("a", options: HandleOptions(nestedMessages: ["address.city": ["minLength": "Written out in a tree"]]))
+        XCTAssertEqual(both.validate(value).issues.first { $0.field == "address.city" }?.message, "Written out in a tree")
+    }
+
+    func testIsValidAndParseWaitForChecksToo() async throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"string"}}"#)
+        let handle = s.get("a", options: HandleOptions(refine: [Refinement("free", asyncCheck: { value, _ in
+            try await Task.sleep(nanoseconds: 1_000_000)
+            return value.asString() == "free"
+        })]))
+        let free = AnyValue.string("free"), taken = AnyValue.string("taken")
+        let yes = try await handle.isValid(free)
+        let no = try await handle.isValid(taken)
+        XCTAssertTrue(yes)
+        XCTAssertFalse(no)
+        let parsed = try await handle.parse(free)
+        XCTAssertEqual(parsed, free)
+        do {
+            _ = try await handle.parse(taken)
+            XCTFail("expected issues")
+        } catch is SchemaValidationError {}
+        // Without waiting, a check that answers later fails closed, as validate does.
+        XCTAssertEqual(waitless(handle, free).map(\.code), [.refineError])
+        XCTAssertFalse(waitlessIsValid(handle, free))
+    }
+
+    /// The call a synchronous caller makes, where Swift would pick the asynchronous overload in an async test.
+    private func waitless(_ handle: SchemaHandle, _ value: AnyValue) -> [SchemaIssue] {
+        handle.validate(value).issues
+    }
+
+    private func waitlessIsValid(_ handle: SchemaHandle, _ value: AnyValue) -> Bool {
+        handle.isValid(value)
+    }
+
+    func testAResultSerialisesAsStandardSchemaDoes() throws {
+        let s = try schemas(signUp)
+        let passed = try json(s.validate("signUp", try value(#"{"name":"Ada","age":30}"#)))
+        XCTAssertEqual(Set(passed.asObject()?.keys ?? [:].keys), ["value"])
+        let failed = try json(s.validate("signUp", try value(#"{"name":"A","age":30}"#)))
+        XCTAssertEqual(Set(failed.asObject()?.keys ?? [:].keys), ["issues"])
+    }
+
+    func testKeysAreInCodePointOrderAndPairsAreRead() throws {
+        let s = try schemas(#"{"zeta":{"type":"string"},"Alpha":{"type":"string"},"alpha":{"type":"string"}}"#)
+        XCTAssertEqual(s.keys, ["Alpha", "alpha", "zeta"])
+        let handle = try schemas(#"{"f":{"hash":"f","type":"object","properties":{"age":{"type":"integer"}}}}"#).get("f")
+        XCTAssertEqual(handle.fromFormData([("age", "12")]), try value(#"{"age":12}"#))
+    }
 }

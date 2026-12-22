@@ -126,7 +126,7 @@ public final class SchemaHandle: @unchecked Sendable {
         self.key = key
         self.handleOptions = options
         self.steps = steps
-        self.formMessages = formMessages ?? Messages.formMessages(options?.messages ?? [:])
+        self.formMessages = formMessages ?? Messages.formMessages(options?.messages ?? [:], nested: options?.nestedMessages ?? [:])
         self.view = nil
     }
 
@@ -188,6 +188,35 @@ public final class SchemaHandle: @unchecked Sendable {
         validated(encoded(value), context).isValid
     }
 
+    /// Whether a value passes, waiting for every check in code, as the asynchronous `validate` does.
+    public func isValid(_ value: AnyValue, context: Context? = nil) async throws -> Bool {
+        try await validatedLater(value, context).isValid
+    }
+
+    public func isValid(_ value: AnyValue?, context: Context? = nil) async throws -> Bool {
+        try await validatedLater(value, context).isValid
+    }
+
+    public func isValid<T: Encodable>(_ value: T, context: Context? = nil) async throws -> Bool {
+        try await validatedLater(encoded(value), context).isValid
+    }
+
+    /// Parses, waiting for every check in code, as the asynchronous `validate` does.
+    @discardableResult
+    public func parse(_ value: AnyValue, context: Context? = nil) async throws -> AnyValue? {
+        try await parsedLater(value, context)
+    }
+
+    @discardableResult
+    public func parse<T: Encodable>(_ value: T, context: Context? = nil) async throws -> AnyValue? {
+        try await parsedLater(encoded(value), context)
+    }
+
+    public func parse<Input: Encodable, Output: Decodable>(_ value: Input, as type: Output.Type, context: Context? = nil) async throws -> Output {
+        let read = try await parsedLater(encoded(value), context) ?? .null
+        return try JSONDecoder().decode(Output.self, from: JSONEncoder().encode(read))
+    }
+
     /// What `validate` answers with, or a `SchemaValidationError` with the issues found: the value as
     /// the rules read it, which is nothing for a field that is not there.
     @discardableResult
@@ -223,6 +252,12 @@ public final class SchemaHandle: @unchecked Sendable {
         let checks = self.checks()
         if checks.isEmpty { return ValidationResult(value: run.issues.isEmpty ? read : value, issues: run.issues) }
         return try await runChecksAsync(read, given: context, run: run, located: located, checks: checks)
+    }
+
+    private func parsedLater(_ value: AnyValue?, _ context: Context?) async throws -> AnyValue? {
+        let result = try await validatedLater(value, context)
+        if !result.isValid { throw SchemaValidationError(schema: key, issues: result.issues) }
+        return result.value
     }
 
     private func parsed(_ value: AnyValue?, _ context: Context?) throws -> AnyValue? {
@@ -398,7 +433,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let walk = Store.Walk(value: values, from: view.from, adjust: Adjust(match: run.match))
         guard let field = Store.locate(store, root.entry, steps, walk: walk) else { return nil }
         // A path that names one place in a view has been read there. Any other is read alone.
-        let placed = inside.allSatisfy { if case .key = $0 { return true } else if case .index = $0 { return true } else { return false } }
+        let placed = Views.canPlace(view.values, steps[view.from...]) && inside.allSatisfy { if case .key = $0 { return true } else if case .index = $0 { return true } else { return false } }
         var read = value
         if let reading, let value { read = placed ? field.value : readAlone(field.node, value, reading) }
         else if reading != nil { read = placed ? field.value : nil }
@@ -909,6 +944,11 @@ public final class SchemaHandle: @unchecked Sendable {
         // The data says which variant it is, whatever a view's values do.
         let node = derive("form", otherwise: nil, describes: false) { _ in describe(reads: store.readsValues(key), open: true)?.node }
         return FormData.read(node, data, store)
+    }
+
+    /// Reads names and texts given as pairs in the order they were posted.
+    public func fromFormData(_ pairs: [(String, String)]) -> AnyValue {
+        fromFormData(pairs.map { URLQueryItem(name: $0.0, value: $0.1) })
     }
 
     /// Reads the raw body of a form, `application/x-www-form-urlencoded`, in the order it was posted:

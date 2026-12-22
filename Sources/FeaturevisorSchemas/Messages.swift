@@ -38,6 +38,26 @@ enum Messages {
         return byPath
     }
 
+    /// A form's messages in both shapes as one map by message path, joined: the nested ones read as
+    /// `field` reads a path, so `address.city` written out and `address` holding `city` word one field.
+    static func formMessages(_ messages: [String: [IssueCode: SchemaMessage]], nested: [String: FormMessage]) -> [String: [IssueCode: SchemaMessage]] {
+        var byPath = formMessages(messages)
+        func walk(_ tree: [String: FormMessage], _ path: String) {
+            var codes: [IssueCode: SchemaMessage] = [:]
+            var fields: [(String, [String: FormMessage])] = []
+            for (name, value) in tree {
+                switch value {
+                case .message(let message): codes[IssueCode(rawValue: name)] = message
+                case .fields(let inner): fields.append((name, inner))
+                }
+            }
+            if !codes.isEmpty { byPath[Paths.messagePath(path).joined(separator: separator), default: [:]].merge(codes) { _, new in new } }
+            for (name, inner) in fields.sorted(by: { JSON.precedes($0.0, $1.0) }) { walk(inner, path.isEmpty ? name : "\(path).\(name)") }
+        }
+        walk(nested, "")
+        return byPath
+    }
+
     private static func navigate(_ messages: Node, _ steps: [String], from: Int) -> Node? {
         var node: AnyValue = .object(messages)
         for step in steps[from...] {

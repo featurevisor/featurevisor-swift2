@@ -54,7 +54,92 @@ final class BuiltDatafileTests: XCTestCase {
             }.sorted()
             let wanted = (object["issues"]?.asArray() ?? []).map(canonical).sorted()
             XCTAssertEqual(actual, wanted, "\(object["schema"] ?? .null) \(object["value"] ?? .null)")
+            // The JSON an issue serialises to is the same, and so is what flattening them gives.
+            XCTAssertEqual(try result.issues.map { canonical(try json($0)) }.sorted(), wanted, "\(object["schema"] ?? .null) issue JSON")
+            if let flattened = object["flattened"] {
+                XCTAssertEqual(canonical(try json(result.flattened)), canonical(flattened), "\(object["schema"] ?? .null) flattened")
+            }
         }
+    }
+
+    private func json<T: Encodable>(_ value: T) throws -> AnyValue {
+        try JSONDecoder().decode(AnyValue.self, from: JSONEncoder().encode(value))
+    }
+
+    private func path(_ value: AnyValue?) -> [PathKey] {
+        (value?.asArray() ?? []).map { step in step.asString().map { PathKey.key($0) } ?? .index(step.asInt() ?? 0) }
+    }
+
+    func testReadsARawBodyAsJavaScriptDoes() throws {
+        for testCase in try XCTUnwrap(expected()["forms"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            guard let body = object["body"]?.asString() else { continue }
+            let schemas = Schemas(try instance([:]))
+            let handle = schemas.get(object["schema"]?.asString() ?? "")
+            XCTAssertEqual(canonical(handle.fromFormData(body)), canonical(object["value"] ?? .null), "\(body)")
+            let pairs = (object["data"]?.asArray() ?? []).map { ($0.asArray()?[0].asString() ?? "", $0.asArray()?[1].asString() ?? "") }
+            XCTAssertEqual(canonical(handle.fromFormData(pairs)), canonical(object["value"] ?? .null), "\(body) as pairs")
+        }
+    }
+
+    func testMergesAServersIssuesAsJavaScriptDoes() throws {
+        for testCase in try XCTUnwrap(expected()["merged"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = Schemas(try instance([:]))
+            let handle = schemas.get(object["schema"]?.asString() ?? "")
+            let extra = (object["extra"]?.asArray() ?? []).compactMap { $0.asObject() }.map {
+                SchemaIssue(path: path($0["path"]), code: IssueCode(rawValue: $0["code"]?.asString() ?? ""), message: $0["message"]?.asString() ?? "")
+            }
+            let all = extra + handle.validate(object["value"] ?? .null).issues
+            let ordered = orderIssues(all, handle: handle)
+            let pairs = ordered.map { AnyValue.array([try! json($0.path), .string($0.code.rawValue)]) }
+            XCTAssertEqual(canonical(.array(pairs)), canonical(object["ordered"] ?? .null), "\(object["schema"] ?? .null) order")
+            XCTAssertEqual(canonical(try json(FlattenedIssues(ordered))), canonical(object["flattened"] ?? .null), "\(object["schema"] ?? .null) flattened")
+        }
+    }
+
+    func testJudgesAFieldFarPastTheEndOfAListAlone() throws {
+        for testCase in try XCTUnwrap(expected()["farIndexes"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = Schemas(try instance([:]))
+            let view = schemas.get(object["schema"]?.asString() ?? "").withInput(object["input"] ?? .null)
+            let start = Date()
+            let result = view.field(object["field"]?.asString() ?? "").validate(object["value"] ?? .null)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+            let actual = try result.issues.map { canonical(try json($0)) }.sorted()
+            XCTAssertEqual(actual, (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "\(object["field"] ?? .null)")
+        }
+    }
+
+    func testTranslatesTheLastStep() throws {
+        for testCase in try XCTUnwrap(expected()["translations"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let datafile = try XCTUnwrap(fixture()["datafile"])
+            let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromData(JSONEncoder().encode(datafile)), logLevel: .fatal))
+            let schemas = Schemas(f, options: SchemasOptions(translator: { issue, _ in issue.code == .required ? nil : "\(issue.code.rawValue)|\(issue.message)" }))
+            let result = schemas.validate(object["schema"]?.asString() ?? "", object["value"] ?? .null)
+            XCTAssertEqual(result.issues.map(\.message), (object["messages"]?.asArray() ?? []).compactMap { $0.asString() })
+        }
+    }
+
+    func testAHandleKeptFromTheStartReadsEachDatafileSetWithTheSameRevision() throws {
+        let updates = try XCTUnwrap(expected()["updates"]?.asArray())
+        let first = try XCTUnwrap(updates.first?.asObject())
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(first["datafile"]))), logLevel: .fatal))
+        let schemas = Schemas(f)
+        let handle = schemas.get(first["schema"]?.asString() ?? "")
+        for (index, update) in updates.enumerated() {
+            let object = try XCTUnwrap(update.asObject())
+            if index > 0 { XCTAssertTrue(f.setDatafile(try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(object["datafile"]))))) }
+            let result = handle.validate(object["value"] ?? .null)
+            XCTAssertEqual(try result.issues.map { canonical(try json($0)) }.sorted(), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "update \(index)")
+        }
+    }
+
+    func testNamesTheCodesAndKindsTheFixtureNames() throws {
+        let codes = try XCTUnwrap(expected()["codes"]?.asObject())
+        XCTAssertEqual(IssueCode.all.map(\.rawValue).sorted(), (codes["issues"]?.asArray() ?? []).compactMap { $0.asString() }.sorted())
+        XCTAssertEqual(RenderAs.all.map(\.rawValue).sorted(), (codes["renderAs"]?.asArray() ?? []).compactMap { $0.asString() }.sorted())
     }
 
     private func json(_ text: String) throws -> AnyValue {

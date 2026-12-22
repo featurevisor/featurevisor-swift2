@@ -59,6 +59,13 @@ public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStri
     public static let exclusiveMinimum: IssueCode = "exclusiveMinimum"
     public static let exclusiveMaximum: IssueCode = "exclusiveMaximum"
     public static let multipleOf: IssueCode = "multipleOf"
+
+    /// Every code, in the order JavaScript lists them.
+    public static let all: [IssueCode] = [
+        .type, .const, .enum, .minimum, .maximum, .exclusiveMinimum, .exclusiveMaximum, .multipleOf, .minLength, .maxLength,
+        .pattern, .format, .minItems, .maxItems, .uniqueItems, .required, .additionalProperties, .oneOf, .refine, .refineError,
+        .schemaNotFound,
+    ]
 }
 
 /// One problem with a value, with what an application needs to word it.
@@ -90,6 +97,12 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodab
         self.mutation = mutation
     }
 
+    /// An issue of your own from where it is, what it is and what it says, with no params and no schema, as
+    /// every SDK builds one: `SchemaIssue(path: [.key("email")], code: "taken", message: "That email is registered")`.
+    public init(path: [PathKey], code: IssueCode, message: String) {
+        self.init(message: message, path: path, code: code)
+    }
+
     private enum CodingKeys: String, CodingKey { case message, path, code, params, schema, mutation }
 
     /// As JSON in the JavaScript package's shape: `message`, `path`, `code`, `params` and `schema`, with `mutation` when one set the rule.
@@ -110,7 +123,7 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodab
 }
 
 /// What validating a value found: the value to send or store when it passes, or its issues.
-public struct ValidationResult: Sendable {
+public struct ValidationResult: Sendable, Encodable {
     /// The value as the rules read it: without fields that are excluded or blank, and with text trimmed
     /// where the schema says, so nothing in it went unchecked. A value they read as it is comes back as
     /// it was given, and the one given never changes. Never coerces, fills in defaults or drops a key
@@ -123,6 +136,15 @@ public struct ValidationResult: Sendable {
 
     /// The issues by field, for showing them next to inputs or in an error response.
     public var flattened: FlattenedIssues { FlattenedIssues(issues) }
+
+    private enum CodingKeys: String, CodingKey { case value, issues }
+
+    /// As JSON in Standard Schema's shape, as every SDK writes it: `{"value": ...}` when it passes and
+    /// `{"issues": [...]}` when it does not, and nothing else.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if issues.isEmpty { try container.encodeIfPresent(value, forKey: .value) } else { try container.encode(issues, forKey: .issues) }
+    }
 }
 
 /// What a form has yet to fill: every field required now, by dots with each row's index, such as
@@ -355,20 +377,39 @@ public struct OptionSource: Sendable {
     }
 }
 
+/// A form's messages written as a schema's `messages` are: a key holding a message is an issue code, and a
+/// key holding a map is a field, so `["address": ["city": ["minLength": "Too short"]]]` words the same field
+/// as `"address.city"` written out. An item is `[]` at any index, and an open object's values are `*`.
+public indirect enum FormMessage: Sendable, ExpressibleByStringLiteral, ExpressibleByDictionaryLiteral {
+    case message(SchemaMessage)
+    case fields([String: FormMessage])
+
+    public init(stringLiteral value: String) { self = .message(.template(value)) }
+
+    public init(dictionaryLiteral elements: (String, FormMessage)...) {
+        self = .fields(Dictionary(elements, uniquingKeysWith: { _, new in new }))
+    }
+}
+
 /// What a form brings to a schema's handle: its own messages by field, refinements, and option sources.
 public struct HandleOptions: Sendable {
     /// Messages by field path, then issue code, such as `["password": ["minLength": "Use 8 characters or more"]]`.
     /// An empty path is the value itself, `items[].name` every item's name, and `labels.*` every value of an open object.
     public var messages: [String: [IssueCode: SchemaMessage]]
+    /// The same messages written as a schema's `messages` are, nested by field, which `messages` takes written out.
+    /// Both can be given, and the nested ones win where they word the same thing.
+    public var nestedMessages: [String: FormMessage]
     public var refine: [Refinement]
     public var optionSources: [OptionSource]
 
     public init(
         messages: [String: [IssueCode: SchemaMessage]] = [:],
+        nestedMessages: [String: FormMessage] = [:],
         refine: [Refinement] = [],
         optionSources: [OptionSource] = []
     ) {
         self.messages = messages
+        self.nestedMessages = nestedMessages
         self.refine = refine
         self.optionSources = optionSources
     }
@@ -449,4 +490,7 @@ public struct RenderAs: RawRepresentable, Hashable, Sendable {
     public static let multiselect = RenderAs(rawValue: "multiselect")
     public static let object = RenderAs(rawValue: "object")
     public static let list = RenderAs(rawValue: "list")
+
+    /// Every kind, in the order JavaScript lists them.
+    public static let all: [RenderAs] = [.text, .date, .dateTime, .version, .number, .boolean, .select, .multiselect, .object, .list]
 }

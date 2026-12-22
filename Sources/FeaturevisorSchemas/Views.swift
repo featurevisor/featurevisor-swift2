@@ -230,6 +230,22 @@ enum Views {
     /// How far past the end of a list a value is placed, filling the gap with `null`.
     private static let maxPadding = 1_024
 
+    /// Whether `place` can put a value at a path in the values, which it cannot for an index far past the end of a list.
+    static func canPlace(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>) -> Bool {
+        var current = values
+        for step in steps {
+            switch step {
+            case .key(let key): current = JSON.object(current)?[key]
+            case .index(let index):
+                let list = JSON.array(current) ?? []
+                if index > list.count + maxPadding { return false }
+                current = index < list.count ? list[index] : nil
+            default: return true
+            }
+        }
+        return true
+    }
+
     /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and `*` name no one place.
     static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue?) -> AnyValue? {
         guard let step = steps.first else { return value }

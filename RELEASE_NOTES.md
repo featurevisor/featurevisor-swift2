@@ -23,6 +23,12 @@
 - `HandleOptions(refine:)` replaces `refinements:`, as the JavaScript option is named. This is a breaking change in the experimental package.
 - `parse(_:as:)` on a handle and on `Schemas` validates, then decodes the value the rules read into any `Decodable`.
 - `fromFormData(_:)` also takes the raw `application/x-www-form-urlencoded` body as a `String`.
+- A form's messages can be nested as a schema's `messages` are, in `HandleOptions(nestedMessages:)` with `FormMessage`, as well as written out by path in `messages`. An item is `[]` at any index.
+- `isValid` and `parse` have `async` overloads on a handle and on `Schemas`, which wait for checks in code as the asynchronous `validate` does. The synchronous ones still fail a check that answers later closed.
+- `fromFormData` also reads an ordered list of `(name, value)` pairs, beside the `[URLQueryItem]` and the raw body.
+- A `ValidationResult` encodes as `{"value": ...}` when it passes and `{"issues": [...]}` when it does not, as Standard Schema does.
+- `SchemaIssue(path:code:message:)` builds an issue of your own with no params and no schema. `IssueCode.all` and `RenderAs.all` list the constants.
+- A field in a view at an index far past the end of its list is validated on its own, as a value given to its handle, where it was ignored.
 - A key the datafile lacks leaves nothing behind in a store's per key facts.
 - Validation is faster. The SDK's package evaluation makes its context copy, session and options only when a condition, a read, a module or an observer needs them, a node with a known `type` checks its kind once, a walk moves one position from field to field and keeps one below each position, an object requires only what is fixed per node and checks presence with one lookup per field, an `enum` of plain values is a set lookup, text length counts code points only when its byte length cannot settle the bounds, a mutated node's rules, which mutations matched, and the number a form field spells are worked out once, and a view copies only the nodes something changes.
 

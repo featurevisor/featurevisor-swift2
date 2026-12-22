@@ -65,6 +65,23 @@ public final class Schemas: @unchecked Sendable {
         try get(key).parse(value, context: context) ?? .null
     }
 
+    public func isValid(_ key: String, _ value: AnyValue, context: Context? = nil) async throws -> Bool {
+        try await get(key).isValid(value, context: context)
+    }
+
+    public func isValid<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> Bool {
+        try await get(key).isValid(value, context: context)
+    }
+
+    @discardableResult
+    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) async throws -> AnyValue {
+        try await get(key).parse(value, context: context) ?? .null
+    }
+
+    public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) async throws -> Output {
+        try await get(key).parse(value, as: type, context: context)
+    }
+
     /// What `parse` answers with, decoded into a type of your own, from the value as the rules read it.
     public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) throws -> Output {
         try get(key).parse(value, as: type, context: context)
