@@ -94,6 +94,9 @@ public final class SchemaHandle: @unchecked Sendable {
     /// How often defaults are read again under what they gave. Two that depend on each other never settle.
     private static let maxStartingRounds = 10
 
+    /// How many field handles a handle keeps for the paths asked of it.
+    private static let maxFieldHandles = 1024
+
     private let store: Store
     private let instanceOptions: SchemasOptions
     /// The schema's key, such as `signUp`.
@@ -336,7 +339,7 @@ public final class SchemaHandle: @unchecked Sendable {
         guard store.readsInput(key) else { return view.values }
         let make = { [self] in readView(root, view.values, Reading(adjust, store)) }
         if own { return make() }
-        return view.read(store.version(key), store.api.getRevision(), store.contextVersion(), make)
+        return view.read(store.stamp(key), store.api.getRevision(), store.contextVersion(), make)
     }
 
     /// How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
@@ -627,6 +630,8 @@ public final class SchemaHandle: @unchecked Sendable {
     private func handle(_ id: String, _ more: () -> [Paths.Step]) -> SchemaHandle {
         lock.locked {
             if let existing = handles[id] { return existing }
+            // A long lived handle can be asked for any row a request names, so what it keeps is bounded.
+            if handles.count >= Self.maxFieldHandles { handles.removeAll() }
             let field = SchemaHandle(self, steps: steps + more(), view: view)
             handles[id] = field
             return field
@@ -687,7 +692,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// `dependents` and `progress`, which read the schema as written, never pay for it.
     private func derive<T>(_ kind: String, otherwise: T, describes: Bool = true, _ make: (Described?) -> T) -> T {
         guard store.entry(key) != nil else { return otherwise }
-        let version = store.version(key)
+        let version = store.stamp(key)
         let revision = store.api.getRevision()
         let reads = store.readsValues(key)
         let context = view != nil || reads ? store.contextVersion() : nil
@@ -785,6 +790,8 @@ public final class SchemaHandle: @unchecked Sendable {
     public func startingValues(_ saved: AnyValue? = nil, context: Context? = nil) -> AnyValue? {
         // Nothing says which of a record's keys are the schema's before a datafile has it.
         guard store.entry(key) != nil else { return .object([:]) }
+        // A record saved as null is no record, as languages without an absent value read it.
+        let saved = saved == .null ? nil : saved
         let above = path.isEmpty ? [key] : []
         func start(_ values: AnyValue?) -> AnyValue? { made(values, context).start(saved, above) }
         var values = start(saved)

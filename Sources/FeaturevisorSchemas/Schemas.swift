@@ -33,7 +33,11 @@ public final class Schemas: @unchecked Sendable {
             if let handle = handles[key] { return handle }
             let handle = SchemaHandle(store: store, instanceOptions: options, key: key, options: nil)
             // Only for a key the datafile has, so asking for keys it lacks keeps nothing.
-            if store.entry(key) != nil { handles[key] = handle }
+            // Bounded, since a request can name any key.
+            if store.entry(key) != nil {
+                if handles.count >= 1024 { handles.removeAll() }
+                handles[key] = handle
+            }
             return handle
         }
     }

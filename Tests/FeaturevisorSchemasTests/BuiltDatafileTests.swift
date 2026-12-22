@@ -136,6 +136,16 @@ final class BuiltDatafileTests: XCTestCase {
         }
     }
 
+    func testReadsFieldPathsAsJavaScriptDoes() throws {
+        let schemas = Schemas(try instance([:]))
+        for testCase in try XCTUnwrap(expected()["paths"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let field = schemas.get(object["schema"]?.asString() ?? "").field(object["field"]?.asString() ?? "")
+            XCTAssertEqual(field.path, object["path"]?.asString(), "\(object["field"] ?? .null)")
+            XCTAssertEqual(field.name, object["name"]?.asString(), "\(object["field"] ?? .null)")
+        }
+    }
+
     func testStartsAsJavaScriptDoes() throws {
         for testCase in try XCTUnwrap(expected()["starts"]?.asArray()) {
             let object = try XCTUnwrap(testCase.asObject())

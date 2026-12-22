@@ -15,6 +15,7 @@ final class Store: Resolver, @unchecked Sendable {
     private var compiled: [String: Root] = [:]
     /// What was reported for the datafile of `revision`, dropped when the revision changes.
     private var reported = Set<String>()
+    private static let maxReported = 1024
     private var revision: String?
     private var closed = false
     /// Subscriptions to datafile changes, kept here so a handle's `subscribe` outlives the `Schemas` that made it.
@@ -67,8 +68,9 @@ final class Store: Resolver, @unchecked Sendable {
         if let found = lock.locked({ facts.generation == current ? facts.answers[fact]?[key] : nil }) { return found }
         let found = work(entry(key).map { .object($0) }, self)
         lock.locked {
-            if facts.generation != current { facts = (current, [:]) }
-            facts.answers[fact, default: [:]][key] = found
+            // An answer worked out for an older datafile than the one kept is dropped.
+            if facts.generation < current { facts = (current, [:]) }
+            if facts.generation == current { facts.answers[fact, default: [:]][key] = found }
         }
         return found
     }
@@ -166,6 +168,14 @@ final class Store: Resolver, @unchecked Sendable {
         return node["hash"] ?? .object(node)
     }
 
+    /// What a memo of the schema is kept against: its hash, or without one the datafile it was made for,
+    /// since an entry that has none cannot say what its references hold, and comparing it whole would cost
+    /// as much as what the memo saves.
+    func stamp(_ key: String) -> AnyValue? {
+        guard let node = entry(key) else { return nil }
+        return node["hash"] ?? .string("\u{0}\(generation)")
+    }
+
     /// The same, and with the context for a schema whose rules read it, for what renders with the schema.
     func contextualVersion(_ key: String) -> AnyValue? {
         guard let version = version(key) else { return nil }
@@ -215,7 +225,7 @@ final class Store: Resolver, @unchecked Sendable {
         let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid),
                         readsInput: Reading.readsInput(entry, self), reads: Engine.mayRead(entry) || !(JSON.array(node["issues"]) ?? []).isEmpty,
                         generation: generation)
-        lock.locked { compiled[key] = root }
+        lock.locked { if (compiled[key]?.generation ?? 0) <= generation { compiled[key] = root } }
         return root
     }
 
@@ -224,7 +234,7 @@ final class Store: Resolver, @unchecked Sendable {
         if case .string(let hash)? = JSON.object(first)?["hash"], case .string(let other)? = JSON.object(second)?["hash"] {
             return hash == other
         }
-        return sameDatafile() && first == second
+        return sameDatafile()
     }
 
     /// Runs the body in a read of the schema, as a getter runs a flag's: modules'
@@ -278,6 +288,8 @@ final class Store: Resolver, @unchecked Sendable {
                 revision = current
                 reported.removeAll()
             }
+            // A key a request names can be anything, so what is remembered is bounded, and told again past it.
+            if reported.count >= Store.maxReported { reported.removeAll() }
             return reported.insert(id).inserted
         }
         if first { api.reportDiagnostic(diagnostic()) }
@@ -306,7 +318,7 @@ final class Store: Resolver, @unchecked Sendable {
             once("depth " + schema, FeaturevisorDiagnostic(
                 level: .error,
                 code: "schema_reference_depth",
-                message: "Schema \(JSON.quote(schema)) fails the value closed, since the value is nested more than \(max) references deep.",
+                message: "Schema \(JSON.quote(schema)) fails the value closed, since its references nest more than \(max) deep in the value, or come back to it at the same value.",
                 details: ["schemaKey": .string(schema)]
             ))
         case .keyword(let schema, let keyword, let format):
@@ -456,7 +468,7 @@ final class Store: Resolver, @unchecked Sendable {
                     required = true
                     dependentOn = found.dependentOn
                 }
-                if let property = JSON.object(current["properties"])?[key] {
+                if let property = JSON.object(current["properties"]).flatMap({ JSON.entry($0, key) }) {
                     node = property
                     excluded = excluded || JSON.object(property)?["excluded"] == .bool(true)
                     mpath.append(key)

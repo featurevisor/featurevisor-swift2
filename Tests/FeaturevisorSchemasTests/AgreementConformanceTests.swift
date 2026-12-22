@@ -21,37 +21,49 @@ final class AgreementConformanceTests: XCTestCase {
         return .object(map)
     }
 
-    private static func values(_ any: Any) -> AnyValue {
-        switch any {
-        case let object as [String: Any]: return .object(object.mapValues(values))
-        case let list as [Any]: return .array(list.map(values))
-        case let text as String: return .string(text)
-        case let number as NSNumber:
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { return .bool(number.boolValue) }
-            return String(cString: number.objCType) == "d" ? .double(number.doubleValue) : .int(number.intValue)
-        default: return .null
+    /// The byte range of each case of a file, found without decoding it, so a file of tens of megabytes is
+    /// never held as values at once. Foundation's own reader would drop a text's first U+FEFF.
+    private static func caseRanges(_ data: Data) -> [Swift.Range<Int>] {
+        var ranges: [Swift.Range<Int>] = []
+        var depth = 0, start = 0
+        var inText = false, escaped = false
+        for (index, byte) in data.enumerated() {
+            if inText {
+                if escaped { escaped = false } else if byte == 0x5C { escaped = true } else if byte == 0x22 { inText = false }
+                continue
+            }
+            switch byte {
+            case 0x22: inText = true
+            case 0x7B, 0x5B:
+                depth += 1
+                if depth == 3 && byte == 0x7B { start = index }
+            case 0x7D, 0x5D:
+                if depth == 3 && byte == 0x7D { ranges.append(start..<index + 1) }
+                depth -= 1
+            default: break
+            }
         }
+        return ranges
     }
 
     func testEveryCase() throws {
         let file = ProcessInfo.processInfo.environment["FEATUREVISOR_SCHEMAS_AGREEMENT"] ?? "conformance/schemas-agreement.json"
-        // A longer file is read as Foundation reads it and each case turned into values as it is run,
-        // since decoding a file of tens of megabytes into values at once takes gigabytes.
-        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: file))) as? [String: Any])
-        XCTAssertEqual(fixture["kind"] as? String, "featurevisor.schemas-agreement")
-        XCTAssertEqual(fixture["schemaVersion"] as? Int, 1)
-        let cases = try XCTUnwrap(fixture["cases"] as? [Any])
-        XCTAssertFalse(cases.isEmpty)
+        let data = try Data(contentsOf: URL(fileURLWithPath: file))
+        let head = String(decoding: data.prefix(400), as: UTF8.self)
+        XCTAssertTrue(head.contains("\"kind\": \"featurevisor.schemas-agreement\"") || head.contains("\"kind\":\"featurevisor.schemas-agreement\""))
+        XCTAssertTrue(head.contains("\"schemaVersion\": 1") || head.contains("\"schemaVersion\":1"))
+        let ranges = Self.caseRanges(data)
+        XCTAssertFalse(ranges.isEmpty)
 
-        for (index, testCase) in cases.enumerated() {
+        for (index, range) in ranges.enumerated() {
             // One pool for each case, since Foundation's regular expressions autorelease what they find and a
             // test method that never returns would keep it all.
-            try autoreleasepool { try check(index, testCase) }
+            try autoreleasepool { try check(index, JSONDecoder().decode(AnyValue.self, from: data[range])) }
         }
     }
 
-    private func check(_ index: Int, _ testCase: Any) throws {
-        let object = try XCTUnwrap(Self.values(testCase).asObject())
+    private func check(_ index: Int, _ testCase: AnyValue) throws {
+        let object = try XCTUnwrap(testCase.asObject())
         let datafile: AnyValue = .object([
             "schemaVersion": .string("4"), "revision": .string("1"), "segments": .object([:]),
             "features": .object([:]), "variables": .object([:]), "schemas": try XCTUnwrap(object["schemas"]),

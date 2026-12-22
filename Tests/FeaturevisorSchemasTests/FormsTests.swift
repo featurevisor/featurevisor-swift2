@@ -49,7 +49,8 @@ final class FormsTests: XCTestCase {
         let a = s.get("a")
         XCTAssertEqual(a.startingValues(), try value(#"{"x":"d"}"#))
         XCTAssertEqual(a.startingValues(try value(#"{"x":null}"#)), .object([:]))
-        XCTAssertEqual(a.startingValues(.null), .object([:]))
+        // A record saved as null is no record.
+        XCTAssertEqual(a.startingValues(.null), try value(#"{"x":"d"}"#))
     }
 
     func testOrdersIssuesAsTheFormReads() throws {
@@ -76,5 +77,36 @@ final class FormsTests: XCTestCase {
         var deep: AnyValue = .int(1)
         for _ in 0..<5000 { deep = .array([deep]) }
         XCTAssertTrue(s.validate("u", .array([deep, deep])).issues.map(\.code).contains(.uniqueItems))
+    }
+
+    func testATreeOfReferencesValidatesOnTheSmallestStackAThreadGets() throws {
+        let s = try schemas(#"{"tree":{"hash":"t","type":"object","properties":{"name":{"type":"string","trim":true},"children":{"type":"array","items":{"schema":"tree"}}}}}"#)
+        // The 128th reference fails closed, so 127 levels are the deepest a value can nest.
+        var deep: AnyValue = .object(["name": .string(" leaf ")])
+        for _ in 0..<126 { deep = .object(["name": .string(" a "), "children": .array([deep])]) }
+        let tree = deep
+        let outcome = Box<ValidationResult?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            outcome.mutate { $0 = s.validate("tree", tree) }
+            done.signal()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        done.wait()
+        XCTAssertEqual(outcome.value?.issues.count, 0)
+        XCTAssertEqual(outcome.value?.value?.asObject()?["name"], .string("a"))
+    }
+
+    func testTwoBranchesThatAreTheSchemaItselfFailClosedAtOnce() throws {
+        let s = try schemas(#"{"x":{"hash":"x","oneOf":[{"schema":"x"},{"schema":"x"}]}}"#)
+        XCTAssertEqual(s.validate("x", .string("a")).issues.map(\.code), [.oneOf])
+    }
+
+    func testKeysAreTheSameOnlyByTheirScalars() throws {
+        let s = try schemas(#"{"k":{"hash":"k","type":"object","properties":{"\u00e9":{"type":"string"}},"required":["\u00e9"],"additionalProperties":false}}"#)
+        XCTAssertTrue(s.validate("k", .object(["\u{E9}": .string("x")])).isValid)
+        let issues = s.validate("k", .object(["e\u{301}": .string("x")])).issues
+        XCTAssertEqual(Set(issues.map(\.code)), [.required, .additionalProperties])
     }
 }

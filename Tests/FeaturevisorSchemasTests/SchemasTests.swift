@@ -261,7 +261,8 @@ final class SchemasTests: XCTestCase {
             """#))
         XCTAssertTrue(schemas.isValid("list", .array([.string("a"), .array([.string("b"), .array([.string("c")])])])))
         XCTAssertEqual(schemas.validate("list", .array([.int(1)])).issues.map(\.code), [.oneOf])
-        XCTAssertTrue(schemas.isValid("tree", .string("a")))
+        // A branch that is the schema itself, at the same value, fails closed at once, so both branches take a text.
+        XCTAssertEqual(schemas.validate("tree", .string("a")).issues.map(\.code), [.oneOf])
         XCTAssertEqual(schemas.validate("tree", .int(1)).issues.map(\.code), [.oneOf])
         XCTAssertEqual(diagnostics.value.filter { $0 == "schema_reference_depth" }.count, 1)
     }

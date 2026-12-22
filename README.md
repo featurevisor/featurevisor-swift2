@@ -53,6 +53,7 @@ The Featurevisor Swift SDK evaluates flags, variations and variables in Swift ap
   - [Read form data](#read-form-data)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
+  - [Values in Swift's shapes](#values-in-swifts-shapes)
   - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
@@ -1017,11 +1018,15 @@ let stop = s.get("signUp").field("country").subscribe {
 
 A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
 
+### Values in Swift's shapes
+
+A `Codable` struct is validated as the JSON it encodes to, so a `nil` optional is absent, a `Decimal` is the number it encodes to, read as a double, a `Date` is what its encoding strategy writes, and an enum is its raw value. A number written as an integer beyond what a double holds is read as a double, as JavaScript reads it. Keys are text, so a Swift dictionary cannot hold two that become the same text. `parse` and `validate` never change what they are given.
+
 ### Patterns
 
 Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, with `schema_reference_depth`. The 128th level passes and the 129th fails closed. Each of these diagnostics, and `schema_not_found`, is reported once per datafile revision, and again after a new datafile.
 
-A `type` the package does not know fails every value with a `type` issue. Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so two field names that differ only so cannot both be told apart. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
+A `type` the package does not know fails every value with a `type` issue. Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so an `AnyValue` object cannot hold two field names that differ only so, and one that holds `e\u{301}` fails a schema that lists `\u{E9}` with `required` and `additionalProperties`, as JavaScript does. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
 
 ## Close
 

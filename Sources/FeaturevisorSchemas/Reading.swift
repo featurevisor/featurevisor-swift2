@@ -136,7 +136,19 @@ final class Reading {
         return under(rules, value, spot, depth, hops)
     }
 
+    private var onLargeStack = false
+
     private func follow(_ reference: Node, _ value: AnyValue, _ spot: Int, _ depth: Int, _ hops: Int) -> AnyValue? {
+        guard depth == Engine.stackHop, !onLargeStack else { return followHere(reference, value, spot, depth, hops) }
+        // Deep enough to need a stack of its own, as validating the same value does.
+        onLargeStack = true
+        defer { onLargeStack = false }
+        var found: AnyValue?
+        Engine.onLargeStack { found = self.followHere(reference, value, spot, depth, hops) }
+        return found
+    }
+
+    private func followHere(_ reference: Node, _ value: AnyValue, _ spot: Int, _ depth: Int, _ hops: Int) -> AnyValue? {
         // Validating fails closed at the same depth, so nothing past it needs reading.
         guard let target = Engine.referenceOf(reference, resolve), depth < Engine.maxReferenceDepth else { return nil }
         guard Reading.isContainer(value) else { return read(.object(target), value, spot: spot, depth: depth + 1, hops: hops + 1) }
@@ -151,7 +163,7 @@ final class Reading {
         let properties = JSON.object(node["properties"])
         var copy: Node?
         for (key, given) in value {
-            guard let field = properties?[key] ?? node["additionalProperties"], JSON.object(field) != nil else { continue }
+            guard let field = properties.flatMap({ JSON.entry($0, key) }) ?? node["additionalProperties"], JSON.object(field) != nil else { continue }
             let absent = Reading.isExcluded(field)
                 || (Reading.isBlank(given) && Engine.resolveNode(field, resolve)?["blank"] == .string("absent"))
             var found: AnyValue?

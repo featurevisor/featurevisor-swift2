@@ -30,6 +30,9 @@ enum FormData {
         return nil
     }
 
+    /// How many steps a name can have, since a request chooses its names.
+    private static let maxSteps = 256
+
     /// The largest whole number a double holds exactly.
     private static let maxSafeInteger = 9_007_199_254_740_991.0
 
@@ -192,7 +195,7 @@ enum FormData {
         let required = (JSON.array(rules["required"]) ?? []).compactMap(JSON.string)
         var value: Node = [:]
         for (key, field) in fields {
-            value[key] = settle(properties[key] ?? rules["additionalProperties"], field, resolve, above: inside, depth: depth + 1)
+            value[key] = settle(JSON.entry(properties, key) ?? rules["additionalProperties"], field, resolve, above: inside, depth: depth + 1)
         }
         for key in JSON.sorted(properties.keys) where value[key] == nil {
             switch fieldType(properties[key], resolve) {
@@ -225,7 +228,7 @@ enum FormData {
         for item in data {
             let raw = item.value ?? ""
             var steps = Paths.parse(item.name)
-            if steps.isEmpty || steps.count > Engine.maxValueDepth || steps.contains(where: { if case .index(let index) = $0 { return index >= data.count } else { return false } }) { continue }
+            if steps.isEmpty || steps.count > maxSteps || steps.contains(where: { if case .index(let index) = $0 { return index >= data.count } else { return false } }) { continue }
             guard let node, var field = Store.locate(resolve, node, steps) else { continue }
 
             if raw.isEmpty {

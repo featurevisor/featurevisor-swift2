@@ -167,6 +167,14 @@ enum JSON {
         }
     }
 
+    /// An entry of a dictionary by its key's scalars. Swift's dictionaries take `\u{E9}` and `e\u{301}` for one
+    /// key, so what is found under one is the other's only if it was stored under the very same scalars.
+    static func entry<Value>(_ dictionary: [String: Value], _ key: String) -> Value? {
+        guard let index = dictionary.index(forKey: key) else { return nil }
+        let found = dictionary[index]
+        return sameText(found.key, key) ? found.value : nil
+    }
+
     /// Strings in scalar order, the one order every place that needs a stable one uses.
     static func sorted<S: Sequence>(_ strings: S) -> [String] where S.Element == String {
         strings.sorted(by: precedes)
@@ -209,41 +217,42 @@ enum JSON {
         }
     }
 
-    /// A number as JavaScript writes it: `2` for 2.0, `0.0001`, `1e+21`.
+    /// A number as JavaScript writes it: the shortest digits that read back as the same number, padded
+    /// with zeros where they run short of the point, as `2` for 2.0, `0.0001`, `73786976294838210000` and `1e+21`.
     static func numberText(_ value: Double) -> String {
         if value.isNaN { return "NaN" }
         if value.isInfinite { return value > 0 ? "Infinity" : "-Infinity" }
         if value == 0 { return "0" }
-        if value.rounded() == value && abs(value) < 1e21 {
-            return String(format: "%.0f", value)
+        // Swift writes the shortest digits too, as `123.456`, `1e-05` or `7.378697629483821e+19`.
+        let written = "\(abs(value))"
+        let parts = written.split(separator: "e", omittingEmptySubsequences: false)
+        let mantissa = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        var digits = String(mantissa[0]) + (mantissa.count > 1 ? String(mantissa[1]) : "")
+        // Where the point sits among the digits, and so the value is 0.digits times ten to the n.
+        var n = mantissa[0].count + (parts.count > 1 ? Int(parts[1])! : 0)
+        while digits.hasPrefix("0") && digits.count > 1 {
+            digits.removeFirst()
+            n -= 1
         }
-        var text = "\(value)"
-        let magnitude = abs(value)
-        if magnitude >= 1e21 || magnitude < 1e-6 {
-            // Swift writes 1e+21 as "1e+21" and 1.5e-07 as "1.5e-07".
-            if let range = text.range(of: "e") {
-                var mantissa = String(text[..<range.lowerBound])
-                if mantissa.hasSuffix(".0") { mantissa.removeLast(2) }
-                var exponent = String(text[range.upperBound...])
-                let sign = exponent.hasPrefix("-") ? "-" : "+"
-                exponent = String(exponent.drop(while: { $0 == "-" || $0 == "+" }).drop(while: { $0 == "0" }))
-                text = mantissa + "e" + sign + (exponent.isEmpty ? "0" : exponent)
-            }
-            return text
-        }
-        if text.contains("e") {
-            // A small number Swift writes with an exponent, such as 1e-05, in full.
-            text = String(format: "%.17f", value)
-            while text.hasSuffix("0") { text.removeLast() }
-            if text.hasSuffix(".") { text.removeLast() }
-            return text
-        }
-        return text
+        while digits.hasSuffix("0") && digits.count > 1 { digits.removeLast() }
+        let k = digits.count
+        let sign = value < 0 ? "-" : ""
+        if k <= n && n <= 21 { return sign + digits + String(repeating: "0", count: n - k) }
+        if 0 < n && n <= 21 { return sign + digits.prefix(n) + "." + digits.dropFirst(n) }
+        if -6 < n && n <= 0 { return sign + "0." + String(repeating: "0", count: -n) + digits }
+        let exponent = n - 1
+        let tail = "e" + (exponent < 0 ? "-" : "+") + String(abs(exponent))
+        return sign + (k == 1 ? digits : digits.prefix(1) + "." + digits.dropFirst()) + tail
+    }
+
+    /// A whole number as JavaScript writes it, which holds it as a double.
+    private static func intText(_ int: Int) -> String {
+        abs(int) <= 9_007_199_254_740_992 ? String(int) : numberText(Double(int))
     }
 
     static func text(_ value: AnyValue) -> String {
         switch value {
-        case .int(let int): return String(int)
+        case .int(let int): return intText(int)
         case .double(let double): return numberText(double)
         default: return stringify(value)
         }
@@ -255,7 +264,7 @@ enum JSON {
         switch value {
         case .null: return "null"
         case .bool(let bool): return bool ? "true" : "false"
-        case .int(let int): return String(int)
+        case .int(let int): return intText(int)
         case .double(let double): return double.isFinite ? numberText(double) : "null"
         case .string(let string): return quote(string)
         case .array(let items): return "[" + items.map { stringify($0) }.joined(separator: ",") + "]"

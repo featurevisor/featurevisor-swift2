@@ -138,14 +138,15 @@ extension TestCommand {
             if constraints.multiple { map["multiple"] = .bool(true) }
             return map
         }
-        guard let last = path.last else { return plain(view.constraints) }
+        // The value itself, which an object's constraints, listed by field, are not about.
+        guard let last = path.last else { return view.renderAs == .object ? [:] : plain(view.constraints) }
         // A row has no constraints of its own, only its fields do.
         guard case .string(let name) = last else { return [:] }
         let parent = path.count > 1 ? view.field(path.dropLast().map { $0.asString() ?? String($0.asInt() ?? 0) }.joined(separator: ".")) : view
         return parent.fieldConstraints[name].map(plain) ?? [:]
     }
 
-    /// The constraints a spec can expect, in the order the contract lists them, which a spec's own order is not kept in.
+    /// The constraints a spec can expect, in the order a failure lists them, whatever order the spec wrote them in.
     private static let constraintMembers = ["required", "minLength", "maxLength", "min", "max", "step", "multiple"]
 
     /// Compares the constraints an assertion expects with what a form reads, with `undefined` for one the field does not have.
@@ -155,7 +156,7 @@ extension TestCommand {
         for (index, item) in expected.enumerated() {
             let entry = (item as? [String: Any]) ?? [:]
             let actual = index < found.count ? found[index] : [:]
-            let members = Self.constraintMembers.filter { entry[$0] != nil } + entry.keys.filter { $0 != "path" && !Self.constraintMembers.contains($0) }.sorted()
+            let members = Self.constraintMembers.filter { entry[$0] != nil }
             for member in members {
                 let want = CLIHelpers.anyToAnyValue(entry[member] as Any)
                 var got = actual[member]

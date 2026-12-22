@@ -20,6 +20,11 @@ final class Run {
     var shapes: [[PathKey]] = []
     /// How many references the walk follows at this point, which only a value nested as deep can need.
     var depth = 0
+    /// The references being followed, each beside how deep in the value it was followed, so one that comes
+    /// back to its schema at the same value fails at once, rather than after as many steps as its branches multiply to.
+    var following: [(key: String, level: Int)] = []
+    /// Whether the walk already runs on a thread with room for the deepest value it can follow.
+    var onLargeStack = false
     /// Answers conditions in the schema's package evaluation, with the context its modules leave.
     let match: Matcher
     /// Reads what a keyword or an entry's param names, in the same evaluation.
@@ -47,6 +52,8 @@ final class Run {
     func trialRun() -> Run {
         let run = Run(schema: schema, sources: sources, translate: translate, match: match, read: read, trial: true, halt: halt, reading: reading)
         run.depth = depth
+        run.following = following
+        run.onLargeStack = onLargeStack
         return run
     }
 
@@ -110,6 +117,28 @@ enum Engine {
 
     /// How deep a value is followed where the schema does not say how far it goes.
     static let maxValueDepth = 1024
+
+    /// After this many references a walk goes on a thread with a large stack, since a frame of a tree's level
+    /// takes about 4 KB and a thread Foundation, Dispatch or iOS starts has 512 KB, which 128 levels outgrow.
+    static let stackHop = 16
+
+    /// Runs the body on a thread of its own with room for the deepest walk, and waits for it. Only the
+    /// pages a walk touches are ever given memory.
+    static func onLargeStack(_ body: @escaping () -> Void) {
+        final class Work: @unchecked Sendable {
+            let body: () -> Void
+            init(_ body: @escaping () -> Void) { self.body = body }
+        }
+        let work = Work(body)
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            work.body()
+            done.signal()
+        }
+        thread.stackSize = 32 << 20
+        thread.start()
+        done.wait()
+    }
 
     /// Where a reference keeps what mutations of the nodes around it change for this use of the schema.
     static let overrides = "\u{0}overrides"
@@ -524,7 +553,7 @@ enum Engine {
             let object = JSON.object(value)
             // In name order, so a key two others bring names the same one in every SDK.
             for trigger in JSON.sorted(dependent.keys) {
-                guard let brings = JSON.array(dependent[trigger]), object?[trigger] != nil else { continue }
+                guard let brings = JSON.array(dependent[trigger]), object.flatMap({ JSON.entry($0, trigger) }) != nil else { continue }
                 for case .string(let key) in brings where seen.insert(key).inserted { keys.append((key, trigger)) }
             }
         }
@@ -561,7 +590,7 @@ enum Engine {
         return { value, run, at in
             guard case .object(let object) = value else { return }
             // Each key the object requires must be there, whatever `properties` holds.
-            for (key, dependentOn) in required ?? requiredKeys(node, value) where object[key] == nil {
+            for (key, dependentOn) in required ?? requiredKeys(node, value) where JSON.entry(object, key) == nil {
                 let field = properties?[key]
                 // What does not apply is never asked for.
                 if JSON.object(field)?["excluded"] == .bool(true) { continue }
@@ -571,7 +600,7 @@ enum Engine {
             // Keys in a stable order, since Swift's dictionaries have none.
             for key in JSON.sorted(object.keys) {
                 let child = object[key]!
-                if let property = compiled[key] {
+                if let property = JSON.entry(compiled, key) {
                     property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes), around: needsAround ? value : nil))
                 } else if additional == .bool(true) {
                     continue
@@ -605,7 +634,9 @@ enum Engine {
     private static func compileRules(_ node: Node, _ resolve: Resolver) -> Validator {
         if let reference = JSON.string(node["schema"]) {
             return { value, run, at in
-                guard run.depth < maxReferenceDepth else {
+                let level = at.path.count
+                // A walk only goes deeper into the value, so the same key at the same depth is the same value.
+                guard run.depth < maxReferenceDepth, !run.following.contains(where: { $0.key == reference && $0.level == level }) else {
                     resolve.fail(.referenceDepth(schema: run.schema))
                     report(run, at, .refineError, [:])
                     return
@@ -619,16 +650,26 @@ enum Engine {
                     return
                 }
                 run.depth += 1
-                defer { run.depth -= 1 }
-                validate(value, run, at)
+                run.following.append((reference, level))
+                defer {
+                    run.depth -= 1
+                    run.following.removeLast()
+                }
+                if run.depth == stackHop && !run.onLargeStack {
+                    run.onLargeStack = true
+                    defer { run.onLargeStack = false }
+                    onLargeStack { validate(value, run, at) }
+                } else {
+                    validate(value, run, at)
+                }
             }
         }
         if JSON.array(node["oneOf"]) != nil { return compileOneOf(node, resolve) }
 
         let ofType = compileTyped(node, resolve)
         let own = ofType(nil)
-        // A listed timestamp must still be one, so its typed rules run after the value matches.
-        let typed: Validator? = node["format"] == .string("date-time") ? own : nil
+        // A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
+        let typed: Validator? = node["format"] != nil ? own : nil
 
         if let constant = node["const"] {
             return { value, run, at in
