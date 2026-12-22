@@ -65,18 +65,82 @@ final class Run {
 /// Answers a schema's conditions in its package evaluation, with `input` leaves reading the value at the node.
 typealias Matcher = (_ conditions: AnyValue, _ input: @escaping ConditionReader) -> Bool
 
-/// Where validation is in a value: its path, its message path and the schema messages around it.
-struct Position {
-    var path: [PathKey]
-    var lookup: Messages.Lookup
+/// Where validation is in a value: its path, its message path and the schema messages around it. A
+/// value that passes reports nothing, so a position keeps its parent and its own step, and builds the
+/// paths only when an issue asks for them. One belongs to one validation, a thread at a time.
+final class Position {
+    private let parent: Position?
+    private let step: PathKey?
+    /// The step in the message path, or nil for one that adds none.
+    private let messageStep: String?
+    private var builtPath: [PathKey]?
+    private var builtMessagePath: [String]?
+    /// How many steps the path and the message path have.
+    let depth: Int
+    let messageDepth: Int
+    var scopes: [Messages.Scope]
+    /// The field's `title` annotation, which every issue about the field carries in its params.
+    var title: String?
+    /// An issue entry's `message`, the field's own, which the schema's scopes can replace.
+    var own: String?
     /// The object the field sits in, whose fields a lookup's key can read.
-    var around: AnyValue?
+    let around: AnyValue?
 
     init(path: [PathKey], lookup: Messages.Lookup, around: AnyValue? = nil) {
-        self.path = path
-        self.lookup = lookup
+        parent = nil
+        step = nil
+        messageStep = nil
+        builtPath = path
+        builtMessagePath = lookup.mpath
+        depth = path.count
+        messageDepth = lookup.mpath.count
+        scopes = lookup.scopes
+        title = lookup.title
+        own = lookup.own
         self.around = around
     }
+
+    /// The position of a field or an item under this one. `mpath` is the step it adds to the message path.
+    init(under parent: Position, _ step: PathKey, mpath: String?, around: AnyValue? = nil) {
+        self.parent = parent
+        self.step = step
+        messageStep = mpath
+        depth = parent.depth + 1
+        messageDepth = parent.messageDepth + (mpath == nil ? 0 : 1)
+        scopes = parent.scopes
+        self.around = around
+    }
+
+    /// The same place with other messages around it.
+    init(_ other: Position, scopes: [Messages.Scope], title: String?) {
+        parent = other.parent
+        step = other.step
+        messageStep = other.messageStep
+        builtPath = other.builtPath
+        builtMessagePath = other.builtMessagePath
+        depth = other.depth
+        messageDepth = other.messageDepth
+        self.scopes = scopes
+        self.title = title
+        own = other.own
+        around = other.around
+    }
+
+    var path: [PathKey] {
+        if let builtPath { return builtPath }
+        let built = (parent?.path ?? []) + (step.map { [$0] } ?? [])
+        builtPath = built
+        return built
+    }
+
+    var mpath: [String] {
+        if let builtMessagePath { return builtMessagePath }
+        let built = (parent?.mpath ?? []) + (messageStep.map { [$0] } ?? [])
+        builtMessagePath = built
+        return built
+    }
+
+    var lookup: Messages.Lookup { Messages.Lookup(mpath: mpath, scopes: scopes, title: title, own: own) }
 }
 
 /// A compiled schema node.
@@ -156,7 +220,7 @@ enum Engine {
         if run.trial || run.halted { return }
         var params = params
         // The field's title, so a message can say `{title} is required`.
-        if let title = at.lookup.title { params["title"] = .string(title) }
+        if let title = at.title { params["title"] = .string(title) }
         let message = Messages.choose(code, params, at.path, at.lookup, run.sources, own: own)
         run.issues.append(SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil))
     }
@@ -177,6 +241,14 @@ enum Engine {
         var scopes = scopes
         ownScopes(field, base: mpath.count, resolve, into: &scopes)
         return Position(path: path, lookup: Messages.Lookup(mpath: mpath, scopes: scopes, title: title(field, resolve)))
+    }
+
+    /// Where a missing key's issue sits, under the object that lacks it.
+    static func missingKey(_ key: String, in at: Position, _ field: AnyValue?, _ resolve: Resolver) -> Position {
+        let position = Position(under: at, .key(key), mpath: key)
+        ownScopes(field, base: position.messageDepth, resolve, into: &position.scopes)
+        position.title = title(field, resolve)
+        return position
     }
 
     // MARK: References
@@ -529,9 +601,8 @@ enum Engine {
                     report(run, at, .maxItems, ["maxItems": maxItems, "count": .int(list.count)])
                 }
                 if unique, let repeated = repeatedAt(list) { report(run, at, .uniqueItems, ["index": .int(repeated)]) }
-                let mpath = at.lookup.mpath + ["[]"]
                 for (index, item) in list.enumerated() {
-                    let position = Position(path: at.path + [.index(index)], lookup: Messages.Lookup(mpath: mpath, scopes: at.lookup.scopes), around: at.around)
+                    let position = Position(under: at, .index(index), mpath: "[]", around: at.around)
                     if let items { items(item, run, position) }
                     else if case .string = item {} else {
                         // An array without `items` holds strings only.
@@ -595,25 +666,25 @@ enum Engine {
                 let field = properties?[key]
                 // What does not apply is never asked for.
                 if JSON.object(field)?["excluded"] == .bool(true) { continue }
-                report(run, missingField(at.path + [.key(key)], at.lookup.mpath + [key], at.lookup.scopes, field, resolve),
+                report(run, missingKey(key, in: at, field, resolve),
                        .required, missingParams(key, dependentOn))
             }
             // Keys in a stable order, since Swift's dictionaries have none.
             for key in JSON.sorted(object.keys) {
                 let child = object[key]!
                 if let property = compiled[JSON.Scalars(key)] {
-                    property(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + [key], scopes: at.lookup.scopes), around: needsAround ? value : nil))
+                    property(child, run, Position(under: at, .key(key), mpath: key, around: needsAround ? value : nil))
                 } else if additional == .bool(true) {
                     continue
                 } else if let compiledAdditional {
-                    compiledAdditional(child, run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath + ["*"], scopes: at.lookup.scopes), around: needsAround ? value : nil))
+                    compiledAdditional(child, run, Position(under: at, .key(key), mpath: "*", around: needsAround ? value : nil))
                 } else if properties != nil || closed {
                     // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-                    report(run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes)),
+                    report(run, Position(under: at, .key(key), mpath: nil),
                            .additionalProperties, ["key": .string(key)])
                 } else if !JSON.isPrimitive(child) {
                     // Without `properties` or `additionalProperties`, an object is flat.
-                    report(run, Position(path: at.path + [.key(key)], lookup: Messages.Lookup(mpath: at.lookup.mpath, scopes: at.lookup.scopes)),
+                    report(run, Position(under: at, .key(key), mpath: nil),
                            .type, ["type": .string("primitive"), "received": .string(JSON.kind(child))])
                 }
             }
@@ -635,7 +706,7 @@ enum Engine {
     private static func compileRules(_ node: Node, _ resolve: Resolver) -> Validator {
         if let reference = JSON.string(node["schema"]) {
             return { value, run, at in
-                let level = at.path.count
+                let level = at.depth
                 // A walk only goes deeper into the value, so the same key at the same depth is the same value.
                 guard run.depth < maxReferenceDepth, !run.following.contains(where: { $0.key == reference && $0.level == level }) else {
                     resolve.fail(.referenceDepth(schema: run.schema))
@@ -985,7 +1056,7 @@ enum Engine {
                 let issue = run.issues[position]
                 // A mutation inside the node applies last, so its claim stands.
                 if issue.mutation != nil { continue }
-                let (rule, whole) = rule(of: rules, Array(issue.path.dropFirst(at.path.count)), issue, resolve)
+                let (rule, whole) = rule(of: rules, Array(issue.path.dropFirst(at.depth)), issue, resolve)
                 // An issue entry's issue sits at its own path, so the mutation is one that changed `issues`.
                 let sets: ([AnyValue]) -> Bool = issue.code == .refine ? { $0.contains(.string("issues")) } : { reaches($0, rule, whole: whole) }
                 for index in matched.reversed() {
@@ -1062,7 +1133,7 @@ enum Engine {
             let before = run.shapes.count
             rules(value, run, at)
             guard case .object = value else { return }
-            let found = run.shapes[before...].map { $0.dropFirst(min(at.path.count, $0.count)) }
+            let found = run.shapes[before...].map { $0.dropFirst(min(at.depth, $0.count)) }
             let input = inputReader(value)
             for (index, entry) in entries.enumerated() {
                 if found.contains(where: { path in waits[index].contains { atOrInside(path, $0) } }) { continue }
@@ -1070,18 +1141,18 @@ enum Engine {
                 // The entry's own path, read once with the fields it waits for.
                 let parts = waits[index][0]
                 if let reading = run.reading, reading.excludes(.object(node), parts, value) { continue }
-                var scopes = at.lookup.scopes
+                var scopes = at.scopes
                 var field: AnyValue? = .object(node)
                 var held: AnyValue? = value
                 for (depth, part) in parts.enumerated() {
                     field = JSON.object(resolveNode(field, resolve, held)?["properties"])?[part]
                     held = JSON.object(held)?[part]
-                    ownScopes(field, base: at.lookup.mpath.count + depth + 1, resolve, into: &scopes)
+                    ownScopes(field, base: at.messageDepth + depth + 1, resolve, into: &scopes)
                 }
                 let lookup = Messages.Lookup(
-                    mpath: at.lookup.mpath + parts,
+                    mpath: at.mpath + parts,
                     scopes: scopes,
-                    title: parts.isEmpty ? at.lookup.title : title(field, resolve),
+                    title: parts.isEmpty ? at.title : title(field, resolve),
                     own: JSON.string(entry["message"])
                 )
                 // The entry's own params, read only now that it reports, never over `refine` or `title`.
@@ -1152,11 +1223,10 @@ enum Engine {
         let title = ownTitle(JSON.object(node["annotations"]))
         if messages == nil && title == nil { return rules }
         return { input, run, at in
-            var position = at
-            if let messages { position.lookup.scopes.append(Messages.Scope(messages: messages, base: at.lookup.mpath.count)) }
+            var scopes = at.scopes
+            if let messages { scopes.append(Messages.Scope(messages: messages, base: at.messageDepth)) }
             // A reference's own title wins over the title of the schema it references.
-            position.lookup.title = at.lookup.title ?? title
-            rules(input, run, position)
+            rules(input, run, Position(at, scopes: scopes, title: at.title ?? title))
         }
     }
 }
