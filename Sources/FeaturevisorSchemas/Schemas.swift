@@ -54,10 +54,11 @@ public final class Schemas: @unchecked Sendable {
         get(key).isValid(value, context: context)
     }
 
-    /// The value, or a `SchemaValidationError` with the issues found.
+    /// The value as the rules read it, which `validate` answers with, or a `SchemaValidationError` with the
+    /// issues found. A request's `Codable` struct comes back as the values the package works with.
     @discardableResult
-    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> T {
-        try get(key).parse(value, context: context)
+    public func parse<T: Encodable>(_ key: String, _ value: T, context: Context? = nil) throws -> AnyValue {
+        try get(key).parse(value, context: context) ?? .null
     }
 
     /// The keys of the schemas the datafile carries.

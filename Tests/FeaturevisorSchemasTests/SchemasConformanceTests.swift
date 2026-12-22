@@ -9,7 +9,7 @@ final class SchemasConformanceTests: XCTestCase {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/schemas-validation.json"))
         let fixture = try JSONDecoder().decode([String: AnyValue].self, from: data)
         XCTAssertEqual(fixture["kind"], .string("featurevisor.schemas-validation"))
-        XCTAssertEqual(fixture["schemaVersion"], .int(2))
+        XCTAssertEqual(fixture["schemaVersion"], .int(3))
         let cases = try XCTUnwrap(fixture["cases"]?.asArray())
         XCTAssertFalse(cases.isEmpty)
 
@@ -21,7 +21,7 @@ final class SchemasConformanceTests: XCTestCase {
                 "revision": .string("1"),
                 "segments": object["segments"] ?? .object([:]),
                 "features": .object([:]),
-                "variables": .object([:]),
+                "variables": object["variables"] ?? .object([:]),
                 "schemas": try XCTUnwrap(object["schemas"]),
             ])
             let diagnostics = Diagnostics()
@@ -35,9 +35,21 @@ final class SchemasConformanceTests: XCTestCase {
             let schemas = Schemas(f)
             let expected = (object["issues"]?.asArray() ?? []).map(canonical).sorted()
 
+            // What a value that passes answers with: what a view reads of it, or else what judging it adds.
+            var answer = object["value"] ?? .null
+            for key in ["payload", "validated"] { if let wanted = object[key] { answer = wanted } }
             // Twice, so a compiled schema answers as a fresh one does.
             for _ in 0..<2 {
                 let result = schemas.validate(object["schema"]?.asString() ?? "", object["value"] ?? .null)
+                if expected.isEmpty {
+                    XCTAssertEqual(result.value.map(canonical), canonical(answer), "\(name): validated value")
+                    let parsed = try schemas.parse(object["schema"]?.asString() ?? "", object["value"] ?? .null)
+                    XCTAssertEqual(canonical(parsed), canonical(answer), "\(name): parsed value")
+                }
+                if let payload = object["payload"] {
+                    let view = schemas.get(object["schema"]?.asString() ?? "").withInput(object["value"] ?? .null)
+                    XCTAssertEqual(view.payload.map(canonical), canonical(payload), "\(name): payload")
+                }
                 let actual = result.issues.map { issue -> String in
                     var portable: [String: AnyValue] = [
                         "code": .string(issue.code.rawValue),

@@ -88,7 +88,7 @@ final class SchemasTests: XCTestCase {
     func testParseThrowsWithTheIssuesAndFlattensThem() throws {
         let schemas = Schemas(try instance())
         let request = Request(username: "ada", password: "long enough")
-        XCTAssertEqual(try schemas.parse("signUp", request).username, "ada")
+        XCTAssertEqual(try schemas.parse("signUp", request).asObject()?["username"], .string("ada"))
         XCTAssertThrowsError(try schemas.parse("signUp", Request(username: "ada", password: "x"))) { error in
             let failure = error as? SchemaValidationError
             XCTAssertEqual(failure?.schema, "signUp")

@@ -22,6 +22,14 @@ final class Store: Resolver, @unchecked Sendable {
     /// A number that changes when the instance's context or sticky values do, counted from the first view.
     private var contextChanges = 0
     private var watching: [FeaturevisorUnsubscribe]?
+    /// Counts the datafiles the instance accepts, which what is worked out from other schemas depends on.
+    private var changes = 0
+    private var changeWatch: FeaturevisorUnsubscribe?
+
+    /// What a schema's rules say of it, worked out once per datafile and kept by what it is, then the
+    /// schema's key, so nothing on the validation path makes text to look one up.
+    private enum Fact: Int, CaseIterable { case values, input, always, context }
+    private var facts: (generation: Int, answers: [Fact: [String: Bool]]) = (0, [:])
 
     /// Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
     nonisolated(unsafe) private static var named: [ObjectIdentifier: Int] = [:]
@@ -49,7 +57,33 @@ final class Store: Resolver, @unchecked Sendable {
         self.holdsName = holds
         self.removeModule = remove
         self.api = captured.api ?? FeaturevisorModuleApi(getRevision: { "unknown" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
+        changeWatch = f.on(.datafileSet) { [weak self] _ in self?.lock.locked { self?.changes += 1 } }
     }
+
+    var generation: Int { lock.locked { changes } }
+
+    private func fact(_ fact: Fact, _ key: String, _ work: (AnyValue?, Resolver) -> Bool) -> Bool {
+        let current = generation
+        if let found = lock.locked({ facts.generation == current ? facts.answers[fact]?[key] : nil }) { return found }
+        let found = work(entry(key).map { .object($0) }, self)
+        lock.locked {
+            if facts.generation != current { facts = (current, [:]) }
+            facts.answers[fact, default: [:]][key] = found
+        }
+        return found
+    }
+
+    /// Whether a schema's keywords read values, at any node and through references, so its description follows the context.
+    func readsValues(_ key: String) -> Bool { fact(.values, key, Views.readsValues) }
+
+    /// Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
+    func readsInput(_ key: String) -> Bool { fact(.input, key, Reading.readsInput) }
+
+    /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
+    func alwaysChanges(_ key: String) -> Bool { fact(.always, key, Views.alwaysChanges) }
+
+    /// Whether what a schema says or accepts follows the context, through what its rules read.
+    func followsContext(_ key: String) -> Bool { fact(.context, key, Views.followsContext) }
 
     private final class Captured: @unchecked Sendable {
         var api: FeaturevisorModuleApi?
@@ -59,9 +93,13 @@ final class Store: Resolver, @unchecked Sendable {
     /// Dropping the last reference to the store does the same, so `close()` is for stopping early.
     func close() {
         let (stops, first) = lock.locked { () -> ([FeaturevisorUnsubscribe], Bool) in
-            let stops = Array(listeners.values) + (watching ?? [])
+            let stops = Array(listeners.values) + (watching ?? []) + (changeWatch.map { [$0] } ?? [])
             listeners.removeAll()
             watching = nil
+            changeWatch = nil
+            // What was compiled holds this store, so letting it go ends the cycle.
+            compiled.removeAll()
+            facts = (0, [:])
             defer { closed = true }
             return (stops, !closed)
         }
@@ -128,6 +166,13 @@ final class Store: Resolver, @unchecked Sendable {
         return node["hash"] ?? .object(node)
     }
 
+    /// The same, and with the context for a schema whose rules read it, for what renders with the schema.
+    func contextualVersion(_ key: String) -> AnyValue? {
+        guard let version = version(key) else { return nil }
+        guard case .string(let text) = version, followsContext(key) else { return version }
+        return .string("\(text) \(contextVersion())")
+    }
+
     func node(_ key: String) -> Node? {
         entry(key)
     }
@@ -177,18 +222,18 @@ final class Store: Resolver, @unchecked Sendable {
     /// `beforeEvaluation` sees it, and its conditions read the context they leave. Conditions
     /// read through the SDK, so a segment means in a schema what it means in a flag. Nothing
     /// is observed, for what answers nothing on its own, such as a field's description.
-    func read<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher) -> T) -> T {
+    func read<T>(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader) -> T) -> T {
         api.read(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
-            body(scope.context) { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }
+            body(scope.context, { conditions, input in scope.matchConditions(conditions, readers: ["input": input]) }, { source in scope.read(.object(source)) })
         }
     }
 
     /// Runs the body in the schema's evaluation, through every module phase, as `read` does and
     /// then `afterEvaluation` and `observeEvaluation`, so modules see the validation. The body
-    /// answers the reason and details. A condition that fails, such as one reading a dependency
-    /// cycle, makes the answer `.error`: its matcher answers false from then on, and `halt`
+    /// answers the reason and details. A condition or a read that fails, such as one reading a
+    /// dependency cycle, makes the answer `.error`: its matcher answers false from then on, and `halt`
     /// says so, so nothing of the application's words issues the caller never gets.
-    func evaluate(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher, _ halt: Halt) -> PackageAnswer) -> Evaluation {
+    func evaluate(_ key: String, context: Context?, _ body: (_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, _ halt: Halt) -> PackageAnswer) -> Evaluation {
         api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { scope in
             let halt = Halt()
             return body(scope.context, { conditions, input in
@@ -197,6 +242,13 @@ final class Store: Resolver, @unchecked Sendable {
                 } catch {
                     halt.conditionFailed = true
                     return false
+                }
+            }, { source in
+                do {
+                    return try scope.read(.object(source))
+                } catch {
+                    halt.conditionFailed = true
+                    return nil
                 }
             }, halt)
         }
@@ -216,32 +268,59 @@ final class Store: Resolver, @unchecked Sendable {
         if first { api.reportDiagnostic(diagnostic()) }
     }
 
-    func unsupportedPattern(_ pattern: String) {
-        once("pattern " + pattern, FeaturevisorDiagnostic(
-            level: .error,
-            code: "schema_pattern_unsupported",
-            message: "Pattern \(JSON.quote(pattern)) does not compile in Swift, so it fails every value.",
-            details: ["pattern": .string(pattern)]
-        ))
-    }
-
-    func mutationFailed(_ schema: String, _ error: Error) {
-        once("mutation " + schema, FeaturevisorDiagnostic(
-            level: .error,
-            code: "schema_mutation_error",
-            message: "A mutation of schema \(JSON.quote(schema)) cannot be applied, so the rules it changes fail every value.",
-            originalError: String(describing: error),
-            details: ["schemaKey": .string(schema)]
-        ))
-    }
-
-    func referenceTooDeep(_ schema: String) {
-        once("depth " + schema, FeaturevisorDiagnostic(
-            level: .error,
-            code: "schema_reference_depth",
-            message: "Schema \(JSON.quote(schema)) fails the value closed, since the value is nested more than \(Engine.maxReferenceDepth) references deep.",
-            details: ["schemaKey": .string(schema)]
-        ))
+    /// Says why a schema fails values closed, once per datafile, as an error.
+    func fail(_ failure: Failure) {
+        let max = Engine.maxReferenceDepth
+        switch failure {
+        case .pattern(let pattern):
+            once("pattern " + pattern, FeaturevisorDiagnostic(
+                level: .error,
+                code: "schema_pattern_unsupported",
+                message: "Pattern \(JSON.quote(pattern)) does not compile in Swift, so it fails every value.",
+                details: ["pattern": .string(pattern)]
+            ))
+        case .mutation(let schema, let error):
+            once("mutation " + schema, FeaturevisorDiagnostic(
+                level: .error,
+                code: "schema_mutation_error",
+                message: "A mutation of schema \(JSON.quote(schema)) cannot be applied, so the rules it changes fail every value.",
+                originalError: String(describing: error),
+                details: ["schemaKey": .string(schema)]
+            ))
+        case .referenceDepth(let schema):
+            once("depth " + schema, FeaturevisorDiagnostic(
+                level: .error,
+                code: "schema_reference_depth",
+                message: "Schema \(JSON.quote(schema)) fails the value closed, since the value is nested more than \(max) references deep.",
+                details: ["schemaKey": .string(schema)]
+            ))
+        case .keyword(let schema, let keyword, let format):
+            let what = format.map { "format \(JSON.quote($0))" } ?? "keyword \(JSON.quote(keyword))"
+            var details: [String: AnyValue] = ["schemaKey": .string(schema), "keyword": .string(keyword)]
+            if let format { details["format"] = .string(format) }
+            once("keyword \(schema)\u{0}\(keyword)\u{0}\(format ?? "")", FeaturevisorDiagnostic(
+                level: .error,
+                code: "schema_keyword_unsupported",
+                message: "Schema \(JSON.quote(schema)) uses \(what), which this release of FeaturevisorSchemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers.",
+                details: details
+            ))
+        case .read(let code, let schema, let keyword, let read):
+            let message = code == "schema_read_missing"
+                ? "Keyword \(keyword) of schema \(JSON.quote(schema)) reads \(read), which has no value, so the values it applies to fail closed. Give it one, or say what the keyword does without it with ifMissing."
+                : "Keyword \(keyword) of schema \(JSON.quote(schema)) reads \(read), whose value it cannot use, so the values it applies to fail closed."
+            once("\(code) \(schema)\u{0}\(keyword)\u{0}\(read)", FeaturevisorDiagnostic(
+                level: .error, code: code, message: message,
+                details: ["schemaKey": .string(schema), "keyword": .string(keyword), "read": .string(read)]
+            ))
+        case .skipped(let schema, let keyword, let read):
+            // Every validation that runs without a limit says so, for telemetry that counts them.
+            api.reportDiagnostic(FeaturevisorDiagnostic(
+                level: .debug,
+                code: "schema_read_skipped",
+                message: "Schema \(JSON.quote(schema)) validated without \(keyword), since \(read) has no value.",
+                details: ["schemaKey": .string(schema), "keyword": .string(keyword), "read": .string(read)]
+            ))
+        }
     }
 
     /// Reports, once per schema and check, a check in code or an option source's lookup that threw, which fails the value closed.
@@ -275,6 +354,14 @@ final class Store: Resolver, @unchecked Sendable {
         var value: AnyValue?
         /// Whether the object the field sits in requires it, after that object's mutations in a view.
         var required: Bool
+        /// The key beside the field, in a view's values, that brings it along through `dependentRequired`.
+        var dependentOn: String?
+        /// The object the field sits in, in a view's values.
+        var around: AnyValue?
+        /// Whether the field, or one it sits in, is excluded.
+        var excluded: Bool
+        /// Whether the path names no one value, outside a view or past `[]` or `*`, so any variant can be there.
+        var open: Bool
     }
 
     /// The node of an array's items when it has no `items`, which holds strings only. One value, as in JavaScript.
@@ -284,46 +371,79 @@ final class Store: Resolver, @unchecked Sendable {
     struct Walk {
         var value: AnyValue?
         var from: Int
-        var adjust: (AnyValue?, AnyValue?) -> AnyValue?
+        var adjust: Adjust
+        /// Whether it has no values, and only applies the mutations that always do.
+        var open = false
     }
 
-    /// Follows a path from a node, through references, `properties`, array items
-    /// and the values an open object allows. It stops at `oneOf`, and gives nil
-    /// for a path the schema does not describe. In a view, each node on the way,
-    /// and each schema it references, has its matching mutations applied for the
-    /// value there.
+    private static func hasField(_ node: Node, _ key: String) -> Bool {
+        JSON.object(node["properties"])?[key] != nil
+    }
+
+    /// Follows a path from a node, through references, `properties`, array items and the values an open
+    /// object allows. It stops at `oneOf`, and gives nil for a path the schema does not describe. In a
+    /// view, each node on the way, and each schema it references, has its matching mutations applied
+    /// for the value there.
     static func locate(_ resolve: Resolver, _ root: AnyValue, _ steps: [Paths.Step], mpath start: [String] = [],
                        scopes startScopes: [Messages.Scope] = [], walk: Walk? = nil) -> Location? {
         var node: AnyValue = root
         var value = walk?.value
         var required = false
+        var dependentOn: String?
+        var around: AnyValue?
+        var excluded = false
+        var open = walk?.open ?? true
         var mpath = start
         var scopes = startScopes
 
         for (index, step) in steps.enumerated() {
-            let adjust = walk.flatMap { index >= $0.from ? $0.adjust : nil }
+            let inView = walk.map { index >= $0.from } ?? false
+            let adjust = inView ? walk?.adjust : nil
+            required = false
+            dependentOn = nil
             // The node's messages, then those of each schema it references, at the same depth.
             var seen = Set<String>()
             var resolved: AnyValue? = adjust.map { $0(node, value) } ?? node
-            var current: Node
+            var current: Node = [:]
+            // A nullable branch or a variant can lead back to the node it is in, which no path goes through.
+            var turns = 0
             while true {
-                guard let map = JSON.object(resolved) else { return nil }
+                turns += 1
+                guard turns <= 4 * Engine.maxReferenceDepth, let map = JSON.object(resolved) else { return nil }
                 current = map
                 if let messages = JSON.object(map["messages"]) { scopes.append(Messages.Scope(messages: messages, base: mpath.count)) }
-                guard let key = JSON.string(map["schema"]) else { break }
+                let key = JSON.string(map["schema"])
+                var variant = key == nil ? Variants.variantFor(map, value, resolve) : nil
+                if let found = variant, case .key(let name) = step, !hasField(found, name),
+                   let other = Variants.variantWith(map, name, resolve), hasField(other, name) {
+                    variant = other
+                    // In a view, a field of a variant the value does not say it is does not apply.
+                    excluded = excluded || (inView && !open)
+                }
+                // An object that can be null has the fields of its other branch.
+                if let inner = variant ?? (key == nil ? Derived.nullableOf(map, resolve, value) : nil) {
+                    resolved = adjust.map { $0(.object(inner), value) } ?? .object(inner)
+                    continue
+                }
+                if JSON.array(map["oneOf"]) != nil { return nil }
+                guard let key else { break }
                 guard seen.insert(key).inserted else { return nil }
-                let target: AnyValue? = resolve.node(key).map { .object($0) }
+                let target: AnyValue? = referenceOrNil(map, resolve)
                 resolved = adjust.map { $0(target, value) } ?? target
             }
-            if JSON.array(current["oneOf"]) != nil { return nil }
-            let inView = walk.map { index >= $0.from } ?? false
 
             switch step {
             case .key(let key):
                 // A key `required` lists is required whatever `properties` holds.
                 required = JSON.lists(current["required"], key)
+                if !required, JSON.object(current["dependentRequired"]) != nil,
+                   let found = Engine.requiredKeys(current, value).first(where: { $0.key == key }) {
+                    required = true
+                    dependentOn = found.dependentOn
+                }
                 if let property = JSON.object(current["properties"])?[key] {
                     node = property
+                    excluded = excluded || JSON.object(property)?["excluded"] == .bool(true)
                     mpath.append(key)
                 } else if let additional = current["additionalProperties"], JSON.object(additional) != nil {
                     node = additional
@@ -331,29 +451,36 @@ final class Store: Resolver, @unchecked Sendable {
                 } else {
                     return nil
                 }
-                if inView { value = JSON.object(value)?[key] }
+                if inView {
+                    around = value
+                    value = JSON.object(value)?[key]
+                }
             case .values:
-                required = false
                 guard let additional = current["additionalProperties"], JSON.object(additional) != nil else { return nil }
                 node = additional
                 mpath.append("*")
                 // `*` names no one value.
-                if inView { value = nil }
-            case .index(let at):
-                required = false
+                open = true
+                if inView {
+                    around = value
+                    value = nil
+                }
+            case .index, .items:
                 guard JSON.string(current["type"]) == "array" else { return nil }
                 node = current["items"] ?? stringItems
                 mpath.append("[]")
-                if inView { value = JSON.array(value).flatMap { at < $0.count ? $0[at] : nil } }
-            case .items:
-                required = false
-                guard JSON.string(current["type"]) == "array" else { return nil }
-                node = current["items"] ?? stringItems
-                mpath.append("[]")
-                if inView { value = nil }
+                if case .items = step { open = true }
+                if inView {
+                    if case .index(let at) = step { value = JSON.array(value).flatMap { at < $0.count ? $0[at] : nil } } else { value = nil }
+                }
             }
         }
-        return Location(node: node, mpath: mpath, scopes: scopes, value: value, required: required)
+        return Location(node: node, mpath: mpath, scopes: scopes, value: value, required: required, dependentOn: dependentOn,
+                        around: around, excluded: excluded, open: open)
+    }
+
+    private static func referenceOrNil(_ map: Node, _ resolve: Resolver) -> AnyValue? {
+        Engine.referenceOf(map, resolve).map { .object($0) }
     }
 }
 

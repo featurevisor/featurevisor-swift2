@@ -1,0 +1,80 @@
+import Featurevisor
+import FeaturevisorSchemas
+import Foundation
+import XCTest
+
+/// What forms need of a schemas package, beyond what the shared fixtures say.
+final class FormsTests: XCTestCase {
+    private func schemas(_ json: String) throws -> Schemas {
+        let datafile = #"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":"# + json + "}"
+        return Schemas(createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), logLevel: .fatal)))
+    }
+
+    private func value(_ json: String) throws -> AnyValue {
+        try JSONDecoder().decode(AnyValue.self, from: Data(json.utf8))
+    }
+
+    private let person = #"{"person":{"hash":"p","type":"object","required":["name","email"],"properties":{"name":{"type":"string","trim":true,"minLength":2,"annotations":{"title":"Name"}},"email":{"type":"string","blank":"absent","annotations":{"title":"Email"}},"note":{"type":"string","excluded":true}}}}"#
+
+    func testAnswersWithTheValueAsTheRulesReadIt() throws {
+        let s = try schemas(person)
+        let given = try value(#"{"name":"  Ada ","email":"a@b.co","note":"x"}"#)
+        let result = s.validate("person", given)
+        XCTAssertTrue(result.isValid)
+        XCTAssertEqual(result.value, try value(#"{"name":"Ada","email":"a@b.co"}"#))
+        XCTAssertEqual(try s.parse("person", given), result.value)
+        // A blank required field is missing, in the form's words.
+        let blank = s.validate("person", try value(#"{"name":"Ada","email":"  "}"#))
+        XCTAssertEqual(blank.issues.map(\.message), ["Email is required."])
+    }
+
+    func testAFieldWithNoValueIsAbsent() throws {
+        let s = try schemas(person)
+        let absent: AnyValue? = nil
+        XCTAssertEqual(s.get("person").field("email").validate(absent).issues.map(\.code), [.required])
+        XCTAssertTrue(s.get("person").field("note").validate(absent).isValid)
+    }
+
+    func testTrimsTheWhiteSpaceJavaScriptDoes() throws {
+        let s = try schemas(person)
+        // U+FEFF and U+00A0 are white space to JavaScript, and U+0085 is not.
+        let result = s.validate("person", try value(#"{"name":"﻿ Ada ﻿","email":"a"}"#))
+        XCTAssertEqual(result.value?.asObject()?["name"], .string("Ada"))
+        let kept = s.validate("person", try value(#"{"name":"\u0085Ada\u0085","email":"a"}"#))
+        XCTAssertEqual(kept.value?.asObject()?["name"], .string("\u{85}Ada\u{85}"))
+    }
+
+    func testStartingValuesTellNoRecordFromARecordSavedAsNull() throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"object","properties":{"x":{"type":"string","annotations":{"default":"d"}}}}}"#)
+        let a = s.get("a")
+        XCTAssertEqual(a.startingValues(), try value(#"{"x":"d"}"#))
+        XCTAssertEqual(a.startingValues(try value(#"{"x":null}"#)), .object([:]))
+        XCTAssertEqual(a.startingValues(.null), .object([:]))
+    }
+
+    func testOrdersIssuesAsTheFormReads() throws {
+        let s = try schemas(#"{"f":{"hash":"f","type":"object","properties":{"b":{"type":"string","minLength":2},"a":{"type":"string","minLength":2},"rows":{"type":"array","items":{"type":"object","properties":{"z":{"type":"integer","minimum":5}}}}},"annotations":{"order":["b","a","rows"]}}}"#)
+        let handle = s.get("f")
+        let result = handle.validate(try value(#"{"a":"x","b":"y","rows":[{"z":2},{"z":1}],"extra":1}"#))
+        XCTAssertEqual(result.issues.count, 5)
+        XCTAssertEqual(orderIssues(result.issues.reversed(), handle: handle).map(\.field), ["b", "a", "rows.0.z", "rows.1.z", "extra"])
+    }
+
+    func testHostileSchemasEndInsteadOfOverflowing() throws {
+        let s = try schemas(#"{"x":{"hash":"x","oneOf":[{"schema":"x"}]},"t":{"hash":"t","type":"object","properties":{"next":{"oneOf":[{"schema":"t"},{"const":null}]}}}}"#)
+        XCTAssertFalse(s.validate("x", .string("a")).isValid)
+        _ = s.get("x").withInput(.string("a")).payload
+        var deep: AnyValue = .null
+        for _ in 0..<300 { deep = .object(["next": deep]) }
+        XCTAssertFalse(s.validate("t", deep).isValid)
+        _ = s.get("t").field("next.next.next").startingValues()
+        _ = s.get("t").withInput(deep).progress
+    }
+
+    func testRepeatsAreFoundWhateverTheDepth() throws {
+        let s = try schemas(#"{"u":{"hash":"u","type":"array","uniqueItems":true,"items":{}}}"#)
+        var deep: AnyValue = .int(1)
+        for _ in 0..<5000 { deep = .array([deep]) }
+        XCTAssertTrue(s.validate("u", .array([deep, deep])).issues.map(\.code).contains(.uniqueItems))
+    }
+}

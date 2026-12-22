@@ -57,26 +57,48 @@ final class BuiltDatafileTests: XCTestCase {
         }
     }
 
+    private func json(_ text: String) throws -> AnyValue {
+        try JSONDecoder().decode(AnyValue.self, from: Data(text.utf8))
+    }
+
     func testDescribesFieldsAsJavaScriptDoes() throws {
         let members = try XCTUnwrap(expected()["members"]?.asObject())
         let schemas = Schemas(try instance([:]))
         let signUp = schemas.get("signUp")
-        let business = signUp.withInput(.object(["accountType": .string("business")]))
+        let business = signUp.withInput(try json(#"{"accountType":"business"}"#))
+        let bank = schemas.get("payment").withInput(try json(#"{"method":"bank","amount":5000,"cardToken":"a"}"#))
+        let moving = schemas.get("household").withInput(try json(#"{"moving":true}"#))
+        let membership = schemas.get("membership").withInput(try json(#"""
+        {"accountType":"personal","companyName":"Acme","nickname":"","seats":null,"password":"","billing":{"city":5},"guests":[{"email":" "}]}
+        """#))
+        let memberBusiness = schemas.get("membership").withInput(try json(#"""
+        {"accountType":"business","companyName":" Acme ","nickname":"  ","billing":{"country":"nl"},"guests":[{"email":" "}]}
+        """#))
+        let booking = schemas.get("booking")
+        let bookingStreet = booking.withInput(try json(#"{"street":"Markt","guests":[{"idType":"passport"},{}]}"#))
+        let order = schemas.get("order")
+        let dutchOrder = order.withInput(try json(#"{"country":"nl","payment":"giftCard"}"#), context: ["country": .string("nl"), "depositLimit": .int(500)])
         let handles: [String: SchemaHandle] = [
-            "signUp": signUp,
-            "accountType": signUp.field("accountType"),
-            "displayName": signUp.field("displayName"),
-            "taxId": signUp.field("taxId"),
-            "businessTaxId": business.field("taxId"),
-            "newsletter": signUp.field("newsletter"),
-            "businessNewsletter": business.field("newsletter"),
-            "business": business,
-            "checkout": schemas.get("checkout"),
-            "register": schemas.get("register"),
-            "profile": schemas.get("profile"),
+            "signUp": signUp, "accountType": signUp.field("accountType"), "displayName": signUp.field("displayName"),
+            "taxId": signUp.field("taxId"), "businessTaxId": business.field("taxId"), "business": business,
+            "newsletter": signUp.field("newsletter"), "businessNewsletter": business.field("newsletter"),
+            "checkout": schemas.get("checkout"), "register": schemas.get("register"), "profile": schemas.get("profile"),
+            "delivery": schemas.get("delivery"),
+            "deliveryExpress": schemas.get("delivery").withInput(try json(#"{"country":"nl","express":true}"#)),
+            "payment": schemas.get("payment"), "paymentIban": schemas.get("payment").field("iban"), "paymentBank": bank,
+            "paymentBankMethod": bank.field("method"), "household": schemas.get("household"),
+            "householdHoliday": schemas.get("household").field("holiday"), "householdMoving": moving,
+            "membership": membership, "membershipCompany": membership.field("companyName"), "membershipBusiness": memberBusiness,
+            "membershipBusinessCompany": memberBusiness.field("companyName"), "membershipGuest": memberBusiness.field("guests.0"),
+            "booking": booking, "bookingCheckIn": booking.field("checkIn"), "bookingStreet": bookingStreet,
+            "bookingStreetCity": bookingStreet.field("city"), "bookingStreetGuest": bookingStreet.field("guests.0"),
+            "subscription": schemas.get("subscription"), "subscriptionReader": schemas.get("subscription").field("readers[]"),
+            "subscriptionNotify": schemas.get("subscription").field("notify"),
+            "order": order, "dutchOrder": dutchOrder, "dutchOrderKind": dutchOrder.field("documentKind"),
         ]
+        XCTAssertEqual(handles.count, members.count, "the fixture describes as many handles as the test builds")
         for (name, handle) in handles {
-            let wanted = try XCTUnwrap(members[name]?.asObject())
+            let wanted = try XCTUnwrap(members[name]?.asObject(), name)
             XCTAssertEqual(handle.path, wanted["path"]?.asString(), name)
             let keys = (wanted["fieldKeys"]?.asArray() ?? []).compactMap { $0.asString() }
             // Fields an order leaves out come in name order by code point, in every SDK.
@@ -95,6 +117,45 @@ final class BuiltDatafileTests: XCTestCase {
             }
             XCTAssertEqual(canonical(constraints), canonical(wanted["constraints"] ?? .null), "\(name) constraints")
             XCTAssertEqual(canonical(options), canonical(wanted["options"] ?? .null), "\(name) options")
+            XCTAssertEqual(handle.hash.map { AnyValue.string($0) }, wanted["hash"], "\(name) hash")
+            var dependents: [String: AnyValue] = [:]
+            for read in handle.reads { dependents[read] = .array(handle.dependents(read).sorted().map { .string($0) }) }
+            let wantedDependents = (wanted["dependents"]?.asObject() ?? [:]).mapValues { list in
+                AnyValue.array((list.asArray() ?? []).compactMap { $0.asString() }.sorted().map { .string($0) })
+            }
+            XCTAssertEqual(canonical(.object(dependents)), canonical(.object(wantedDependents)), "\(name) dependents")
+            // Compared in order, which every SDK keeps without the order a datafile was written in.
+            XCTAssertEqual(
+                canonical(.object(["required": .array(handle.progress.required.map { .string($0) }), "missing": .array(handle.progress.missing.map { .string($0) })])),
+                canonical(wanted["progress"] ?? .null), "\(name) progress"
+            )
+            XCTAssertEqual(handle.excluded, wanted["excluded"]?.asBool(), "\(name) excluded")
+            // Nothing is `null` in a fixture, which JSON has no other way to write.
+            XCTAssertEqual(canonical(handle.startingValues() ?? .null), canonical(wanted["startingValues"] ?? .null), "\(name) starting values")
+            XCTAssertEqual(canonical(handle.payload ?? .null), canonical(wanted["payload"] ?? .null), "\(name) payload")
+        }
+    }
+
+    func testStartsAsJavaScriptDoes() throws {
+        for testCase in try XCTUnwrap(expected()["starts"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = Schemas(try instance([:]))
+            let saved = object["saved"]
+            let actual = schemas.get(object["schema"]?.asString() ?? "").startingValues(saved, context: object["context"]?.asObject())
+            XCTAssertEqual(canonical(actual ?? .null), canonical(object["startingValues"] ?? .null), "\(object["schema"] ?? .null) \(saved ?? .null)")
+        }
+    }
+
+    func testReadsFormDataAsJavaScriptDoes() throws {
+        for testCase in try XCTUnwrap(expected()["forms"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = Schemas(try instance([:]))
+            let data = (object["data"]?.asArray() ?? []).map { pair -> URLQueryItem in
+                let pair = pair.asArray() ?? []
+                return URLQueryItem(name: pair[0].asString() ?? "", value: pair[1].asString())
+            }
+            let actual = schemas.get(object["schema"]?.asString() ?? "").fromFormData(data)
+            XCTAssertEqual(canonical(actual), canonical(object["value"] ?? .null), "\(object["schema"] ?? .null) \(object["data"] ?? .null)")
         }
     }
 

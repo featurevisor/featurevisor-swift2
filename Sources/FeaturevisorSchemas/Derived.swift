@@ -4,10 +4,30 @@ import Foundation
 /// What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 enum Derived {
     /// The branch a nullable field's rules come from: a `oneOf` whose other branches only allow `null`.
-    static func nonNullBranch(_ node: Node, _ resolve: Resolver) -> Node? {
+    static func nonNullBranch(_ node: Node, _ resolve: Resolver, _ value: AnyValue? = nil) -> Node? {
         guard let branches = JSON.array(node["oneOf"]) else { return node }
-        let rules = branches.compactMap { Engine.resolveNode($0, resolve) }.filter { $0["const"] != .null }
+        let rules = branches.compactMap { Engine.resolveNode($0, resolve, value) }.filter { $0["const"] != .null }
         return rules.count == 1 ? rules[0] : nil
+    }
+
+    /// The branch that holds the rules of a nullable node, or nil for a node that is not one.
+    static func nullableOf(_ node: Node, _ resolve: Resolver, _ value: AnyValue? = nil) -> Node? {
+        JSON.array(node["oneOf"]) != nil ? nonNullBranch(node, resolve, value) : nil
+    }
+
+    /// The node a field's rules are read from: what it references, and a nullable one's other branch.
+    private static func rulesOf(_ node: AnyValue?, _ resolve: Resolver) -> Node? {
+        rulesTarget(node, resolve)?.node
+    }
+
+    /// The node a field's rules are read from, with the schema it came to, which names it where nodes have no identity.
+    private static func rulesTarget(_ node: AnyValue?, _ resolve: Resolver) -> (node: Node, schema: String?)? {
+        guard let resolved = Engine.resolveNode(node, resolve) else { return nil }
+        let schema = Engine.target(node, resolve)?.schema
+        guard let branches = JSON.array(resolved["oneOf"]) else { return (resolved, schema) }
+        let kept = branches.filter { Engine.resolveNode($0, resolve).map { $0["const"] != .null } ?? false }
+        guard kept.count == 1, let rules = Engine.resolveNode(kept[0], resolve) else { return nil }
+        return (rules, Engine.target(kept[0], resolve)?.schema ?? schema)
     }
 
     static func isObjectNode(_ node: Node?) -> Bool {
@@ -51,6 +71,35 @@ enum Derived {
         return Int(number)
     }
 
+    /// A number's `min`, `max` and `step`. An integer above an exclusive bound starts at the next one, and
+    /// a multiple at the next multiple, since a browser counts steps from `min`. A decimal has no next
+    /// value, so its exclusive bound stays.
+    private static func rangeOf(_ rules: Node) -> (min: Double?, max: Double?, step: Double?) {
+        let numbers = Engine.Numbers(rules)
+        let integer = JSON.string(rules["type"]) == "integer"
+        let minimum = JSON.number(numbers.minimum), maximum = JSON.number(numbers.maximum)
+        let exclusiveMinimum = JSON.number(numbers.exclusiveMinimum), exclusiveMaximum = JSON.number(numbers.exclusiveMaximum)
+        let multiple = JSON.number(numbers.multipleOf)
+        if exclusiveMinimum == nil && exclusiveMaximum == nil && (multiple ?? 0) == 0 && !integer { return (minimum, maximum, nil) }
+        let step: Double? = integer ? ((multiple ?? 0) == 0 ? 1 : multiple) : nil
+        func limit(_ bound: Double?, _ exclusive: Double?, _ round: (Double) -> Double, _ towards: Double) -> Double? {
+            var limits: [Double] = []
+            if let bound { limits.append(bound) }
+            if let exclusive { limits.append(integer && exclusive.rounded() == exclusive ? exclusive + towards : exclusive) }
+            guard let tightest = towards == 1 ? limits.max() : limits.min() else { return nil }
+            // Adding zero turns the -0 that rounding up a negative can give into 0.
+            guard let step else { return tightest }
+            return round(tightest / step) * step + 0
+        }
+        return (limit(minimum, exclusiveMinimum, { $0.rounded(.up) }, 1), limit(maximum, exclusiveMaximum, { $0.rounded(.down) }, -1), step)
+    }
+
+    /// Whether an object takes keys its `properties` do not list: any, for one without `properties`.
+    static func allowsOtherKeys(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        guard let resolved = rulesOf(node, resolve) else { return false }
+        return JSON.truthy(resolved["additionalProperties"]) || JSON.object(resolved["properties"]) == nil
+    }
+
     static func constraints(_ node: AnyValue?, required: Bool, _ resolve: Resolver) -> FieldConstraints {
         var constraints = FieldConstraints()
         let resolved = Engine.resolveNode(node, resolve)
@@ -64,9 +113,10 @@ enum Derived {
             constraints.minLength = JSON.number(rules["minLength"]).flatMap(clamped)
             constraints.maxLength = JSON.number(rules["maxLength"]).flatMap(clamped)
         case "integer", "number":
-            constraints.min = JSON.number(rules["minimum"])
-            constraints.max = JSON.number(rules["maximum"])
-            if JSON.string(rules["type"]) == "integer" { constraints.step = 1 }
+            let range = rangeOf(rules)
+            constraints.min = range.min
+            constraints.max = range.max
+            constraints.step = range.step
         case "array":
             constraints.multiple = true
         default:
@@ -81,16 +131,16 @@ enum Derived {
     private static func byPath<T>(_ node: AnyValue?, _ resolve: Resolver, top: String?, _ read: (AnyValue, Bool) -> T?) -> [String: T] {
         var result: [String: T] = [:]
         func collect(_ node: Node, _ prefix: String, _ ancestors: [String]) {
-            guard let properties = JSON.object(node["properties"]) else { return }
+            guard ancestors.count <= Engine.maxReferenceDepth, let properties = JSON.object(node["properties"]) else { return }
             for (key, property) in properties {
                 let path = prefix + key
                 if let found = read(property, JSON.lists(node["required"], key)) { result[path] = found }
-                guard let child = Engine.target(property, resolve), isObjectNode(child.node) else { continue }
+                guard let child = rulesTarget(property, resolve), isObjectNode(child.node) else { continue }
                 if let schema = child.schema, ancestors.contains(schema) { continue }
-                collect(child.node, path + ".", child.schema.map { ancestors + [$0] } ?? ancestors)
+                collect(child.node, path + ".", child.schema.map { ancestors + [$0] } ?? ancestors + [""])
             }
         }
-        if let resolved = Engine.target(node, resolve), isObjectNode(resolved.node) {
+        if let resolved = rulesTarget(node, resolve), isObjectNode(resolved.node) {
             collect(resolved.node, "", (top.map { [$0] } ?? []) + (resolved.schema.map { [$0] } ?? []))
         }
         return result
@@ -104,10 +154,10 @@ enum Derived {
     /// A node's choices in the order its rules list them, each as its value with what the schema says about it.
     /// `seen` holds the schemas on the way, so a loop stops while two branches naming one schema both count.
     private static func choices(_ node: AnyValue?, _ resolve: Resolver, branch: Bool = false, seen: [String] = []) -> [SchemaOption]? {
-        guard let target = Engine.target(node, resolve) else { return nil }
-        let resolved = target.node
-        if let schema = target.schema, seen.contains(schema) { return nil }
-        let seen = target.schema.map { seen + [$0] } ?? seen
+        guard let resolved = Engine.resolveNode(node, resolve) else { return nil }
+        let schema = Engine.target(node, resolve)?.schema
+        if let schema, seen.contains(schema) { return nil }
+        let seen = schema.map { seen + [$0] } ?? seen
         if let options = JSON.array(resolved["enum"]) {
             return options.map { SchemaOption(value: $0, entry: Engine.optionEntry(resolved, $0)) }
         }
@@ -144,17 +194,16 @@ enum Derived {
         byPath(node, resolve, top: top) { property, _ in choices(property, resolve) }
     }
 
-    /// The keys of an object's fields, the ones its `order` lists first, then the
-    /// rest in key order, since Swift's dictionaries keep no order of their own.
+    /// The keys of an object's fields, the ones its `order` lists first, then the rest in name order by
+    /// code point, as every SDK orders them, without Swift's normalizing comparison.
     static func fieldKeys(_ node: AnyValue?, _ resolve: Resolver) -> [String] {
-        guard let properties = JSON.object(Engine.resolveNode(node, resolve)?["properties"]) else { return [] }
+        guard let resolved = rulesOf(node, resolve), let properties = JSON.object(resolved["properties"]) else { return [] }
         var ordered: [String] = []
-        for key in JSON.array(Engine.annotations(node, resolve)?["order"]) ?? [] {
+        let order = Engine.annotations(node, resolve)?["order"] ?? JSON.object(resolved["annotations"])?["order"]
+        for key in JSON.array(order) ?? [] {
             if let key = JSON.string(key), properties[key] != nil, !ordered.contains(key) { ordered.append(key) }
         }
-        // The rest in name order by code point, as every SDK orders them, without Swift's normalizing comparison.
-        let rest = JSON.sorted(properties.keys)
-        for key in rest where !ordered.contains(key) { ordered.append(key) }
+        for key in JSON.sorted(properties.keys) where !ordered.contains(key) { ordered.append(key) }
         return ordered
     }
 
@@ -170,10 +219,10 @@ enum Derived {
     }
 
     private static func renderAs(_ node: AnyValue?, _ resolve: Resolver, seen: [String]) -> RenderAs? {
-        guard let target = Engine.target(node, resolve) else { return nil }
-        let resolved = target.node
-        if let schema = target.schema, seen.contains(schema) { return nil }
-        let seen = target.schema.map { seen + [$0] } ?? seen
+        guard let resolved = Engine.resolveNode(node, resolve) else { return nil }
+        let schema = Engine.target(node, resolve)?.schema
+        if let schema, seen.contains(schema) { return nil }
+        let seen = schema.map { seen + [$0] } ?? seen
         if JSON.array(resolved["enum"]) != nil || resolved["const"] != nil || Engine.isConstList(resolved, resolve) {
             return isBooleanChoice(valuesOf(.object(resolved), resolve)) ? .boolean : .select
         }
@@ -184,6 +233,7 @@ enum Derived {
         switch JSON.string(resolved["type"]) {
         case "string":
             switch JSON.string(resolved["format"]) {
+            case "date": return .date
             case "date-time": return .dateTime
             case "semver": return .version
             default: return .text

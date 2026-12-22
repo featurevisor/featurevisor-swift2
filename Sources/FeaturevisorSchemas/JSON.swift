@@ -65,6 +65,108 @@ enum JSON {
         first.unicodeScalars.lexicographicallyPrecedes(second.unicodeScalars)
     }
 
+    /// Whether a scalar is white space as JavaScript reads it, the set `\s` matches, which neither
+    /// `CharacterSet.whitespacesAndNewlines` nor `trimmingCharacters` agree with: they take U+0085 and
+    /// leave U+FEFF out.
+    static func isSpace(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x09...0x0D, 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF: return true
+        default: return false
+        }
+    }
+
+    /// Text without the white space around it.
+    static func trimmed(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !isSpace($0) }) else { return "" }
+        let last = scalars.lastIndex(where: { !isSpace($0) })!
+        return String(scalars[first...last])
+    }
+
+    /// Whether text is empty or all white space.
+    static func isBlank(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy(isSpace)
+    }
+
+    /// The maps given, one over another, in a new one. Anything that is not a map is passed over.
+    static func merged(_ sources: AnyValue?...) -> Node {
+        var result: Node = [:]
+        for case .object(let source)? in sources { result.merge(source) { _, new in new } }
+        return result
+    }
+
+    /// Whether JavaScript's `if` takes a value: anything but nothing, `null`, `false`, zero, `NaN` and empty text.
+    static func truthy(_ value: AnyValue?) -> Bool {
+        switch value {
+        case nil, .null?: return false
+        case .bool(let bool)?: return bool
+        case .string(let text)?: return !text.isEmpty
+        case .int(let int)?: return int != 0
+        case .double(let double)?: return double != 0 && !double.isNaN
+        default: return true
+        }
+    }
+
+    /// A number that two values share when `same` calls them the same, whatever order their keys came in,
+    /// for what keeps an answer per node it was worked out for, where values have no identity.
+    static func fingerprint(_ value: AnyValue, depth: Int = 0) -> Int {
+        var hasher = Hasher()
+        if depth > maxTextDepth { return 0 }
+        switch value {
+        case .null: hasher.combine(0)
+        case .bool(let bool): hasher.combine(bool)
+        case .int(let int): hasher.combine(Double(int))
+        case .double(let double): hasher.combine(double)
+        case .string(let text): hasher.combine(text.unicodeScalars.map(\.value))
+        case .array(let items):
+            hasher.combine(1)
+            for item in items { hasher.combine(fingerprint(item, depth: depth + 1)) }
+        case .object(let object):
+            hasher.combine(2)
+            var total = 0
+            for (key, item) in object {
+                var entry = Hasher()
+                entry.combine(key.unicodeScalars.map(\.value))
+                entry.combine(fingerprint(item, depth: depth + 1))
+                total = total &+ entry.finalize()
+            }
+            hasher.combine(total)
+        }
+        return hasher.finalize()
+    }
+
+    /// Text that is the same as another by its scalars, which a `String` is not: Swift's `==` and `hash` take
+    /// `\u{E9}` and `e\u{301}` for one string, which JSON does not.
+    struct Scalars: Hashable {
+        let text: String
+
+        init(_ text: String) { self.text = text }
+
+        static func == (first: Scalars, second: Scalars) -> Bool { first.text.utf8.elementsEqual(second.text.utf8) }
+
+        func hash(into hasher: inout Hasher) {
+            var copy = text
+            copy.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+        }
+    }
+
+    /// How deep `canonicalText` reads a value: two values nested deeper are the same to `uniqueItems`.
+    static let maxTextDepth = 1024
+
+    /// A value as text that two values share when `same` calls them the same, so a repeat in a long list is
+    /// found in one pass over it. A value nested deeper than `maxTextDepth` ends there, so a hostile one
+    /// cannot run the stack out.
+    static func canonicalText(_ value: AnyValue, depth: Int = 0) -> String {
+        if depth > maxTextDepth { return "…" }
+        switch value {
+        case .array(let items): return "[" + items.map { canonicalText($0, depth: depth + 1) }.joined(separator: ",") + "]"
+        case .object(let object):
+            return "{" + sorted(object.keys).map { quote($0) + ":" + canonicalText(object[$0]!, depth: depth + 1) }.joined(separator: ",") + "}"
+        case .string(let text): return quote(text)
+        default: return text(value)
+        }
+    }
+
     /// Strings in scalar order, the one order every place that needs a stable one uses.
     static func sorted<S: Sequence>(_ strings: S) -> [String] where S.Element == String {
         strings.sorted(by: precedes)

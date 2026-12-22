@@ -12,6 +12,14 @@ public enum PathKey: Hashable, Sendable, CustomStringConvertible {
         case .index(let index): return String(index)
         }
     }
+
+    /// The step as a value of a schema's rules or an issue's path: text for a key, a number for an index.
+    var value: AnyValue {
+        switch self {
+        case .key(let key): return .string(key)
+        case .index(let index): return .int(index)
+        }
+    }
 }
 
 /// What went wrong, such as `.required`, `.minLength` or `.refine`.
@@ -39,6 +47,9 @@ public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStri
     public static let refine: IssueCode = "refine"
     public static let refineError: IssueCode = "refineError"
     public static let schemaNotFound: IssueCode = "schemaNotFound"
+    public static let exclusiveMinimum: IssueCode = "exclusiveMinimum"
+    public static let exclusiveMaximum: IssueCode = "exclusiveMaximum"
+    public static let multipleOf: IssueCode = "multipleOf"
 }
 
 /// One problem with a value, with what an application needs to word it.
@@ -60,16 +71,29 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
 
     public var description: String { (path.isEmpty ? "" : "\(field): ") + "\(message) (\(code))" }
 
+    /// An issue of your own, such as a server's finding with a code of its own, which `orderIssues` places as it places the package's.
+    public init(message: String, path: [PathKey], code: IssueCode, params: [String: AnyValue] = [:], schema: String, mutation: String? = nil) {
+        self.message = message
+        self.path = path
+        self.code = code
+        self.params = params
+        self.schema = schema
+        self.mutation = mutation
+    }
+
     func with(message: String? = nil, mutation: String? = nil) -> SchemaIssue {
         SchemaIssue(message: message ?? self.message, path: path, code: code, params: params, schema: schema,
                     mutation: mutation ?? self.mutation)
     }
 }
 
-/// What validating a value found: the value when it passes, or its issues.
+/// What validating a value found: the value to send or store when it passes, or its issues.
 public struct ValidationResult: Sendable {
-    /// The value as it was given, whether or not it passed.
-    public let value: AnyValue
+    /// The value as the rules read it: without fields that are excluded or blank, and with text trimmed
+    /// where the schema says, so nothing in it went unchecked. A value they read as it is comes back as
+    /// it was given, and the one given never changes. Never coerces, fills in defaults or drops a key
+    /// the schema allows. When the value has issues, it is the one given. Nothing for a field that is not there.
+    public let value: AnyValue?
     /// The issues found, empty when the value passes.
     public let issues: [SchemaIssue]
 
@@ -77,6 +101,13 @@ public struct ValidationResult: Sendable {
 
     /// The issues by field, for showing them next to inputs or in an error response.
     public var flattened: FlattenedIssues { FlattenedIssues(issues) }
+}
+
+/// What a form has yet to fill: every field required now, by dots with each row's index, such as
+/// `guests.1.email`, and those of them without a value.
+public struct SchemaProgress: Equatable, Sendable {
+    public let required: [String]
+    public let missing: [String]
 }
 
 /// Issues' messages grouped by field, in the shape of Zod's `flattenError`.
@@ -136,7 +167,8 @@ public final class MessageInfo: @unchecked Sendable {
 /// A message: a template such as `"Use at least {minLength} characters"`, or one worded in code.
 public enum SchemaMessage: Sendable, ExpressibleByStringLiteral {
     case template(String)
-    case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String)
+    /// A function that answers no text passes to the next message.
+    case custom(@Sendable (_ params: [String: AnyValue], _ info: MessageInfo) -> String?)
 
     public init(stringLiteral value: String) { self = .template(value) }
 }
@@ -359,6 +391,7 @@ public struct RenderAs: RawRepresentable, Hashable, Sendable {
     public init(rawValue: String) { self.rawValue = rawValue }
 
     public static let text = RenderAs(rawValue: "text")
+    public static let date = RenderAs(rawValue: "date")
     public static let dateTime = RenderAs(rawValue: "date-time")
     public static let version = RenderAs(rawValue: "version")
     public static let number = RenderAs(rawValue: "number")
