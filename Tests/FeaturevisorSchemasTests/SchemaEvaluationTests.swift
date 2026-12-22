@@ -182,7 +182,7 @@ final class SchemaEvaluationTests: XCTestCase {
         let checked = Box(0)
         let made = try make([schemaObserver(seen)])
         defer { made.f.close() }
-        let handle = made.s.get("signUp", options: HandleOptions(refinements: [
+        let handle = made.s.get("signUp", options: HandleOptions(refine: [
             Refinement("known", path: "email", reads: ["country"]) { _, _ in
                 checked.mutate { $0 += 1 }
                 return true
@@ -200,7 +200,7 @@ final class SchemaEvaluationTests: XCTestCase {
         let seen = Box<[Evaluation]>([])
         let made = try make([schemaObserver(seen)])
         defer { made.f.close() }
-        let handle = made.s.get("signUp", options: HandleOptions(refinements: [
+        let handle = made.s.get("signUp", options: HandleOptions(refine: [
             Refinement("broken", path: "email") { _, _ in throw CocoaError(.featureUnsupported) },
         ]))
 

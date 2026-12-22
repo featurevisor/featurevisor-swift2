@@ -18,6 +18,12 @@
 - Bounded walks: a schema that is a variant of itself, a nullable branch that leads back to where it started, and a value more than 1,024 levels deep end instead of overflowing the stack. A list is checked for repeats in one pass whatever its length.
 - The module API's package scopes have `read(_:)`, which gives what a condition's `valueFrom` reads in the same session, or `nil` for a read with no value. A read that fails fails the whole of `evaluate`, and only itself in `read`. The initializers of `PackageEvaluationScope` and `PackageAnswerScope` gained a parameter with a default.
 - A schema spec in the CLI takes `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
+- Issues, `FlattenedIssues`, `FieldConstraints`, `SchemaOption` and `SchemaProgress` are `Encodable` in the JavaScript package's shape: `formErrors` and `fieldErrors`, an issue as `message`, `path`, `code`, `params` and `schema` with `mutation` when set, and constraints with `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset. `IssueCode` is `Codable`, and `SchemaProgress` has a public initializer.
+- `FlattenedIssues(_:)` is public, so a server flattens its own issues with the package's, and a `SchemaIssue` no longer needs a `schema`.
+- `HandleOptions(refine:)` replaces `refinements:`, as the JavaScript option is named. This is a breaking change in the experimental package.
+- `parse(_:as:)` on a handle and on `Schemas` validates, then decodes the value the rules read into any `Decodable`.
+- `fromFormData(_:)` also takes the raw `application/x-www-form-urlencoded` body as a `String`.
+- A key the datafile lacks leaves nothing behind in a store's per key facts.
 
 ## 4.3.0
 

@@ -30,6 +30,43 @@ enum FormData {
         return nil
     }
 
+    /// The names and texts of a raw `application/x-www-form-urlencoded` body, in the order posted.
+    static func pairs(_ body: String) -> [URLQueryItem] {
+        func decode(_ part: Substring.UTF8View) -> String {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(part.count)
+            var iterator = part.makeIterator()
+            func hex(_ byte: UInt8?) -> UInt8? {
+                switch byte {
+                case let b? where b >= 0x30 && b <= 0x39: return b - 0x30
+                case let b? where b >= 0x41 && b <= 0x46: return b - 0x37
+                case let b? where b >= 0x61 && b <= 0x66: return b - 0x57
+                default: return nil
+                }
+            }
+            var pending: [UInt8] = []
+            while let byte = pending.isEmpty ? iterator.next() : pending.removeFirst() {
+                if byte == 0x2B { bytes.append(0x20) }
+                else if byte == 0x25 {
+                    let high = iterator.next()
+                    guard let h = hex(high) else { bytes.append(byte); if let high { pending.append(high) }; continue }
+                    let low = iterator.next()
+                    guard let l = hex(low) else { bytes.append(byte); pending.append(high!); if let low { pending.append(low) }; continue }
+                    bytes.append(h << 4 | l)
+                } else { bytes.append(byte) }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        var items: [URLQueryItem] = []
+        for pair in body.utf8.split(separator: 0x26, omittingEmptySubsequences: true) {
+            let at = pair.firstIndex(of: 0x3D)
+            let name = decode(at.map { pair[..<$0] } ?? pair)
+            let value = at.map { decode(pair[pair.index(after: $0)...]) } ?? ""
+            items.append(URLQueryItem(name: name, value: value))
+        }
+        return items
+    }
+
     /// How many steps a name can have, since a request chooses its names.
     private static let maxSteps = 256
 

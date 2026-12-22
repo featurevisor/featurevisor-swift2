@@ -685,7 +685,7 @@ if !result.isValid {
 - `s.validate(key, value, context:)` returns a `ValidationResult` with its `issues`. It never coerces, fills defaults or strips keys the schema allows.
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value` is the value as they read it, without what the schema [leaves out](#leave-out-what-does-not-apply) and with text trimmed. A value they read as it is comes back as it was given, and the one given never changes. Where there are issues, it is the one given.
 - A value is an `AnyValue`, or anything `Encodable`, such as a `Codable` struct, whose optional properties left `nil` count as absent.
-- `s.isValid(key, value)` returns a boolean, and `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaValidationError` with the issues. A request struct comes back as the values the package works with, so decode it again where you need the struct.
+- `s.isValid(key, value)` returns a boolean, and `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaValidationError` with the issues. A request struct comes back as the values the package works with, so to get a struct, pass the type: `try s.parse("signUp", request, as: SignUp.self)` validates, then decodes the value the rules read, never the one given, into any `Decodable`. It throws the `SchemaValidationError`, or a `DecodingError` when the value does not fit the type.
 - `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags. `afterEvaluation` and `observeEvaluation` see it too, with reason `.package("valid")`, `.package("invalid")` or `.package("schema_not_found")`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `.error`, or `invalid` with no issues, fails it closed with one `refineError` at the root, worded through your translator like any other issue. A mutation whose condition cannot be answered, such as one reading a dependency cycle, fails the value closed. Checks in code run after the evaluation.
 - `s.keys` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
@@ -717,7 +717,13 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 The message names a titled field in the form's words, such as `Display name must be at least 2 characters long.`, and one without a title names the path and what it found, such as `Value at "displayName" must be at least 2 characters long (got 1).` A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's. Its `params` hold `key`, and `dependentOn`, the key that brings it through `dependentRequired`.
 
-`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, with `formErrors` and `fieldErrors` such as `["displayName": ["..."]]`.
+`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, with `formErrors` and `fieldErrors` such as `["displayName": ["..."]]`. `FlattenedIssues(issues)` does the same for any list, such as the package's issues with your own.
+
+Issues, `FlattenedIssues`, `FieldConstraints`, `SchemaOption` and `SchemaProgress` are `Encodable` with the JavaScript package's names, so a JSON error body is what a JavaScript client reads: `{"formErrors": [...], "fieldErrors": {...}}`, and an issue as `message`, `path`, `code`, `params` and `schema`, with `mutation` when a mutation set the rule. Constraints write `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, and leave out what is unset.
+
+```swift
+let body = try JSONEncoder().encode(result.flattened)
+```
 
 Validation promises no order. `orderIssues(_:handle:)` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
@@ -912,11 +918,11 @@ A `.custom` message that returns `nil` passes to the next message. `translator` 
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refinements:)`, each a `Refinement` with a key and a check, and the `path` it checks, a `message` and `reads` as it needs them:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `HandleOptions(refine:)`, each a `Refinement` with a key and a check, and the `path` it checks, a `message` and `reads` as it needs them:
 
 ```swift
 let signUp = s.get("signUp", options: HandleOptions(
-    refinements: [
+    refine: [
         Refinement("nameAvailable", path: "displayName", message: "That display name is taken", asyncCheck: { value, _ in
             try await accounts.isNameAvailable(value.asString() ?? "")
         }),
@@ -973,6 +979,12 @@ body.percentEncodedQuery = "country=nl&amount=12&newsletter=on&notify.sms=true"
 let subscription = s.get("subscription")
 let value = subscription.fromFormData(body.queryItems ?? [])
 let result = subscription.validate(value)
+```
+
+`fromFormData(_:)` also takes the raw `application/x-www-form-urlencoded` body as a `String`, in the order posted, with `+` as a space and `%XX` bytes decoded, and bytes that are not UTF-8 read as replacement characters:
+
+```swift
+let value = subscription.fromFormData("country=nl&amount=12&newsletter=on")
 ```
 
 | Form data                                      | Value                                    |

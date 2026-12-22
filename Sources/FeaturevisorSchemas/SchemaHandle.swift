@@ -195,6 +195,14 @@ public final class SchemaHandle: @unchecked Sendable {
         try parsed(encoded(value), context)
     }
 
+    /// Validates, then decodes the value the rules read, never the one given, into a type of your own:
+    /// a field left blank is not in it, and trimmed text is trimmed. Throws a `SchemaValidationError`
+    /// with the issues, or a `DecodingError` when the value does not fit the type.
+    public func parse<Input: Encodable, Output: Decodable>(_ value: Input, as type: Output.Type, context: Context? = nil) throws -> Output {
+        let read = try parsed(encoded(value), context) ?? .null
+        return try JSONDecoder().decode(Output.self, from: JSONEncoder().encode(read))
+    }
+
     private func validated(_ value: AnyValue?, _ context: Context?) -> ValidationResult {
         // The rules run in the schema's evaluation, and checks in code after it.
         let (run, located, read) = answered(context, value)
@@ -451,7 +459,7 @@ public final class SchemaHandle: @unchecked Sendable {
         for source in options.optionSources {
             if let lookup = source.lookup { add(source.key, source.message, .lookup, source.path, source.reads, .lookup(lookup)) }
         }
-        for refinement in options.refinements {
+        for refinement in options.refine {
             add(refinement.key, refinement.message, .refine, refinement.path, refinement.reads, .refine(refinement.check))
         }
         return checks
@@ -891,6 +899,13 @@ public final class SchemaHandle: @unchecked Sendable {
         // The data says which variant it is, whatever a view's values do.
         let node = derive("form", otherwise: nil, describes: false) { _ in describe(reads: store.readsValues(key), open: true)?.node }
         return FormData.read(node, data, store)
+    }
+
+    /// Reads the raw body of a form, `application/x-www-form-urlencoded`, in the order it was posted:
+    /// `+` is a space, `%41` is a byte, and text that is not UTF-8 is read as replacement characters,
+    /// never an error.
+    public func fromFormData(_ body: String) -> AnyValue {
+        fromFormData(FormData.pairs(body))
     }
 
     // MARK: Option sources

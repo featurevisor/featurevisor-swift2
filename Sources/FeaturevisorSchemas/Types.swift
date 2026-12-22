@@ -2,7 +2,7 @@ import Featurevisor
 import Foundation
 
 /// One step of an issue's path: an object key, or an array index.
-public enum PathKey: Hashable, Sendable, CustomStringConvertible {
+public enum PathKey: Hashable, Sendable, CustomStringConvertible, Encodable {
     case key(String)
     case index(Int)
 
@@ -10,6 +10,15 @@ public enum PathKey: Hashable, Sendable, CustomStringConvertible {
         switch self {
         case .key(let key): return key
         case .index(let index): return String(index)
+        }
+    }
+
+    /// A key as text and an index as a number, as an issue's `path` is in JSON.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .key(let key): try container.encode(key)
+        case .index(let index): try container.encode(index)
         }
     }
 
@@ -23,7 +32,7 @@ public enum PathKey: Hashable, Sendable, CustomStringConvertible {
 }
 
 /// What went wrong, such as `.required`, `.minLength` or `.refine`.
-public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStringLiteral, CustomStringConvertible {
+public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStringLiteral, CustomStringConvertible, Codable {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
     public init(stringLiteral value: String) { self.rawValue = value }
@@ -53,7 +62,7 @@ public struct IssueCode: RawRepresentable, Hashable, Sendable, ExpressibleByStri
 }
 
 /// One problem with a value, with what an application needs to word it.
-public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
+public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodable {
     /// The message, from the form's, the schema's or the application's messages, or the default.
     public let message: String
     /// Where the issue is in the value. Empty for the value itself.
@@ -72,13 +81,26 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible {
     public var description: String { (path.isEmpty ? "" : "\(field): ") + "\(message) (\(code))" }
 
     /// An issue of your own, such as a server's finding with a code of its own, which `orderIssues` places as it places the package's.
-    public init(message: String, path: [PathKey], code: IssueCode, params: [String: AnyValue] = [:], schema: String, mutation: String? = nil) {
+    public init(message: String, path: [PathKey], code: IssueCode, params: [String: AnyValue] = [:], schema: String = "", mutation: String? = nil) {
         self.message = message
         self.path = path
         self.code = code
         self.params = params
         self.schema = schema
         self.mutation = mutation
+    }
+
+    private enum CodingKeys: String, CodingKey { case message, path, code, params, schema, mutation }
+
+    /// As JSON in the JavaScript package's shape: `message`, `path`, `code`, `params` and `schema`, with `mutation` when one set the rule.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(message, forKey: .message)
+        try container.encode(path, forKey: .path)
+        try container.encode(code, forKey: .code)
+        try container.encode(params, forKey: .params)
+        try container.encode(schema, forKey: .schema)
+        try container.encodeIfPresent(mutation, forKey: .mutation)
     }
 
     func with(message: String? = nil, mutation: String? = nil) -> SchemaIssue {
@@ -105,19 +127,25 @@ public struct ValidationResult: Sendable {
 
 /// What a form has yet to fill: every field required now, by dots with each row's index, such as
 /// `guests.1.email`, and those of them without a value.
-public struct SchemaProgress: Equatable, Sendable {
+public struct SchemaProgress: Equatable, Sendable, Encodable {
     public let required: [String]
     public let missing: [String]
+
+    public init(required: [String], missing: [String]) {
+        self.required = required
+        self.missing = missing
+    }
 }
 
 /// Issues' messages grouped by field, in the shape of Zod's `flattenError`.
-public struct FlattenedIssues: Equatable, Sendable {
+public struct FlattenedIssues: Equatable, Sendable, Encodable {
     /// Messages about the value as a whole.
     public let formErrors: [String]
     /// Messages by field name with dots, such as `displayName` or `items.0.name`.
     public let fieldErrors: [String: [String]]
 
-    init(_ issues: [SchemaIssue]) {
+    /// Groups any list of issues, such as the package's with a server's own.
+    public init(_ issues: [SchemaIssue]) {
         var form: [String] = []
         var fields: [String: [String]] = [:]
         for issue in issues {
@@ -330,22 +358,22 @@ public struct HandleOptions: Sendable {
     /// Messages by field path, then issue code, such as `["password": ["minLength": "Use 8 characters or more"]]`.
     /// An empty path is the value itself, `items[].name` every item's name, and `labels.*` every value of an open object.
     public var messages: [String: [IssueCode: SchemaMessage]]
-    public var refinements: [Refinement]
+    public var refine: [Refinement]
     public var optionSources: [OptionSource]
 
     public init(
         messages: [String: [IssueCode: SchemaMessage]] = [:],
-        refinements: [Refinement] = [],
+        refine: [Refinement] = [],
         optionSources: [OptionSource] = []
     ) {
         self.messages = messages
-        self.refinements = refinements
+        self.refine = refine
         self.optionSources = optionSources
     }
 }
 
 /// The HTML validation attributes a field's rules imply, such as `required` and `maxlength`. Nil when the rules do not set one.
-public struct FieldConstraints: Equatable, Sendable {
+public struct FieldConstraints: Equatable, Sendable, Encodable {
     /// Whether an input left empty fails the rules.
     public var required = false
     public var minLength: Int?
@@ -358,10 +386,24 @@ public struct FieldConstraints: Equatable, Sendable {
     public var multiple = false
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey { case required, minLength, maxLength, min, max, step, multiple }
+
+    /// As JSON in the JavaScript package's shape, leaving out what is unset.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if required { try container.encode(true, forKey: .required) }
+        try container.encodeIfPresent(minLength, forKey: .minLength)
+        try container.encodeIfPresent(maxLength, forKey: .maxLength)
+        try container.encodeIfPresent(min, forKey: .min)
+        try container.encodeIfPresent(max, forKey: .max)
+        try container.encodeIfPresent(step, forKey: .step)
+        if multiple { try container.encode(true, forKey: .multiple) }
+    }
 }
 
 /// A choice a field allows, as its value with what the schema says about it, such as its `title`.
-public struct SchemaOption: Equatable, Sendable {
+public struct SchemaOption: Equatable, Sendable, Encodable {
     public let value: AnyValue
     /// What the schema or the source says about the choice, `value` included.
     public let fields: [String: AnyValue]
@@ -377,6 +419,11 @@ public struct SchemaOption: Equatable, Sendable {
     public var title: String? { JSON.string(fields["title"]) }
 
     public subscript(field: String) -> AnyValue? { fields[field] }
+
+    /// As JSON the way the JavaScript package's option is: `value` with everything else the schema says about it.
+    public func encode(to encoder: Encoder) throws {
+        try fields.encode(to: encoder)
+    }
 
     public static func == (lhs: SchemaOption, rhs: SchemaOption) -> Bool {
         JSON.same(.object(lhs.fields), .object(rhs.fields))

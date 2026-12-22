@@ -66,7 +66,10 @@ final class Store: Resolver, @unchecked Sendable {
     private func fact(_ fact: Fact, _ key: String, _ work: (AnyValue?, Resolver) -> Bool) -> Bool {
         let current = generation
         if let found = lock.locked({ facts.generation == current ? facts.answers[fact]?[key] : nil }) { return found }
-        let found = work(entry(key).map { .object($0) }, self)
+        let node = entry(key)
+        let found = work(node.map { .object($0) }, self)
+        // A key the datafile lacks leaves nothing behind, since a request can name any key.
+        if node == nil { return found }
         lock.locked {
             // An answer worked out for an older datafile than the one kept is dropped.
             if facts.generation < current { facts = (current, [:]) }

@@ -65,6 +65,11 @@ public final class Schemas: @unchecked Sendable {
         try get(key).parse(value, context: context) ?? .null
     }
 
+    /// What `parse` answers with, decoded into a type of your own, from the value as the rules read it.
+    public func parse<Input: Encodable, Output: Decodable>(_ key: String, _ value: Input, as type: Output.Type, context: Context? = nil) throws -> Output {
+        try get(key).parse(value, as: type, context: context)
+    }
+
     /// The keys of the schemas the datafile carries.
     public var keys: [String] { store.keys() }
 

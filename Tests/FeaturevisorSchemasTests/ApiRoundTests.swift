@@ -1,0 +1,131 @@
+import Featurevisor
+import FeaturevisorSchemas
+import Foundation
+import XCTest
+
+/// The wire shape, typed parse, raw form bodies and issues of a server's own.
+final class ApiRoundTests: XCTestCase {
+    private func schemas(_ json: String) throws -> Schemas {
+        let datafile = #"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":"# + json + "}"
+        return Schemas(createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), logLevel: .fatal)))
+    }
+
+    private func json<T: Encodable>(_ value: T) throws -> AnyValue {
+        let encoder = JSONEncoder()
+        return try JSONDecoder().decode(AnyValue.self, from: encoder.encode(value))
+    }
+
+    private func value(_ text: String) throws -> AnyValue {
+        try JSONDecoder().decode(AnyValue.self, from: Data(text.utf8))
+    }
+
+    private let signUp = #"{"signUp":{"hash":"s","type":"object","required":["name","age"],"properties":{"name":{"type":"string","minLength":3,"maxLength":10,"annotations":{"title":"Name"}},"age":{"type":"integer","minimum":18,"maximum":99},"plan":{"type":"string","enum":["free","pro"]},"tags":{"type":"array","items":{"type":"string"}}}}}"#
+
+    func testAFailingResultSerialisesInTheJavaScriptShape() throws {
+        let s = try schemas(signUp)
+        let result = s.validate("signUp", try value(#"{"name":"Al","age":12}"#))
+        XCTAssertFalse(result.isValid)
+        let issue = try XCTUnwrap(try json(result.issues.first { $0.field == "name" }).asObject())
+        XCTAssertEqual(Set(issue.keys), ["message", "path", "code", "params", "schema"])
+        XCTAssertEqual(issue["path"], .array([.string("name")]))
+        XCTAssertEqual(issue["code"], .string("minLength"))
+        XCTAssertEqual(issue["schema"], .string("signUp"))
+        XCTAssertEqual(issue["params"]?.asObject()?["minLength"], .int(3))
+
+        let flat = try XCTUnwrap(try json(result.flattened).asObject())
+        XCTAssertEqual(Set(flat.keys), ["formErrors", "fieldErrors"])
+        XCTAssertEqual(flat["formErrors"], .array([]))
+        XCTAssertEqual(Set(flat["fieldErrors"]?.asObject()?.keys ?? [:].keys), ["age", "name"])
+
+        let mutated = SchemaIssue(message: "m", path: [.key("rows"), .index(1)], code: "mine", schema: "x", mutation: "dutch")
+        let shown = try XCTUnwrap(try json(mutated).asObject())
+        XCTAssertEqual(shown["path"], .array([.string("rows"), .int(1)]))
+        XCTAssertEqual(shown["mutation"], .string("dutch"))
+        XCTAssertEqual(shown["params"], .object([:]))
+    }
+
+    func testConstraintsOptionsAndProgressUseTheJavaScriptNames() throws {
+        let s = try schemas(signUp)
+        let handle = s.get("signUp")
+        let name = try XCTUnwrap(try json(handle.field("name").constraints).asObject())
+        XCTAssertEqual(name, ["required": .bool(true), "minLength": .int(3), "maxLength": .int(10)])
+        let age = try XCTUnwrap(try json(handle.field("age").constraints).asObject())
+        XCTAssertEqual(age["min"], .int(18))
+        XCTAssertEqual(age["max"], .int(99))
+        XCTAssertEqual(age["step"], .int(1))
+        XCTAssertEqual(try json(handle.field("tags").constraints), .object(["multiple": .bool(true)]))
+        XCTAssertEqual(try json(FieldConstraints()), .object([:]))
+
+        let options = try json(handle.field("plan").options)
+        XCTAssertEqual(options, .array([.object(["value": .string("free")]), .object(["value": .string("pro")])]))
+
+        let progress = try XCTUnwrap(try json(handle.withInput(try value(#"{"name":"Ada"}"#)).progress).asObject())
+        XCTAssertEqual(progress["required"], .array([.string("name"), .string("age")]))
+        XCTAssertEqual(progress["missing"], .array([.string("age")]))
+    }
+
+    func testAnyListOfIssuesIsFlattenedAndOrderedWithOneOfYourOwn() throws {
+        let s = try schemas(signUp)
+        let handle = s.get("signUp")
+        let result = handle.validate(try value(#"{"name":"Ada","age":12}"#))
+        let taken = SchemaIssue(message: "That name is taken", path: [.key("name")], code: "taken")
+        let all = result.issues + [taken]
+        let flat = FlattenedIssues(all)
+        XCTAssertEqual(flat.fieldErrors["name"], ["That name is taken"])
+        XCTAssertEqual(flat.fieldErrors["age"]?.count, 1)
+        XCTAssertEqual(orderIssues(all.reversed(), handle: handle).map(\.field), ["age", "name"])
+        XCTAssertEqual(taken.params, [:])
+        XCTAssertEqual(taken.schema, "")
+    }
+
+    private struct Account: Decodable, Equatable {
+        var name: String
+        var age: Int
+        var plan: String?
+    }
+
+    private struct Body: Encodable {
+        var name: String
+        var age: Int
+        var plan: String?
+    }
+
+    func testParseAsDecodesTheValueTheRulesRead() throws {
+        let schema = #"{"a":{"hash":"a","type":"object","required":["name","age"],"properties":{"name":{"type":"string","trim":true},"age":{"type":"integer"},"plan":{"type":"string","blank":"absent"}}}}"#
+        let s = try schemas(schema)
+        let account = try s.parse("a", Body(name: " Ada ", age: 36, plan: ""), as: Account.self)
+        XCTAssertEqual(account, Account(name: "Ada", age: 36, plan: nil))
+        XCTAssertEqual(try s.get("a").parse(Body(name: "Al", age: 1, plan: "pro"), as: Account.self), Account(name: "Al", age: 1, plan: "pro"))
+        do {
+            _ = try s.parse("a", try value(#"{"name":"x"}"#), as: Account.self)
+            XCTFail("expected issues")
+        } catch let error as SchemaValidationError {
+            XCTAssertEqual(error.issues.map(\.code), [.required])
+        }
+        XCTAssertThrowsError(try s.parse("a", try value(#"{"name":"x","age":1,"plan":"p"}"#), as: Int.self)) { XCTAssertTrue($0 is DecodingError) }
+    }
+
+    func testARawFormBodyIsReadInTheOrderPosted() throws {
+        let schema = #"{"f":{"hash":"f","type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}},"agree":{"type":"boolean"}}}}"#
+        let h = try schemas(schema).get("f")
+        let body = "name=Ada+Lovelace%21&age=36&tags=a&tags=b%20c&agree=on&unknown=1&&bad=%zz%&caf%C3%A9="
+        XCTAssertEqual(h.fromFormData(body), try value(#"{"name":"Ada Lovelace!","age":36,"tags":["a","b c"],"agree":true}"#))
+        XCTAssertEqual(h.fromFormData(body), h.fromFormData([
+            URLQueryItem(name: "name", value: "Ada Lovelace!"), URLQueryItem(name: "age", value: "36"),
+            URLQueryItem(name: "tags", value: "a"), URLQueryItem(name: "tags", value: "b c"), URLQueryItem(name: "agree", value: "on"),
+        ]))
+        // Bytes that are not UTF-8 never raise.
+        _ = h.fromFormData("name=%FF%FE&age=%")
+    }
+
+    func testAnUnknownKeyLeavesNothingBehind() throws {
+        let s = try schemas(signUp)
+        for index in 0..<2000 {
+            let result = s.validate("missing\(index)", AnyValue.object([:]))
+            XCTAssertEqual(result.issues.map(\.code), [.schemaNotFound])
+            _ = s.get("missing\(index)").progress
+            _ = s.get("missing\(index)").excluded
+        }
+        XCTAssertEqual(s.keys, ["signUp"])
+    }
+}

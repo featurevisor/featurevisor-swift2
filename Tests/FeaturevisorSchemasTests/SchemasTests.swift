@@ -123,7 +123,7 @@ final class SchemasTests: XCTestCase {
         })
         struct Down: Error {}
         let broken = Refinement("broken", path: "city") { _, _ in throw Down() }
-        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [match, taken, broken]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refine: [match, taken, broken]))
 
         let passing = try await signUp.validate(valid)
         XCTAssertTrue(passing.isValid)
@@ -141,7 +141,7 @@ final class SchemasTests: XCTestCase {
 
     func testValidatingWithoutWaitingCannotPassACheckThatAnswersLater() throws {
         let taken = Refinement("usernameFree", path: "username", asyncCheck: { _, _ in true })
-        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refinements: [taken]))
+        let signUp = Schemas(try instance()).get("signUp", options: HandleOptions(refine: [taken]))
         // Outside an async context, `validate` answers at once.
         XCTAssertEqual(signUp.validate(valid).issues.map(\.code), [.refineError])
     }
@@ -365,7 +365,7 @@ final class SchemasTests: XCTestCase {
         struct Boom: Error {}
         let (f, seen) = try make(#"{"a":{"hash":"1","type":"string"}}"#)
         let s = Schemas(f)
-        let handle = s.get("a", options: HandleOptions(refinements: [Refinement("boom", path: "", check: { _, _ in throw Boom() })]))
+        let handle = s.get("a", options: HandleOptions(refine: [Refinement("boom", path: "", check: { _, _ in throw Boom() })]))
         for _ in 0..<2 {
             let result = handle.validate(.string("x"))
             XCTAssertEqual(result.issues.map(\.code), [.refineError])
