@@ -251,7 +251,7 @@ private func firstKey<Keys: Sequence>(
 }
 
 private func described<Keys: Sequence>(_ keys: Keys) -> String where Keys.Element == String {
-    keys.sorted().joined(separator: ", ")
+    keys.sorted().joined(separator: ",")
 }
 
 /// The first construct one object of a conditions block holds that this SDK, or a package's

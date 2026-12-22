@@ -28,7 +28,7 @@ final class UnsupportedConditionsTests: XCTestCase {
             (#"{"attribute":"country","operator":"equals","value":"nl"}"#, nil),
             (#"{"attribute":"country","operator":"equalsIgnoringCase","value":"nl"}"#, "operator equalsIgnoringCase"),
             (#"{"attribute":"country","operator":"equals","value":"nl","caseInsensitive":true}"#, "key caseInsensitive"),
-            (#"{"session":"pages","operator":"greaterThan","value":3}"#, "comparison operator, session, value"),
+            (#"{"session":"pages","operator":"greaterThan","value":3}"#, "comparison operator,session,value"),
             (#"{"and":[{"attribute":"country","operator":"equals","value":"nl"}],"label":"Dutch"}"#, "key label"),
             (#"{"or":[{"not":[{"attribute":"a","operator":"in","value":[],"z":1,"y":2}]}]}"#, "key y"),
             (#"{"feature":"paid","enabledIn":"production"}"#, "key enabledIn"),
@@ -38,7 +38,7 @@ final class UnsupportedConditionsTests: XCTestCase {
             (#"{"attribute":"a","operator":"equals","valueFrom":{"variable":"b","path":["c",0]}}"#, nil),
             (#"{"attribute":"a","operator":"equals","valueFrom":{"feature":"f","variable":"v"}}"#, nil),
             (#"{"attribute":"a","operator":"equals","valueFrom":{"feature":"f"}}"#, "valueFrom feature"),
-            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":"b","path":["c"]}}"#, "valueFrom attribute, path"),
+            (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":"b","path":["c"]}}"#, "valueFrom attribute,path"),
             (#"{"attribute":"a","operator":"equals","valueFrom":{"session":"b"}}"#, "valueFrom session"),
             (#"{"attribute":"a","operator":"equals","valueFrom":{"attribute":1}}"#, "valueFrom attribute"),
             (#"{"attribute":"a","operator":"equals","valueFrom":"b"}"#, "valueFrom "),
@@ -56,8 +56,8 @@ final class UnsupportedConditionsTests: XCTestCase {
         XCTAssertNil(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","valueFrom":{"input":"b"}}"#), readers: readers))
         XCTAssertNil(findUnsupportedCondition(try json(#"{"attribute":"a","operator":"equals","valueFrom":{"input":"b"}}"#), readers: readers))
         XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","path":["b"]}"#), readers: readers), "key path")
-        XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","valueFrom":{"input":"b","path":["c"]}}"#), readers: readers), "valueFrom input, path")
-        XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals"}"#), readers: nil), "comparison input, operator")
+        XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals","valueFrom":{"input":"b","path":["c"]}}"#), readers: readers), "valueFrom input,path")
+        XCTAssertEqual(findUnsupportedCondition(try json(#"{"input":"a","operator":"equals"}"#), readers: nil), "comparison input,operator")
     }
 
     func testADatafileKeepsWhatItDoesNotKnowWhenDecodedAndWritten() throws {

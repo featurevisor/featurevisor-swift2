@@ -19,7 +19,7 @@ final class FindUnsupportedConditionTests: XCTestCase {
         let age = try JSONDecoder().decode(AnyValue.self, from: Data(#"[{"input":"age","operator":"equals","value":1}]"#.utf8))
 
         XCTAssertEqual(api.findUnsupportedCondition(within), "operator within")
-        XCTAssertEqual(api.findUnsupportedCondition(age), "comparison input, operator, value")
+        XCTAssertEqual(api.findUnsupportedCondition(age), "comparison input,operator,value")
         XCTAssertNil(api.findUnsupportedCondition(age, readers: readers))
         XCTAssertEqual(api.findUnsupportedCondition(.string(#"{"and":["dutch",{"attribute":"plan","operator":"within","value":[]}]}"#)), "operator within")
         XCTAssertNil(api.findUnsupportedCondition(.string("dutch")))

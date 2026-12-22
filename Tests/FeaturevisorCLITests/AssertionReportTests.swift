@@ -72,3 +72,32 @@ final class AssertionReportTests: XCTestCase {
             (try? JSONSerialization.data(withJSONObject: right, options: [.sortedKeys, .fragmentsAllowed]))
     }
 }
+
+final class RefusedSpecTests: XCTestCase {
+    func testASpecLintRefusesFailsEveryCaseWithAnErrorPerRefusalAndRunsNothing() throws {
+        let command = TestCommand()
+        let test: [String: Any] = [
+            "segment": "paid",
+            "assertions": [["description": "The ${{ row.plan }} plan"], ["description": "Another"]],
+            "_test": [
+                "source": "tests/segments/paidMatrix.spec.yml",
+                "refusal": [
+                    ["path": ["assertions", 0, "description"], "message": "Unknown matrix value \"row.plan\""],
+                    ["path": [] as [Any], "message": "Nothing to check"],
+                ],
+            ],
+        ]
+        let refusal = try XCTUnwrap(command.refusalOf(test))
+        let result = command.refusedExecution(test, refusal: refusal)
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(result.failed, 2)
+        XCTAssertEqual(result.passed, 0)
+        for report in result.reports {
+            XCTAssertEqual(report.errors.compactMap { $0["message"] as? String }, [
+                "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
+                "tests/segments/paidMatrix.spec.yml: Nothing to check",
+            ])
+        }
+        XCTAssertNil(command.refusalOf(["segment": "paid", "_test": ["source": "x"]]))
+    }
+}
