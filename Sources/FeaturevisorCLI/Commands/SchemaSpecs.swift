@@ -39,7 +39,8 @@ extension TestCommand {
             let target = assertion["target"] as? String
             if let datafile = datafileCache[datafileCacheKeyForAssertion(assertion, datafileCache: datafileCache)] {
                 if datafile.section("schemas")?[schemaKey] == nil {
-                    fail("Target \"\(target ?? "undefined")\" does not deliver schema \"\(schemaKey)\". Tag the schema for it, or list it in its includeSchemas.", expected: schemaKey, actual: nil)
+                    fail(undeliveredMessage(schemaKey, environment: environment, target: target, datafile: datafile), expected: schemaKey, actual: nil)
+                    checkConstraints(assertion, found: [], fail: fail)
                 } else {
                     compare(schemaKey, assertion: assertion, datafile: datafile, fail: fail)
                 }
@@ -62,11 +63,19 @@ extension TestCommand {
         let f = createFeaturevisor(FeaturevisorOptions(
             datafile: datafile,
             context: CLIHelpers.parseContext(assertion["context"] as? [String: Any]),
-            logLevel: .fatal
+            logLevel: .fatal,
+            stickyFeatures: CLIHelpers.anyToSticky(assertion["stickyFeatures"]),
+            stickyVariables: CLIHelpers.anyToStickyVariables(assertion["stickyVariables"])
         ))
         let schemas = Schemas(f)
         let value = assertion["value"].map(CLIHelpers.anyToAnyValue) ?? .null
         let issues = schemas.validate(schemaKey, value).issues.map(describeIssue)
+        // What a form reads at each expected field, through `withInput`, compared once validated.
+        var found: [[String: AnyValue]] = []
+        if let expected = assertion["expectedConstraints"] as? [Any] {
+            let view = schemas.get(schemaKey).withInput(value)
+            found = expected.map { constraintsAt(view, ($0 as? [String: Any])?["path"]) }
+        }
         schemas.close()
         f.close()
 
@@ -97,6 +106,67 @@ extension TestCommand {
                 fail("The issues differ from expectedIssues:\n" + lines.joined(separator: "\n"), "schema",
                      expectedIssues, issues.map(foundationValue))
             }
+        }
+        checkConstraints(assertion, found: found, fail: fail)
+    }
+
+    /// Why an assertion's datafile lacks the schema it tests, for each way it can.
+    private func undeliveredMessage(_ schemaKey: String, environment: String?, target: String?, datafile: DatafileContent) -> String {
+        if let target, !target.isEmpty {
+            if datafile.schemaVersion == "2" {
+                return "Target \"\(target)\" builds datafiles with schema \"2\", which carry no schemas. Test schema \"\(schemaKey)\" without a target, or with one that builds schema \"4\"."
+            }
+            return "Target \"\(target)\" does not deliver schema \"\(schemaKey)\". Tag the schema for it, or list it in its includeSchemas."
+        }
+        // A datafile without a target carries every schema, so this one could not be read.
+        let where_ = "The datafile" + (environment.flatMap { $0.isEmpty ? nil : " for environment \"\($0)\"" } ?? "")
+        return "\(where_) lacks schema \"\(schemaKey)\", since its file could not be read. Run lint to see why."
+    }
+
+    /// A field's constraints as a form reads them from a view: the object holding it lists them by
+    /// key, so a row's field reads its row's, and the value itself has its own.
+    private func constraintsAt(_ view: SchemaHandle, _ path: Any?) -> [String: AnyValue] {
+        guard let path = (path as? [Any])?.map(CLIHelpers.anyToAnyValue) else { return [:] }
+        func plain(_ constraints: FieldConstraints) -> [String: AnyValue] {
+            var map: [String: AnyValue] = [:]
+            if constraints.required { map["required"] = .bool(true) }
+            if let value = constraints.minLength { map["minLength"] = .int(value) }
+            if let value = constraints.maxLength { map["maxLength"] = .int(value) }
+            if let value = constraints.min { map["min"] = .double(value) }
+            if let value = constraints.max { map["max"] = .double(value) }
+            if let value = constraints.step { map["step"] = .double(value) }
+            if constraints.multiple { map["multiple"] = .bool(true) }
+            return map
+        }
+        guard let last = path.last else { return plain(view.constraints) }
+        // A row has no constraints of its own, only its fields do.
+        guard case .string(let name) = last else { return [:] }
+        let parent = path.count > 1 ? view.field(path.dropLast().map { $0.asString() ?? String($0.asInt() ?? 0) }.joined(separator: ".")) : view
+        return parent.fieldConstraints[name].map(plain) ?? [:]
+    }
+
+    /// The constraints a spec can expect, in the order the contract lists them, which a spec's own order is not kept in.
+    private static let constraintMembers = ["required", "minLength", "maxLength", "min", "max", "step", "multiple"]
+
+    /// Compares the constraints an assertion expects with what a form reads, with `undefined` for one the field does not have.
+    private func checkConstraints(_ assertion: [String: Any], found: [[String: AnyValue]], fail: (String, String, Any?, Any?) -> Void) {
+        guard let expected = assertion["expectedConstraints"] as? [Any], !expected.isEmpty else { return }
+        var lines: [String] = []
+        for (index, item) in expected.enumerated() {
+            let entry = (item as? [String: Any]) ?? [:]
+            let actual = index < found.count ? found[index] : [:]
+            let members = Self.constraintMembers.filter { entry[$0] != nil } + entry.keys.filter { $0 != "path" && !Self.constraintMembers.contains($0) }.sorted()
+            for member in members {
+                let want = CLIHelpers.anyToAnyValue(entry[member] as Any)
+                var got = actual[member]
+                if member == "required", got == nil { got = .bool(false) }
+                if let got, jsonEqual(got, want) { continue }
+                let path = compactJSON(CLIHelpers.anyToAnyValue(entry["path"] as Any))
+                lines.append("       \(path) \(member): expected \(compactJSON(want)), found \(got.map(compactJSON) ?? "undefined")")
+            }
+        }
+        if !lines.isEmpty {
+            fail("The constraints differ from expectedConstraints:\n" + lines.joined(separator: "\n"), "schema", expected, found.map { foundationValue(.object($0)) })
         }
     }
 
