@@ -35,6 +35,16 @@ enum Paths {
 
     /// A number after a dot or in brackets is an index, so `items.0` and `items[0]` are the same.
     static func parse(_ path: String) -> [Step] {
+        // Without a bracket, a path is its dotted parts.
+        if !path.utf8.contains(0x5B) {
+            var steps: [Step] = []
+            for part in path.split(separator: ".", omittingEmptySubsequences: true) {
+                if part == "*" { steps.append(.values) }
+                else if let index = index(part) { steps.append(.index(index)) }
+                else { steps.append(.key(String(part))) }
+            }
+            return steps
+        }
         var steps: [Step] = []
         var key = ""
         // A step's text is `*`, an index or a key, read before a bracket's quotes go, so `["0"]` is the key `0`.
@@ -82,7 +92,15 @@ enum Paths {
 
     /// A concrete path as a field name with dots, such as `items.0.name`.
     static func format(_ path: [PathKey]) -> String {
-        path.map(\.description).joined(separator: ".")
+        var text = ""
+        for (position, step) in path.enumerated() {
+            if position > 0 { text.append(".") }
+            switch step {
+            case .key(let key): text.append(key)
+            case .index(let index): text.append(String(index))
+            }
+        }
+        return text
     }
 
     /// The message path of a field: keys, `[]` for items and `*` for an open object's values.

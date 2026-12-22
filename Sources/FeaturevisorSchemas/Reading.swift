@@ -121,6 +121,12 @@ final class Reading {
     /// end, so past the same limit a value is left as it is.
     private func read(_ node: AnyValue?, _ value: AnyValue, spot: Int, depth: Int, hops: Int) -> AnyValue? {
         if value == .null || hops > Engine.maxReferenceDepth { return nil }
+        // Text, a number or a boolean under a node with no reference, `oneOf` or mutations reads as given, or trimmed.
+        if !Reading.isContainer(value), let rules = JSON.object(node), rules["schema"] == nil, rules["oneOf"] == nil, rules["mutations"] == nil {
+            guard case .string(let text) = value, rules["trim"] == .bool(true) else { return nil }
+            let trimmed = JSON.trimmed(text)
+            return trimmed == text ? nil : .string(trimmed)
+        }
         // It was read before it was judged, so the mutations that match it now are those that did.
         if settling { return under(adjust(node, value), value, spot, depth, hops) }
         let rounds = JSON.array(JSON.object(node)?["mutations"])?.count ?? 0
@@ -152,7 +158,7 @@ final class Reading {
         // Validating fails closed at the same depth, so nothing past it needs reading.
         guard let target = Engine.referenceOf(reference, resolve), depth < Engine.maxReferenceDepth else { return nil }
         guard Reading.isContainer(value) else { return read(.object(target), value, spot: spot, depth: depth + 1, hops: hops + 1) }
-        let key = Known(spot: spot, reference: JSON.fingerprint(.object(reference)))
+        let key = Known(spot: spot, reference: JSON.fingerprint(reference))
         if let hit = known[key] { return hit }
         let found = read(.object(target), value, spot: spot, depth: depth + 1, hops: hops + 1)
         known[key] = .some(found)
@@ -193,7 +199,7 @@ final class Reading {
         }
         if JSON.array(object["oneOf"]) != nil {
             if let branch = Engine.soleBranch(object, value, resolve) { return read(branch, value, spot: spot, depth: depth, hops: hops + 1) }
-            guard settling, let took = taken[Known(spot: spot, reference: JSON.fingerprint(rules!))] else { return nil }
+            guard settling, let took = taken[Known(spot: spot, reference: JSON.fingerprint(object))] else { return nil }
             let again = took.read ?? value
             return read(took.branch, again, spot: spot, depth: depth, hops: hops + 1) ?? took.read
         }
@@ -244,7 +250,7 @@ final class Reading {
     /// Notes the branch that took a value under a `oneOf` its kind could not choose from, and the value
     /// as that branch read it, where the value sits at `path`.
     func took(_ node: Node, _ value: AnyValue, at path: [PathKey], branch: AnyValue, read: AnyValue?) {
-        taken[Known(spot: spot(of: path), reference: JSON.fingerprint(.object(node)))] = (branch, read)
+        taken[Known(spot: spot(of: path), reference: JSON.fingerprint(node))] = (branch, read)
         differs = differs || read != nil
     }
 

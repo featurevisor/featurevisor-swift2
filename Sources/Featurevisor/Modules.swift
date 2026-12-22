@@ -107,11 +107,13 @@ public struct PackageEvaluationScope {
 /// `PackageEvaluationScope` has, whose `matchConditions` throws once a condition fails the
 /// evaluation. It is not `Sendable`: call it only from the body it is passed to.
 public struct PackageAnswerScope {
-    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
-    public let context: Context
+    private let known: Context
     private let state: PackageAnswerState?
     private let match: ((AnyValue, [String: ConditionReader]) throws -> Bool)?
     private let reader: ((AnyValue) throws -> AnyValue?)?
+
+    /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
+    public var context: Context { state?.context ?? known }
 
     /// A scope for testing a package's body, whose conditions `matchConditions` answers.
     public init(
@@ -119,14 +121,14 @@ public struct PackageAnswerScope {
         matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool,
         read: @escaping (AnyValue) throws -> AnyValue? = { _ in nil }
     ) {
-        self.context = context
+        self.known = context
         self.state = nil
         self.match = matchConditions
         self.reader = read
     }
 
     init(context: Context, state: PackageAnswerState) {
-        self.context = context
+        self.known = context
         self.state = state
         self.match = nil
         self.reader = nil
@@ -152,17 +154,62 @@ public struct PackageAnswerScope {
 }
 
 /// A package evaluation's conditions and the first failure, which every later condition throws.
+///
+/// Its options are made when something needs them: the first condition or read, or a module that
+/// runs after the body. An evaluation whose rules read nothing, and which no module takes part in,
+/// never makes them, nor the session and the context copy that come with them.
 final class PackageAnswerState {
-    let options: EvaluateOptions
+    private var made: EvaluateOptions?
+    private let make: (() -> EvaluateOptions)?
+    private let quickContext: (() -> Context)?
     private(set) var failure: Error?
+    /// Whether this evaluation began the session's root, which it ends.
+    private var ownsRoot = false
 
-    init(options: EvaluateOptions) { self.options = options }
+    /// Options made already, whose root `ownsRoot` says this evaluation began.
+    init(options: EvaluateOptions, ownsRoot: Bool) {
+        made = options
+        self.ownsRoot = ownsRoot
+        make = nil
+        quickContext = nil
+    }
+
+    /// `make` makes the options and starts the evaluation's root, `context` answers the context they would hold.
+    init(make: @escaping () -> EvaluateOptions, context: @escaping () -> Context) {
+        self.make = make
+        self.quickContext = context
+    }
+
+    /// Whether the options have been made.
+    var isMade: Bool { made != nil }
+
+    var options: EvaluateOptions {
+        makeOptions()
+        return made!
+    }
+
+    private func makeOptions() {
+        guard made == nil else { return }
+        let options = make!()
+        made = options
+        ownsRoot = options.dependencies.session.beginRoot(options.dependencyOf!)
+    }
+
+    /// Ends the root the evaluation began, once it has answered.
+    func end() {
+        guard ownsRoot, let made else { return }
+        made.dependencies.session.endRoot()
+        made.dependencies.stickySource?.clear()
+    }
+
+    var context: Context { made?.dependencies.context ?? quickContext!() }
 
     func match(_ conditions: AnyValue, readers: [String: ConditionReader]) throws -> Bool {
         if let failure { throw failure }
         do {
-            let matched = try packageConditionsAreMatched(conditions, options: options, readers: readers)
-            try options.dependencies.session.throwIfFatal()
+            makeOptions()
+            let matched = try packageConditionsAreMatched(conditions, options: made!, readers: readers)
+            try made!.dependencies.session.throwIfFatal()
             return matched
         } catch {
             failure = error
@@ -173,8 +220,9 @@ final class PackageAnswerState {
     func read(_ source: AnyValue) throws -> AnyValue? {
         if let failure { throw failure }
         do {
-            let value = try packageRead(source, options: options)
-            try options.dependencies.session.throwIfFatal()
+            makeOptions()
+            let value = try packageRead(source, options: made!)
+            try made!.dependencies.session.throwIfFatal()
             return value
         } catch {
             failure = error

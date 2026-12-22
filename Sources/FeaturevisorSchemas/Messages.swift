@@ -248,7 +248,7 @@ enum Messages {
         // An option source's `enum` names no list, so a wording that fills one in is passed over.
         let listless = code == .enum && params["options"] == nil && params["titles"] == nil
 
-        if let form = sources.form[lookup.mpath.joined(separator: separator)]?[code], fits(form, listless: listless),
+        if !sources.form.isEmpty, let form = sources.form[lookup.mpath.joined(separator: separator)]?[code], fits(form, listless: listless),
            let said = apply(form, params, sources.info) {
             return said
         }

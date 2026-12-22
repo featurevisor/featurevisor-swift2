@@ -24,6 +24,7 @@
 - `parse(_:as:)` on a handle and on `Schemas` validates, then decodes the value the rules read into any `Decodable`.
 - `fromFormData(_:)` also takes the raw `application/x-www-form-urlencoded` body as a `String`.
 - A key the datafile lacks leaves nothing behind in a store's per key facts.
+- Validation is faster. The SDK's package evaluation makes its context copy, session and options only when a condition, a read, a module or an observer needs them, a node with a known `type` checks its kind once, a walk moves one position from field to field and keeps one below each position, an object requires only what is fixed per node and checks presence with one lookup per field, an `enum` of plain values is a set lookup, text length counts code points only when its byte length cannot settle the bounds, a mutated node's rules, which mutations matched, and the number a form field spells are worked out once, and a view copies only the nodes something changes.
 
 ## 4.3.0
 

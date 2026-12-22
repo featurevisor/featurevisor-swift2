@@ -5,6 +5,13 @@ import Foundation
 struct Adjust {
     /// Answers a mutation's conditions, or nil for nodes that stay as they are, mutations and all.
     let match: Matcher?
+    /// What the validation already asked, when there is one.
+    var memo: MatchMemo?
+
+    init(match: Matcher?, memo: MatchMemo? = nil) {
+        self.match = match
+        self.memo = memo
+    }
 
     /// Leaves every node as it is, for what describes a schema without an input.
     static var unchanged: Adjust { Adjust(match: nil) }
@@ -15,7 +22,7 @@ struct Adjust {
     /// Which of a node's mutations match the value at it, as an id such as `0,2,`, or nil for a node without any.
     func matched(_ node: AnyValue?, _ value: AnyValue?) -> String? {
         guard let match, let map = JSON.object(node), Engine.hasMutations(map) else { return nil }
-        return Engine.matchingMutations(map, value ?? .null, match)
+        return Engine.matchingMutations(map, value ?? .null, match, memo)
     }
 
     /// The node with the mutations an id names applied. One that cannot be applied stays as it is, since a
@@ -45,19 +52,48 @@ enum Views {
         for branch in JSON.array(node["oneOf"]) ?? [] { visit(branch, nil, nil) }
     }
 
-    /// A copy of a node with each child mapped.
-    private static func mapChildren(_ node: Node, _ map: (AnyValue, String?, String?) -> AnyValue) -> Node {
-        var copy = node
+    /// A copy of a node with each child mapped, or nil when every child maps to itself, so a node nothing
+    /// changes is the node and not a copy of it.
+    private static func mapChildren(_ node: Node, _ map: (AnyValue, String?, String?) -> AnyValue) -> Node? {
+        var copy: Node?
         if let properties = JSON.object(node["properties"]) {
-            var mapped: Node = [:]
-            for (key, property) in properties { mapped[key] = map(property, key, nil) }
-            copy["properties"] = .object(mapped)
+            var mapped: Node?
+            for (key, property) in properties {
+                let result = map(property, key, nil)
+                if mapped == nil, !JSON.sameStorage(result, property) { mapped = properties }
+                if mapped != nil { mapped![key] = result }
+            }
+            if let mapped {
+                if copy == nil { copy = node }
+                copy!["properties"] = .object(mapped)
+            }
         }
-        if let items = node["items"], JSON.object(items) != nil { copy["items"] = map(items, nil, "[]") }
+        if let items = node["items"], JSON.object(items) != nil {
+            let result = map(items, nil, "[]")
+            if !JSON.sameStorage(result, items) {
+                if copy == nil { copy = node }
+                copy!["items"] = result
+            }
+        }
         if let additional = node["additionalProperties"], JSON.object(additional) != nil {
-            copy["additionalProperties"] = map(additional, nil, "*")
+            let result = map(additional, nil, "*")
+            if !JSON.sameStorage(result, additional) {
+                if copy == nil { copy = node }
+                copy!["additionalProperties"] = result
+            }
         }
-        if let branches = JSON.array(node["oneOf"]) { copy["oneOf"] = .array(branches.map { map($0, nil, nil) }) }
+        if let branches = JSON.array(node["oneOf"]) {
+            var mapped: [AnyValue]?
+            for (index, branch) in branches.enumerated() {
+                let result = map(branch, nil, nil)
+                if mapped == nil, !JSON.sameStorage(result, branch) { mapped = branches }
+                if mapped != nil { mapped![index] = result }
+            }
+            if let mapped {
+                if copy == nil { copy = node }
+                copy!["oneOf"] = .array(mapped)
+            }
+        }
         return copy
     }
 
@@ -129,7 +165,7 @@ enum Views {
             if JSON.object(current["dependentRequired"]) != nil {
                 current["required"] = .array(Engine.requiredKeys(current, value).map { .string($0.key) })
             }
-            return .object(mapChildren(current) { child, name, many in
+            let mapped = mapChildren(current) { child, name, many in
                 resolveTree(
                     child,
                     many != nil ? nil : name.map { JSON.object(value)?[$0] } ?? value,
@@ -138,7 +174,8 @@ enum Views {
                     around: name != nil || many == "*" ? value : around,
                     open: open || many != nil, seen: seen, hops: 0
                 ) ?? child
-            })
+            }
+            return .object(mapped ?? current)
         }
         guard !seen.contains(key), let target = Engine.referenceOf(current, resolve) else { return .object(current) }
         var inner = JSON.object(resolveTree(.object(target), value, adjust, resolve, read: read, around: around, open: open, seen: seen + [key], hops: hops + 1)) ?? [:]

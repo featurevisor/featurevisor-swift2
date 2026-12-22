@@ -33,9 +33,13 @@ final class Run {
     let halt: Halt?
     /// How the value is read, for a schema that does not read every value as given.
     var reading: Reading?
+    /// Which mutations matched which value at which node, shared by reading the value and judging it.
+    let matches: MatchMemo
 
     init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?,
-         match: @escaping Matcher, read: Reader? = nil, trial: Bool = false, halt: Halt? = nil, reading: Reading? = nil) {
+         match: @escaping Matcher, read: Reader? = nil, trial: Bool = false, halt: Halt? = nil, reading: Reading? = nil,
+         matches: MatchMemo = MatchMemo()) {
+        self.matches = matches
         self.schema = schema
         self.sources = sources
         self.translate = translate
@@ -50,7 +54,7 @@ final class Run {
     var halted: Bool { halt?.conditionFailed == true }
 
     func trialRun() -> Run {
-        let run = Run(schema: schema, sources: sources, translate: translate, match: match, read: read, trial: true, halt: halt, reading: reading)
+        let run = Run(schema: schema, sources: sources, translate: translate, match: match, read: read, trial: true, halt: halt, reading: reading, matches: matches)
         run.depth = depth
         run.following = following
         run.onLargeStack = onLargeStack
@@ -58,7 +62,32 @@ final class Run {
     }
 
     func untranslated() -> Run {
-        Run(schema: schema, sources: sources, translate: nil, match: match, read: read, halt: halt, reading: reading)
+        Run(schema: schema, sources: sources, translate: nil, match: match, read: read, halt: halt, reading: reading, matches: matches)
+    }
+}
+
+/// What one validation asked the SDK about mutations: for a node and a value, which matched. Reading a
+/// value and judging it ask about the same node and value, so the second asks nothing. A few entries are
+/// kept, and the oldest dropped. Nodes and values have no identity, so one is the same when it is the
+/// same storage, which is also the same content.
+final class MatchMemo {
+    private struct Entry {
+        let node: Node
+        let value: AnyValue
+        let id: String
+    }
+
+    private var entries: [Entry] = []
+    private static let capacity = 32
+
+    func lookup(_ node: Node, _ value: AnyValue) -> String? {
+        for entry in entries where JSON.sameStorage(entry.node, node) && JSON.sameStorage(entry.value, value) { return entry.id }
+        return nil
+    }
+
+    func keep(_ node: Node, _ value: AnyValue, _ id: String) {
+        if entries.count >= Self.capacity { entries.removeFirst() }
+        entries.append(Entry(node: node, value: value, id: id))
     }
 }
 
@@ -69,22 +98,25 @@ typealias Matcher = (_ conditions: AnyValue, _ input: @escaping ConditionReader)
 /// value that passes reports nothing, so a position keeps its parent and its own step, and builds the
 /// paths only when an issue asks for them. One belongs to one validation, a thread at a time.
 final class Position {
-    private let parent: Position?
-    private let step: PathKey?
+    /// Not kept: a position is used while the one above it is, and the one above keeps its own spare below.
+    private unowned(unsafe) let parent: Position?
+    /// The position a walk below this one moves from field to field, kept so the next walk through here makes none.
+    private var spare: Position?
+    private var step: PathKey?
     /// The step in the message path, or nil for one that adds none.
-    private let messageStep: String?
+    private var messageStep: String?
     private var builtPath: [PathKey]?
     private var builtMessagePath: [String]?
     /// How many steps the path and the message path have.
     let depth: Int
-    let messageDepth: Int
+    private(set) var messageDepth: Int
     var scopes: [Messages.Scope]
     /// The field's `title` annotation, which every issue about the field carries in its params.
     var title: String?
     /// An issue entry's `message`, the field's own, which the schema's scopes can replace.
     var own: String?
     /// The object the field sits in, whose fields a lookup's key can read.
-    let around: AnyValue?
+    private(set) var around: AnyValue?
 
     init(path: [PathKey], lookup: Messages.Lookup, around: AnyValue? = nil) {
         parent = nil
@@ -111,19 +143,32 @@ final class Position {
         self.around = around
     }
 
-    /// The same place with other messages around it.
-    init(_ other: Position, scopes: [Messages.Scope], title: String?) {
-        parent = other.parent
-        step = other.step
-        messageStep = other.messageStep
-        builtPath = other.builtPath
-        builtMessagePath = other.builtMessagePath
-        depth = other.depth
-        messageDepth = other.messageDepth
-        self.scopes = scopes
-        self.title = title
-        own = other.own
-        around = other.around
+    /// The position of a walk below this one, at its first field or item. The walk moves it from one to the next.
+    func child(_ step: PathKey, mpath: String?, around: AnyValue?) -> Position {
+        guard let spare else {
+            let made = Position(under: self, step, mpath: mpath, around: around)
+            spare = made
+            return made
+        }
+        // This position may have other messages around it than at the last walk.
+        spare.scopes = scopes
+        spare.title = nil
+        spare.own = nil
+        spare.move(step, mpath: mpath, around: around)
+        return spare
+    }
+
+    /// Moves a position made under a parent to the next field or item under it, as a walk does, so a
+    /// walk makes one position for all its fields. Nothing keeps a position after the walk below it
+    /// returns: an issue takes its path and words as it is reported.
+    func move(_ step: PathKey, mpath: String?, around: AnyValue?) {
+        self.step = step
+        messageStep = mpath
+        builtPath = nil
+        builtMessagePath = nil
+        messageDepth = parent!.messageDepth + (mpath == nil ? 0 : 1)
+        // The messages and title are as the position was made, since a node that sets them puts them back.
+        self.around = around
     }
 
     var path: [PathKey] {
@@ -513,23 +558,31 @@ enum Engine {
         return { rules in rules.map(take) ?? own }
     }
 
-    private static func compileString(_ node: Node, _ resolve: Resolver) -> Typed {
-        let lengths = ofRules(node) { (numberIn($0, "minLength"), numberIn($0, "maxLength")) }
+    /// Rules after the kind has been checked: a string's, or nil for a node with none.
+    typealias StringRules = (_ text: String, _ run: Run, _ at: Position) -> Void
+
+    private static func compileString(_ node: Node, _ resolve: Resolver) -> (Node?) -> StringRules? {
         let format = JSON.string(node["format"])
         let source = JSON.string(node["pattern"])
         let pattern = source.flatMap(Patterns.compile)
-        return { rules in
-            let (minLength, maxLength) = lengths(rules)
-            return { value, run, at in
-                guard case .string(let text) = value else { return }
+        let make = { (rules: Node) -> StringRules? in
+            let minLength = numberIn(rules, "minLength"), maxLength = numberIn(rules, "maxLength")
+            if format == nil, source == nil, minLength == nil, maxLength == nil { return nil }
+            let least = minLength.flatMap { JSON.number($0) }, most = maxLength.flatMap { JSON.number($0) }
+            return { text, run, at in
                 if let format, !Formats.matches(format, text) { report(run, at, .format, ["format": .string(format)]) }
-                if minLength != nil || maxLength != nil {
-                    let length = JSON.codePointLength(text)
-                    if let minLength, Double(length) < JSON.number(minLength)! {
-                        report(run, at, .minLength, ["minLength": minLength, "length": .int(length)])
-                    }
-                    if let maxLength, Double(length) > JSON.number(maxLength)! {
-                        report(run, at, .maxLength, ["maxLength": maxLength, "length": .int(length)])
+                if least != nil || most != nil {
+                    // The count in code points lies between a quarter of the bytes and all of them, so it is taken only when that does not settle the bounds.
+                    let bytes = text.utf8.count
+                    let settled = (least.map { $0 <= Double((bytes + 3) / 4) } ?? true) && (most.map { $0 >= Double(bytes) } ?? true)
+                    if !settled {
+                        let length = JSON.codePointLength(text)
+                        if let minLength, let least, Double(length) < least {
+                            report(run, at, .minLength, ["minLength": minLength, "length": .int(length)])
+                        }
+                        if let maxLength, let most, Double(length) > most {
+                            report(run, at, .maxLength, ["maxLength": maxLength, "length": .int(length)])
+                        }
                     }
                 }
                 if let source {
@@ -543,6 +596,8 @@ enum Engine {
                 }
             }
         }
+        let own = make(node)
+        return { rules in rules.map(make) ?? own }
     }
 
     /// The keywords a number's rules hold, each only when it is a number.
@@ -562,21 +617,28 @@ enum Engine {
         }
     }
 
-    private static func compileNumber(_ node: Node) -> Typed {
-        let numbers = ofRules(node) { Numbers($0) }
-        return { rules in
-            let found = numbers(rules)
-            return { value, run, at in
-                guard let number = JSON.number(value) else { return }
-                if let minimum = found.minimum, number < JSON.number(minimum)! { report(run, at, .minimum, ["minimum": minimum, "value": value]) }
-                if let maximum = found.maximum, number > JSON.number(maximum)! { report(run, at, .maximum, ["maximum": maximum, "value": value]) }
-                if let bound = found.exclusiveMinimum, number <= JSON.number(bound)! { report(run, at, .exclusiveMinimum, ["exclusiveMinimum": bound, "value": value]) }
-                if let bound = found.exclusiveMaximum, number >= JSON.number(bound)! { report(run, at, .exclusiveMaximum, ["exclusiveMaximum": bound, "value": value]) }
-                if let multiple = found.multipleOf, number.truncatingRemainder(dividingBy: JSON.number(multiple)!) != 0 {
-                    report(run, at, .multipleOf, ["multipleOf": multiple, "value": value])
+    /// A number's rules after the kind has been checked, or nil for a node with none.
+    typealias NumberRules = (_ number: Double, _ value: AnyValue, _ run: Run, _ at: Position) -> Void
+
+    private static func compileNumber(_ node: Node) -> (Node?) -> NumberRules? {
+        let make = { (rules: Node) -> NumberRules? in
+            let found = Numbers(rules)
+            if found.minimum == nil, found.maximum == nil, found.exclusiveMinimum == nil, found.exclusiveMaximum == nil, found.multipleOf == nil { return nil }
+            let minimum = found.minimum.flatMap { JSON.number($0) }, maximum = found.maximum.flatMap { JSON.number($0) }
+            let above = found.exclusiveMinimum.flatMap { JSON.number($0) }, below = found.exclusiveMaximum.flatMap { JSON.number($0) }
+            let step = found.multipleOf.flatMap { JSON.number($0) }
+            return { number, value, run, at in
+                if let minimum, number < minimum { report(run, at, .minimum, ["minimum": found.minimum!, "value": value]) }
+                if let maximum, number > maximum { report(run, at, .maximum, ["maximum": found.maximum!, "value": value]) }
+                if let above, number <= above { report(run, at, .exclusiveMinimum, ["exclusiveMinimum": found.exclusiveMinimum!, "value": value]) }
+                if let below, number >= below { report(run, at, .exclusiveMaximum, ["exclusiveMaximum": found.exclusiveMaximum!, "value": value]) }
+                if let step, number.truncatingRemainder(dividingBy: step) != 0 {
+                    report(run, at, .multipleOf, ["multipleOf": found.multipleOf!, "value": value])
                 }
             }
         }
+        let own = make(node)
+        return { rules in rules.map(make) ?? own }
     }
 
     /// The index of the first item that repeats an earlier one, or nil, in one pass whatever the length.
@@ -586,31 +648,39 @@ enum Engine {
         return nil
     }
 
-    private static func compileArray(_ node: Node, _ resolve: Resolver) -> Typed {
-        let counts = ofRules(node) { (numberIn($0, "minItems"), numberIn($0, "maxItems")) }
+    /// A list's rules after the kind has been checked.
+    typealias ArrayRules = (_ list: [AnyValue], _ run: Run, _ at: Position) -> Void
+
+    private static func compileArray(_ node: Node, _ resolve: Resolver) -> (Node?) -> ArrayRules {
         let items = node["items"].map { compileNode($0, resolve) }
         let unique = node["uniqueItems"] == .bool(true)
-        return { rules in
-            let (minItems, maxItems) = counts(rules)
-            return { value, run, at in
-                guard case .array(let list) = value else { return }
-                if let minItems, Double(list.count) < JSON.number(minItems)! {
+        let make = { (rules: Node) -> ArrayRules in
+            let minItems = numberIn(rules, "minItems"), maxItems = numberIn(rules, "maxItems")
+            let least = minItems.flatMap { JSON.number($0) }, most = maxItems.flatMap { JSON.number($0) }
+            return { list, run, at in
+                if let minItems, let least, Double(list.count) < least {
                     report(run, at, .minItems, ["minItems": minItems, "count": .int(list.count)])
                 }
-                if let maxItems, Double(list.count) > JSON.number(maxItems)! {
+                if let maxItems, let most, Double(list.count) > most {
                     report(run, at, .maxItems, ["maxItems": maxItems, "count": .int(list.count)])
                 }
                 if unique, let repeated = repeatedAt(list) { report(run, at, .uniqueItems, ["index": .int(repeated)]) }
+                // One position for every item, moved from one to the next.
+                var position: Position?
                 for (index, item) in list.enumerated() {
-                    let position = Position(under: at, .index(index), mpath: "[]", around: at.around)
-                    if let items { items(item, run, position) }
+                    if let moving = position { moving.move(.index(index), mpath: "[]", around: at.around) }
+                    else { position = at.child(.index(index), mpath: "[]", around: at.around) }
+                    let here = position!
+                    if let items { items(item, run, here) }
                     else if case .string = item {} else {
                         // An array without `items` holds strings only.
-                        report(run, position, .type, ["type": .string("string"), "received": .string(JSON.kind(item))])
+                        report(run, here, .type, ["type": .string("string"), "received": .string(JSON.kind(item))])
                     }
                 }
             }
         }
+        let own = make(node)
+        return { rules in rules.map(make) ?? own }
     }
 
     /// The keys an object requires for a value, in order, each with the key that asks for it, or nil
@@ -648,11 +718,16 @@ enum Engine {
 
     private static func compileObject(_ node: Node, _ resolve: Resolver) -> Validator {
         let properties = JSON.object(node["properties"])
-        // Keyed by scalars, so a key written another way is no field, with no second look at the key found.
-        var compiled: [JSON.Scalars: Validator] = [:]
-        for (key, property) in properties ?? [:] { compiled[JSON.Scalars(key)] = compileNode(property, resolve) }
-        // Without `dependentRequired`, what an object requires is the same for every value.
-        let required = JSON.object(node["dependentRequired"]) == nil ? requiredKeys(node, nil) : nil
+        // The fields in scalar order, which is the order they are walked in: a key written another way is no field.
+        let fields: [(key: String, ascii: Bool, size: Int, validate: Validator)] = JSON.sorted((properties ?? [:]).keys).map {
+            ($0, $0.utf8.allSatisfy { $0 < 0x80 }, $0.utf8.count, compileNode(properties![$0]!, resolve))
+        }
+        var known = Set<JSON.Scalars>()
+        for field in fields { known.insert(JSON.Scalars(field.key)) }
+        // Without `dependentRequired`, what an object requires is the same for every value, less the fields that do not apply.
+        let required = JSON.object(node["dependentRequired"]) == nil
+            ? requiredKeys(node, nil).filter { JSON.object(properties?[$0.key])?["excluded"] != .bool(true) }
+            : nil
         let additional = node["additionalProperties"]
         let compiledAdditional = additional.flatMap { JSON.object($0) != nil ? compileNode($0, resolve) : nil }
         // Anything but `true` or a schema, `false` included, takes no key beyond `properties`.
@@ -662,22 +737,37 @@ enum Engine {
         return { value, run, at in
             guard case .object(let object) = value else { return }
             // Each key the object requires must be there, whatever `properties` holds.
-            for (key, dependentOn) in required ?? requiredKeys(node, value) where JSON.entry(object, key) == nil {
-                let field = properties?[key]
-                // What does not apply is never asked for.
-                if JSON.object(field)?["excluded"] == .bool(true) { continue }
-                report(run, missingKey(key, in: at, field, resolve),
-                       .required, missingParams(key, dependentOn))
+            if let required {
+                for (key, dependentOn) in required where JSON.entry(object, key) == nil {
+                    report(run, missingKey(key, in: at, properties?[key], resolve), .required, missingParams(key, dependentOn))
+                }
+            } else {
+                for (key, dependentOn) in requiredKeys(node, value) where JSON.entry(object, key) == nil {
+                    // What does not apply is never asked for.
+                    if JSON.object(properties?[key])?["excluded"] == .bool(true) { continue }
+                    report(run, missingKey(key, in: at, properties?[key], resolve), .required, missingParams(key, dependentOn))
+                }
             }
-            // Keys in a stable order, since Swift's dictionaries have none.
-            for key in JSON.sorted(object.keys) {
+            // The fields in a stable order, since Swift's dictionaries have none, with one position moved from one to the next.
+            var position: Position?
+            var matched = 0
+            for field in fields {
+                // An ASCII name is the same as another text only when their bytes are, which their count settles.
+                guard let found = object.index(forKey: field.key) else { continue }
+                let (stored, child) = object[found]
+                guard field.ascii ? stored.utf8.count == field.size : stored.utf8.elementsEqual(field.key.utf8) else { continue }
+                matched += 1
+                if let moving = position { moving.move(.key(field.key), mpath: field.key, around: needsAround ? value : nil) }
+                else { position = at.child(.key(field.key), mpath: field.key, around: needsAround ? value : nil) }
+                field.validate(child, run, position!)
+            }
+            // Nothing else to judge when every key is a field's, or extra keys are allowed as they are.
+            if matched == object.count || additional == .bool(true) { return }
+            for key in JSON.sorted(object.keys) where !known.contains(JSON.Scalars(key)) {
                 let child = object[key]!
-                if let property = compiled[JSON.Scalars(key)] {
-                    property(child, run, Position(under: at, .key(key), mpath: key, around: needsAround ? value : nil))
-                } else if additional == .bool(true) {
-                    continue
-                } else if let compiledAdditional {
-                    compiledAdditional(child, run, Position(under: at, .key(key), mpath: "*", around: needsAround ? value : nil))
+                if let compiledAdditional {
+                    let extra = Position(under: at, .key(key), mpath: "*", around: needsAround ? value : nil)
+                    compiledAdditional(child, run, extra)
                 } else if properties != nil || closed {
                     // An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                     report(run, Position(under: at, .key(key), mpath: nil),
@@ -688,18 +778,6 @@ enum Engine {
                            .type, ["type": .string("primitive"), "received": .string(JSON.kind(child))])
                 }
             }
-        }
-    }
-
-    private static func typeMatches(_ type: String, _ value: AnyValue) -> Bool {
-        switch type {
-        case "string": if case .string = value { return true } else { return false }
-        case "integer": return JSON.isInteger(value)
-        case "number": return JSON.isFiniteNumber(value)
-        case "boolean": if case .bool = value { return true } else { return false }
-        case "array": if case .array = value { return true } else { return false }
-        case "object": if case .object = value { return true } else { return false }
-        default: return true
         }
     }
 
@@ -750,7 +828,12 @@ enum Engine {
             }
         }
 
-        let listed = { (options: [AnyValue], value: AnyValue, run: Run, at: Position) in
+        let listed = { (options: [AnyValue], found: Set<Plain>?, value: AnyValue, run: Run, at: Position) in
+            // A value of plain kinds is looked up in a set, and only one not found is compared deeply, to word the issue.
+            if let found, let plain = Plain(value), found.contains(plain) {
+                typed?(value, run, at)
+                return
+            }
             if options.contains(where: { JSON.same(value, $0) }) {
                 typed?(value, run, at)
                 return
@@ -781,15 +864,45 @@ enum Engine {
                     return
                 }
                 for skipped in found.skipped { resolve.fail(.skipped(schema: run.schema, keyword: skipped.keyword, read: skipped.read)) }
-                if let options = JSON.array(found.rules["enum"]) { listed(options, value, run, at) }
+                if let options = JSON.array(found.rules["enum"]) { listed(options, nil, value, run, at) }
                 else { ofType(found.rules)(value, run, at) }
             }
         }
 
         if let options = JSON.array(node["enum"]) {
-            return { value, run, at in listed(options, value, run, at) }
+            let set = Plain.set(options)
+            return { value, run, at in listed(options, set, value, run, at) }
         }
         return own
+    }
+
+    /// A value of a plain kind as a set holds it: text by its scalars, a number by its double, a boolean or null.
+    enum Plain: Hashable {
+        case text(JSON.Scalars)
+        case number(Double)
+        case bool(Bool)
+        case null
+
+        init?(_ value: AnyValue) {
+            switch value {
+            case .string(let text): self = .text(JSON.Scalars(text))
+            case .int(let int): self = .number(Double(int))
+            case .double(let double): self = .number(double)
+            case .bool(let bool): self = .bool(bool)
+            case .null: self = .null
+            default: return nil
+            }
+        }
+
+        /// The set of a list of choices, or nil when one of them is a list or an object.
+        static func set(_ options: [AnyValue]) -> Set<Plain>? {
+            var set = Set<Plain>()
+            for option in options {
+                guard let plain = Plain(option) else { return nil }
+                set.insert(plain)
+            }
+            return set
+        }
     }
 
     /// A node's rules by its type: the type itself, then the keywords that type takes.
@@ -798,29 +911,72 @@ enum Engine {
         let type = JSON.string(rawType)
         let known = type.map { ["string", "integer", "number", "boolean", "array", "object"].contains($0) } ?? false
         // A type this package does not know, such as `null`, fails every value.
-        let unknown = rawType != nil && !known
-        // With a type, only its own keywords can apply, so only they are compiled.
-        let string = type == nil || type == "string" ? compileString(node, resolve) : nil
-        let number = type == nil || type == "integer" || type == "number" ? compileNumber(node) : nil
-        let array = type == nil || type == "array" ? compileArray(node, resolve) : nil
-        let object = type == nil || type == "object" ? compileObject(node, resolve) : nil
-        return { rules in
-            let string = string?(rules), number = number?(rules), array = array?(rules)
-            return { value, run, at in
-                if unknown, let rawType {
-                    report(run, at, .type, ["type": rawType, "received": .string(JSON.kind(value))])
-                    return
+        if rawType != nil && !known, let rawType {
+            return { _ in { value, run, at in report(run, at, .type, ["type": rawType, "received": .string(JSON.kind(value))]) } }
+        }
+        func wrongType(_ type: String, _ value: AnyValue, _ run: Run, _ at: Position) {
+            report(run, at, .type, ["type": .string(type), "received": .string(JSON.kind(value))])
+        }
+        // A known type checks the kind once, then runs only the keywords that type takes.
+        switch type {
+        case "string"?:
+            let make = compileString(node, resolve)
+            let own = make(nil)
+            return { rules in
+                let inner = rules == nil ? own : make(rules)
+                guard let inner else {
+                    return { value, run, at in if case .string = value {} else { wrongType("string", value, run, at) } }
                 }
-                if known, let type, !typeMatches(type, value) {
-                    report(run, at, .type, ["type": .string(type), "received": .string(JSON.kind(value))])
-                    return
+                return { value, run, at in
+                    guard case .string(let text) = value else { return wrongType("string", value, run, at) }
+                    inner(text, run, at)
                 }
-                switch value {
-                case .string: string?(value, run, at)
-                case .int, .double: number?(value, run, at)
-                case .array: array?(value, run, at)
-                case .object: object?(value, run, at)
-                default: break
+            }
+        case "integer"?, "number"?:
+            let integer = type == "integer"
+            let make = compileNumber(node)
+            let own = make(nil)
+            return { rules in
+                let inner = rules == nil ? own : make(rules)
+                return { value, run, at in
+                    guard let number = JSON.number(value), number.isFinite, !integer || number.rounded() == number else {
+                        return wrongType(type!, value, run, at)
+                    }
+                    inner?(number, value, run, at)
+                }
+            }
+        case "boolean"?:
+            return { _ in { value, run, at in if case .bool = value {} else { wrongType("boolean", value, run, at) } } }
+        case "array"?:
+            let make = compileArray(node, resolve)
+            let own = make(nil)
+            return { rules in
+                let inner = rules == nil ? own : make(rules)
+                return { value, run, at in
+                    guard case .array(let list) = value else { return wrongType("array", value, run, at) }
+                    inner(list, run, at)
+                }
+            }
+        case "object"?:
+            let object = compileObject(node, resolve)
+            return { _ in { value, run, at in
+                guard case .object = value else { return wrongType("object", value, run, at) }
+                object(value, run, at)
+            } }
+        default:
+            // Without a type, whichever keywords the value's own kind takes apply.
+            let string = compileString(node, resolve), number = compileNumber(node), array = compileArray(node, resolve)
+            let object = compileObject(node, resolve)
+            return { rules in
+                let string = string(rules), number = number(rules), array = array(rules)
+                return { value, run, at in
+                    switch value {
+                    case .string(let text): string?(text, run, at)
+                    case .int, .double: if let found = JSON.number(value) { number?(found, value, run, at) }
+                    case .array(let list): array(list, run, at)
+                    case .object: object(value, run, at)
+                    default: break
+                    }
                 }
             }
         }
@@ -833,6 +989,8 @@ enum Engine {
 
     /// The value at a dot path inside a value, through own keys only, for `input` leaves, or nil.
     static func readInput(_ value: AnyValue, _ path: String) -> AnyValue? {
+        // One name is the common path, and splitting it makes a list for nothing.
+        if case .object(let object) = value, !path.utf8.contains(0x2E) { return object[path] }
         var current: AnyValue = value
         for part in path.split(separator: ".", omittingEmptySubsequences: false) {
             switch current {
@@ -940,7 +1098,8 @@ enum Engine {
     }
 
     /// Which of a node's mutations match the value at it, as an id such as `0,2,`.
-    static func matchingMutations(_ node: Node, _ value: AnyValue, _ match: Matcher) -> String {
+    static func matchingMutations(_ node: Node, _ value: AnyValue, _ match: Matcher, _ memo: MatchMemo? = nil) -> String {
+        if let known = memo?.lookup(node, value) { return known }
         let mutations = JSON.array(node["mutations"]) ?? []
         // `input` reads the value at this node, so a mutation in `address` reads the address's own fields.
         let input = inputReader(value)
@@ -950,6 +1109,7 @@ enum Engine {
                 id += "\(index),"
             }
         }
+        memo?.keep(node, value, id)
         return id
     }
 
@@ -1008,6 +1168,45 @@ enum Engine {
 
     /// A node's rules with the mutations an id names applied in order, without `mutations`.
     static func mutatedRules(_ node: Node, id: String) throws -> Node {
+        if let kept = mutated.find(node, id) { return try kept.get() }
+        let made = Result { try mutatedRulesMade(node, id: id) }
+        mutated.keep(node, id, made)
+        return try made.get()
+    }
+
+    /// What applying a node's mutations gave, kept by the node, which is the same storage on every call within a datafile.
+    private final class MutatedRules: @unchecked Sendable {
+        private struct Entry {
+            let node: Node
+            let id: String
+            let result: Result<Node, Error>
+        }
+
+        private let lock = NSLock()
+        private var entries: [Int: [Entry]] = [:]
+        private var count = 0
+        private static let capacity = 512
+
+        func find(_ node: Node, _ id: String) -> Result<Node, Error>? {
+            let at = JSON.storageNumber(node)
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[at]?.first { JSON.sameStorage($0.node, node) && $0.id == id }?.result
+        }
+
+        func keep(_ node: Node, _ id: String, _ result: Result<Node, Error>) {
+            let at = JSON.storageNumber(node)
+            lock.lock()
+            defer { lock.unlock() }
+            if count >= Self.capacity { entries = [:]; count = 0 }
+            entries[at, default: []].append(Entry(node: node, id: id, result: result))
+            count += 1
+        }
+    }
+
+    private static let mutated = MutatedRules()
+
+    private static func mutatedRulesMade(_ node: Node, id: String) throws -> Node {
         let mutations = JSON.array(node["mutations"]) ?? []
         var rules = node
         rules["mutations"] = nil
@@ -1027,7 +1226,7 @@ enum Engine {
         let mutations = (JSON.array(node["mutations"]) ?? []).map { JSON.object($0) ?? [:] }
         let compiled = Compiled()
         return { value, run, at in
-            let id = matchingMutations(node, value, run.match)
+            let id = matchingMutations(node, value, run.match, run.matches)
             compiled.lock.lock()
             var variant = compiled.byId[id]
             compiled.lock.unlock()
@@ -1223,10 +1422,14 @@ enum Engine {
         let title = ownTitle(JSON.object(node["annotations"]))
         if messages == nil && title == nil { return rules }
         return { input, run, at in
-            var scopes = at.scopes
-            if let messages { scopes.append(Messages.Scope(messages: messages, base: at.messageDepth)) }
+            // The messages and title are on the position while the rules run, and the ones before go back after.
+            let savedScopes = at.scopes, savedTitle = at.title
+            if let messages { at.scopes.append(Messages.Scope(messages: messages, base: at.messageDepth)) }
             // A reference's own title wins over the title of the schema it references.
-            rules(input, run, Position(at, scopes: scopes, title: at.title ?? title))
+            at.title = savedTitle ?? title
+            rules(input, run, at)
+            at.scopes = savedScopes
+            at.title = savedTitle
         }
     }
 }

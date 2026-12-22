@@ -192,7 +192,7 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// A schema as a validation reads it: its node, its validator, and what modules are told
     /// of a value that meets its rules, which never changes for the entry, so it is built once.
-    struct Root {
+    final class Root: @unchecked Sendable {
         let entry: AnyValue
         let node: Node
         let validate: Validator
@@ -204,6 +204,16 @@ final class Store: Resolver, @unchecked Sendable {
         let reads: Bool
         /// The datafile it was worked out for, which an entry without a hash depends on through the schemas it references.
         let generation: Int
+
+        init(entry: AnyValue, node: Node, validate: @escaping Validator, valid: AnyValue, readsInput: Bool, reads: Bool, generation: Int) {
+            self.entry = entry
+            self.node = node
+            self.validate = validate
+            self.valid = valid
+            self.readsInput = readsInput
+            self.reads = reads
+            self.generation = generation
+        }
 
         /// What changes when the schema does, as `version(_:)` reads it.
         var version: AnyValue { node["hash"] ?? entry }
@@ -217,10 +227,19 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// The schema, compiled once per entry, for a validation to resolve once.
     func root(_ key: String) -> Root? {
+        // Within one datafile the compiled schema is the schema, so there is no entry to read and compare.
+        let (hit, current) = lock.locked { () -> (Root?, Int) in
+            if let cached = compiled[key], cached.generation == changes { return (cached, changes) }
+            return (nil, changes)
+        }
+        if let hit { return hit }
         guard let node = entry(key) else { return nil }
         let entry = AnyValue.object(node)
-        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry, { self.generation == cached.generation }) {
-            return Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid, readsInput: cached.readsInput, reads: cached.reads, generation: cached.generation)
+        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry, { current == cached.generation }) {
+            // The datafile changed and this schema did not: it is the same for this one.
+            let kept = Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid, readsInput: cached.readsInput, reads: cached.reads, generation: current)
+            lock.locked { if (compiled[key]?.generation ?? 0) <= current { compiled[key] = kept } }
+            return kept
         }
         var valid: Node = ["valid": .bool(true), "issues": .array([])]
         if let hash = JSON.string(node["hash"]) { valid["hash"] = .string(hash) }
@@ -255,7 +274,7 @@ final class Store: Resolver, @unchecked Sendable {
     /// answers the reason and details. A condition or a read that fails, such as one reading a
     /// dependency cycle, makes the answer `.error`: its matcher answers false from then on, and `halt`
     /// says so, so nothing of the application's words issues the caller never gets.
-    func evaluate(_ key: String, context: Context?, reads: Bool, _ body: (_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, _ halt: Halt) -> PackageAnswer) -> Evaluation {
+    func evaluate(_ key: String, context: Context?, reads: Bool, _ body: (_ info: MessageInfo, _ match: @escaping Matcher, _ read: @escaping Reader, _ halt: Halt) -> PackageAnswer) -> Evaluation {
         api.evaluate(PackageEvaluationRequest(type: "schema", key: key, context: context ?? [:])) { (scope: PackageAnswerScope) -> PackageAnswer in
             let halt = Halt()
             let match: Matcher = { conditions, input in
@@ -278,8 +297,16 @@ final class Store: Resolver, @unchecked Sendable {
                     }
                 }
             }
-            return body(scope.context, match, read, halt)
+            // The context is read only when a message or a check asks, which most validations never do.
+            let held = HeldScope(scope)
+            return body(MessageInfo { held.scope.context }, match, read, halt)
         }
+    }
+
+    /// A scope kept for a message's context, read from the thread that validates.
+    private final class HeldScope: @unchecked Sendable {
+        let scope: PackageAnswerScope
+        init(_ scope: PackageAnswerScope) { self.scope = scope }
     }
 
     /// Reports a diagnostic once per `id` for the datafile it concerns: what was reported is

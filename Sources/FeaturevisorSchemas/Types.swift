@@ -76,7 +76,7 @@ public struct SchemaIssue: Equatable, Sendable, CustomStringConvertible, Encodab
     public let mutation: String?
 
     /// The path as a field name with dots, such as `items.0.name`.
-    public var field: String { path.map(\.description).joined(separator: ".") }
+    public var field: String { Paths.format(path) }
 
     public var description: String { (path.isEmpty ? "" : "\(field): ") + "\(message) (\(code))" }
 
@@ -173,7 +173,8 @@ public struct SchemaValidationError: Error, Sendable, CustomStringConvertible {
 
 /// What a message function and a translator get besides the issue: the context validation uses.
 public final class MessageInfo: @unchecked Sendable {
-    private let lock = NSLock()
+    /// A few locks shared by every info, since one is made per validation and an object's own lock costs more than it guards.
+    private static let locks = (0..<16).map { _ in NSLock() }
     private let make: @Sendable () -> Context
     private var merged: Context?
 
@@ -183,6 +184,7 @@ public final class MessageInfo: @unchecked Sendable {
 
     /// The instance's context, with any given to the validation merged over it, merged only when read.
     public var context: Context {
+        let lock = Self.locks[(ObjectIdentifier(self).hashValue >> 4) & 15]
         lock.lock()
         defer { lock.unlock() }
         if let merged { return merged }

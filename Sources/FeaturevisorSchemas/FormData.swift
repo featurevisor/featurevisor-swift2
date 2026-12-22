@@ -73,15 +73,38 @@ enum FormData {
     /// The largest whole number a double holds exactly.
     private static let maxSafeInteger = 9_007_199_254_740_991.0
 
-    private static let numberText = try! NSRegularExpression(pattern: #"\A[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?\z"#)
+    /// Whether text spells a number as JavaScript's `Number` does: `[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?`, all of it.
+    private static func spellsNumber(_ text: String) -> Bool {
+        var bytes = text.utf8.makeIterator()
+        var next = bytes.next()
+        func digits() -> Int {
+            var count = 0
+            while let byte = next, byte >= 0x30 && byte <= 0x39 { count += 1; next = bytes.next() }
+            return count
+        }
+        if next == 0x2B || next == 0x2D { next = bytes.next() }
+        let whole = digits()
+        if next == 0x2E {
+            next = bytes.next()
+            let fraction = digits()
+            if whole == 0 && fraction == 0 { return false }
+        } else if whole == 0 {
+            return false
+        }
+        if next == 0x65 || next == 0x45 {
+            next = bytes.next()
+            if next == 0x2B || next == 0x2D { next = bytes.next() }
+            if digits() == 0 { return false }
+        }
+        return next == nil
+    }
 
     /// Text from a form, read by the type it fills.
     private static func readText(_ raw: String, _ type: String?) -> AnyValue {
         switch type {
         case "integer", "number":
             let text = JSON.trimmed(raw)
-            guard numberText.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil,
-                  let number = Double(text) else { return .string(raw) }
+            guard spellsNumber(text), let number = Double(text) else { return .string(raw) }
             // One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
             let whole = number.isFinite && number.rounded() == number
             let held = type == "integer" && whole ? abs(number) <= maxSafeInteger : number.isFinite
@@ -204,8 +227,11 @@ enum FormData {
 
     /// A schema's identity where nodes have none: the hash the build wrote, or what it holds.
     private static func identity(_ rules: Node) -> String {
-        JSON.string(rules["hash"]) ?? "\u{0}\(JSON.fingerprint(.object(rules)))"
+        if let hash = JSON.string(rules["hash"]) { return hash }
+        return identities.value(rules) { "\u{0}\(JSON.fingerprint(.object(rules)))" }
     }
+
+    private static let identities = JSON.NodeMemo<String>()
 
     /// Settles a value read from a form by its schema. A row of objects no input named reads as `{}`,
     /// so every row keeps its index, while other lists close their gaps. An unchecked box reads as

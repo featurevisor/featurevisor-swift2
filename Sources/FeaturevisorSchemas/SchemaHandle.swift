@@ -103,7 +103,14 @@ public final class SchemaHandle: @unchecked Sendable {
     public let key: String
     private let steps: [Paths.Step]
     /// The field's path in its schema, such as `address.city` or `items[].name`, or empty for the schema.
-    public let path: String
+    public var path: String {
+        // Built when first read, since a view's field handles are made again for every input.
+        if let text = lock.locked({ pathText }) { return text }
+        let text = Paths.format(steps)
+        lock.locked { pathText = text }
+        return text
+    }
+    private var pathText: String?
     private let handleOptions: HandleOptions?
     private let formMessages: [String: [IssueCode: SchemaMessage]]
     private let view: View?
@@ -119,7 +126,6 @@ public final class SchemaHandle: @unchecked Sendable {
         self.key = key
         self.handleOptions = options
         self.steps = steps
-        self.path = Paths.format(steps)
         self.formMessages = formMessages ?? Messages.formMessages(options?.messages ?? [:])
         self.view = nil
     }
@@ -131,7 +137,6 @@ public final class SchemaHandle: @unchecked Sendable {
         handleOptions = parent.handleOptions
         formMessages = parent.formMessages
         self.steps = steps
-        self.path = Paths.format(steps)
         self.view = view
     }
 
@@ -238,10 +243,14 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     private func newRun(_ context: Context, _ match: @escaping Matcher, _ read: @escaping Reader, halt: Halt? = nil, readsInput: Bool? = nil) -> Run {
-        let info = MessageInfo { context }
-        let reading = readsInput ?? store.readsInput(key) ? Reading(Adjust(match: match), store) : nil
+        newRun(MessageInfo { context }, match, read, halt: halt, readsInput: readsInput)
+    }
+
+    private func newRun(_ info: MessageInfo, _ match: @escaping Matcher, _ read: @escaping Reader, halt: Halt? = nil, readsInput: Bool? = nil) -> Run {
+        let memo = MatchMemo()
+        let reading = readsInput ?? store.readsInput(key) ? Reading(Adjust(match: match, memo: memo), store) : nil
         return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
-                   translate: instanceOptions.translator, match: match, read: read, halt: halt, reading: reading)
+                   translate: instanceOptions.translator, match: match, read: read, halt: halt, reading: reading, matches: memo)
     }
 
     /// Runs the body with a run in a read of the schema, so modules' `beforeEvaluation` sees it
@@ -263,8 +272,8 @@ public final class SchemaHandle: @unchecked Sendable {
         var read = value
         // The schema is resolved once per validation, and its hash taken from it.
         let root = store.root(key)
-        let evaluation = store.evaluate(key, context: contextFor(given), reads: root?.reads ?? false) { context, match, reader, halt in
-            let current = newRun(context, match, reader, halt: halt, readsInput: root?.readsInput ?? false)
+        let evaluation = store.evaluate(key, context: contextFor(given), reads: root?.reads ?? false) { info, match, reader, halt in
+            let current = newRun(info, match, reader, halt: halt, readsInput: root?.readsInput ?? false)
             run = current
             located = applyRules(value, current, root)
             if let located {
@@ -800,7 +809,7 @@ public final class SchemaHandle: @unchecked Sendable {
         guard store.entry(key) != nil else { return .object([:]) }
         // A record saved as null is no record, as languages without an absent value read it.
         let saved = saved == .null ? nil : saved
-        let above = path.isEmpty ? [key] : []
+        let above = steps.isEmpty ? [key] : []
         func start(_ values: AnyValue?) -> AnyValue? { made(values, context).start(saved, above) }
         var values = start(saved)
         for _ in 1..<Self.maxStartingRounds {

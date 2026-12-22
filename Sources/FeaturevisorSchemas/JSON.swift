@@ -180,6 +180,59 @@ enum JSON {
         strings.sorted(by: precedes)
     }
 
+    /// A number for where a map is kept, which two copies of one map share.
+    static func storageNumber(_ map: Node) -> Int { unsafeBitCast(map, to: Int.self) }
+
+    /// Whether two maps share their storage, so they hold the same values without looking at any.
+    /// A map is one word, the reference to its storage.
+    static func sameStorage(_ first: Node, _ second: Node) -> Bool { storageNumber(first) == storageNumber(second) }
+
+    /// Whether two values are the same one: the same storage for a list or a map, equal for the rest.
+    static func sameStorage(_ first: AnyValue, _ second: AnyValue) -> Bool {
+        switch (first, second) {
+        case (.object(let a), .object(let b)): return sameStorage(a, b)
+        case (.array(let a), .array(let b)): return unsafeBitCast(a, to: Int.self) == unsafeBitCast(b, to: Int.self)
+        case (.object, _), (.array, _), (_, .object), (_, .array): return false
+        default: return first == second
+        }
+    }
+
+    /// What was worked out for a node, kept by the node's storage, which is the same on every call within a datafile.
+    /// A few hundred are kept, and all are dropped when it is full, so a schema built per call costs a few misses.
+    final class NodeMemo<Value>: @unchecked Sendable {
+        private struct Entry {
+            let node: Node
+            let value: Value
+        }
+
+        private let lock = NSLock()
+        private var entries: [Int: [Entry]] = [:]
+        private var count = 0
+        private static var capacity: Int { 512 }
+
+        func value(_ node: Node, _ make: () -> Value) -> Value {
+            let at = JSON.storageNumber(node)
+            lock.lock()
+            if let found = entries[at]?.first(where: { JSON.sameStorage($0.node, node) }) {
+                lock.unlock()
+                return found.value
+            }
+            lock.unlock()
+            let made = make()
+            lock.lock()
+            if count >= Self.capacity { entries = [:]; count = 0 }
+            entries[at, default: []].append(Entry(node: node, value: made))
+            count += 1
+            lock.unlock()
+            return made
+        }
+    }
+
+    private static let fingerprints = NodeMemo<Int>()
+
+    /// The fingerprint of a node, worked out once for the storage it is in.
+    static func fingerprint(_ node: Node) -> Int { fingerprints.value(node) { fingerprint(.object(node)) } }
+
     /// Whether a JSON list holds a string, by scalars.
     static func lists(_ list: AnyValue?, _ text: String) -> Bool {
         (array(list) ?? []).contains { if case .string(let item) = $0 { return sameText(item, text) } else { return false } }

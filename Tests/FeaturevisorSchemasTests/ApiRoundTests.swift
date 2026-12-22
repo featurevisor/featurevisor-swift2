@@ -128,4 +128,18 @@ final class ApiRoundTests: XCTestCase {
         }
         XCTAssertEqual(s.keys, ["signUp"])
     }
+
+    func testAMessageReadsTheContextOfAValidationThatReadNothing() throws {
+        let datafile = #"{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":{"a":{"hash":"a","type":"string","minLength":3}}}"#
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), context: ["country": .string("nl")], logLevel: .fatal))
+        let seen = Box<[String]>([])
+        let s = Schemas(f, options: SchemasOptions(messages: [.minLength: .custom { _, info in
+            seen.mutate { $0.append("\(info.context["country"]?.asString() ?? "")\(info.context["plan"]?.asString() ?? "")") }
+            return "short"
+        }]))
+        let result = s.validate("a", AnyValue.string("ab"), context: ["plan": .string("pro")])
+        XCTAssertEqual(result.issues.map(\.message), ["short"])
+        XCTAssertEqual(seen.value, ["nlpro"])
+        XCTAssertTrue(s.isValid("a", AnyValue.string("abc")))
+    }
 }
