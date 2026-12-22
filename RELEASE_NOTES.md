@@ -29,6 +29,7 @@
 - A `ValidationResult` encodes as `{"value": ...}` when it passes and `{"issues": [...]}` when it does not, as Standard Schema does.
 - `SchemaIssue(path:code:message:)` builds an issue of your own with no params and no schema. `IssueCode.all` and `RenderAs.all` list the constants.
 - A field in a view at an index far past the end of its list is validated on its own, as a value given to its handle, where it was ignored.
+- The README's schemas section follows the JavaScript page: the same sections and running example `signUp`, a Params column in the issue table, the `renderAs` table, a section on when validation fails closed with every diagnostic, the translation paragraph, the request context on a server, and the bounds in one place. Links to annotations and context point to their pages.
 - A key the datafile lacks leaves nothing behind in a store's per key facts.
 - Validation is faster. The SDK's package evaluation makes its context copy, session and options only when a condition, a read, a module or an observer needs them, a node with a known `type` checks its kind once, a walk moves one position from field to field and keeps one below each position, an object requires only what is fixed per node and checks presence with one lookup per field, an `enum` of plain values is a set lookup, text length counts code points only when its byte length cannot settle the bounds, a mutated node's rules, which mutations matched, and the number a form field spells are worked out once, and a view copies only the nodes something changes.
 

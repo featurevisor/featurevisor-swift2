@@ -643,11 +643,15 @@ Feature and variable leaves reach modules as dependencies, with `dependencyOf.ty
 
 Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
 
-Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+Schemas are experimental, so their API may change in a minor release, as in JavaScript. [What stays the same](https://featurevisor.com/docs/schemas/#what-stays-the-same) lists what only a major release changes.
+
+The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so.
+
+JavaScript also has `formAction`, which answers a form posted to a server action, and generated types per schema. Neither has a counterpart in this SDK. Where this SDK has a convenience JavaScript lacks, such as `CheckInfo.read(_:)`, `SchemaIssue.field` and `ValidationResult.flattened`, the section says so.
 
 ### Create a schemas instance
 
-They are the `FeaturevisorSchemas` library product of the same package:
+The schemas package is the `FeaturevisorSchemas` library product of this package, released with the same version:
 
 ```swift
 .product(name: "FeaturevisorSchemas", package: "featurevisor-swift2")
@@ -662,62 +666,95 @@ import FeaturevisorSchemas
 let s = Schemas(f)
 ```
 
-It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. It and its handles are safe to share between threads and tasks.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. Compiled schemas are kept until a datafile changes them. `Schemas` and its handles are safe to share between threads and tasks.
 
 ### Validate a value
 
 ```swift
 struct SignUp: Codable {
     var email: String
+    var confirmEmail: String
     var displayName: String
     var country: String?
+    var accountType: String
 }
 
-let value = SignUp(email: "user-1@example.com", displayName: "A", country: "nl")
+let value = SignUp(
+    email: "user-1@example.com",
+    confirmEmail: "user-1@example.com",
+    displayName: "A",
+    country: "nl",
+    accountType: "personal"
+)
 
 let result = s.validate("signUp", value)
 
 if !result.isValid {
     // show result.issues beside the form's fields
+} else {
+    // send or store result.value
 }
 ```
 
 - `s.validate(key, value, context:)` returns a `ValidationResult` with its `issues`. It never coerces, fills defaults or strips keys the schema allows.
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `result.value` is the value as they read it, without what the schema [leaves out](#leave-out-what-does-not-apply) and with text trimmed. A value they read as it is comes back as it was given, and the one given never changes. Where there are issues, it is the one given.
 - A value is an `AnyValue`, or anything `Encodable`, such as a `Codable` struct, whose optional properties left `nil` count as absent.
-- `s.isValid(key, value)` returns a boolean, and `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaValidationError` with the issues. A request struct comes back as the values the package works with, so to get a struct, pass the type: `try s.parse("signUp", request, as: SignUp.self)` validates, then decodes the value the rules read, never the one given, into any `Decodable`. It throws the `SchemaValidationError`, or a `DecodingError` when the value does not fit the type.
-- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- `s.isValid(key, value)` returns a boolean, where you need no value back.
+- `s.parse(key, value)` returns that same value, as an `AnyValue`, or throws a `SchemaValidationError`, for a server or a script that wants a value or a stop. To get a struct, pass the type: `try s.parse("signUp", request, as: SignUp.self)` validates, then decodes the value the rules read, never the one given, into any `Decodable`. It throws the `SchemaValidationError`, or a `DecodingError` when the value does not fit the type.
+- `isValid` and `parse` have `async` overloads that wait for [checks in code](#check-in-code), as the asynchronous `validate` does. The synchronous ones report a check that answers later as `refineError`.
+- A `ValidationResult` encodes as JSON the way Standard Schema writes it: `{"value": ...}` when it passes and `{"issues": [...]}` when it does not, so `JSONEncoder().encode(result)` is a response body.
+- `context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `.entry` naming the schema, and context the module adds reaches every condition, as it does for flags. `afterEvaluation` and `observeEvaluation` see it too, with reason `.package("valid")`, `.package("invalid")` or `.package("schema_not_found")`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `valid` passes the value, and `.error`, or `invalid` with no issues, fails it closed with one `refineError` at the root, worded through your translator like any other issue. A mutation whose condition cannot be answered, such as one reading a dependency cycle, fails the value closed. Checks in code run after the evaluation.
-- `s.keys` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
+- `s.keys` lists the schemas the datafile has, in name order, and `s.has(key)` says whether it has one.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once per key and datafile revision.
+A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `.warn`, once until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
+
+A `SchemaValidationError` has the schema's key in `schema`, its `issues` and `flattened`, the issues by field, so one handler answers every bad request, as [Validate on the server](#validate-on-the-server) shows.
 
 ### Read the issues
 
-Every `SchemaIssue` has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params`, and the `schema` validated.
+Every `SchemaIssue` has a `message`, a `path` of object keys and array indices, the `code` of the rule that failed, its `params` and the `schema` validated. As JSON it is:
 
-Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+```json
+{
+  "message": "Use at least 2 characters",
+  "path": ["displayName"],
+  "code": "minLength",
+  "params": { "minLength": 2, "length": 1 },
+  "schema": "signUp"
+}
+```
 
-| Code                                   | Raised when                                                                                |
-| -------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `type`                                 | The value has another type                                                                 |
-| `const`, `enum`                        | The value is not one allowed                                                               |
-| `minimum`, `maximum`                   | A number is out of range                                                                   |
-| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         |
-| `multipleOf`                           | A number is not a whole multiple                                                           |
-| `minLength`, `maxLength`               | A string is too short or too long                                                          |
-| `pattern`, `format`                    | A string has the wrong shape                                                               |
-| `minItems`, `maxItems`                 | An array has too few or too many items                                                     |
-| `uniqueItems`                          | An array repeats an item                                                                   |
-| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        |
-| `oneOf`                                | No branch matches, or more than one does                                                   |
-| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      |
-| `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied |
-| `schemaNotFound`                       | The datafile has no such schema or field                                                   |
+Validation reports every issue it finds, so a form can mark every field at once. This message is the schema's own, from its [messages](https://featurevisor.com/docs/schemas/#word-the-issues). An issue the schema does not word has a default message in English. It names the path and what it found, such as `Value at "displayName" must be at most 40 characters long (got 41).`, or the field's [title](https://featurevisor.com/docs/schemas/annotations/#title-the-fields) where it has one, `Display name must be at most 40 characters long.`, with the title in `params["title"]` too. An issue whose rule a [mutation](https://featurevisor.com/docs/schemas/mutations/) set names that in `mutation`. `issue.field` is the path as a name with dots, such as `items.0.name`, which is this SDK's convenience.
 
-The message names a titled field in the form's words, such as `Display name must be at least 2 characters long.`, and one without a title names the path and what it found, such as `Value at "displayName" must be at least 2 characters long (got 1).` A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's. Its `params` hold `key`, and `dependentOn`, the key that brings it through `dependentRequired`.
+| Code                                   | Raised when                                                                          | Params                                                                                                           |
+| -------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `type`                                 | The value has another type                                                           | `type`, `received`                                                                                               |
+| `const`, `enum`                        | The value is not one allowed                                                         | `const`, or `options` and `titles`, or `optionSource`                                                            |
+| `minimum`, `maximum`                   | A number is out of range                                                             | The limit and `value`                                                                                            |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                   | The limit and `value`                                                                                            |
+| `multipleOf`                           | An integer is not a whole multiple                                                   | `multipleOf` and `value`                                                                                         |
+| `minLength`, `maxLength`               | A string is too short or too long                                                    | The limit and `length`                                                                                           |
+| `pattern`, `format`                    | A string has the wrong shape                                                         | `pattern` or `format`                                                                                            |
+| `minItems`, `maxItems`                 | An array has too few or too many items                                               | The limit and `count`                                                                                            |
+| `uniqueItems`                          | An array repeats an item                                                             | `index` of the first repeat                                                                                      |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                  | `key`, and `dependentOn`, the key that [brings it](https://featurevisor.com/docs/schemas/#require-keys-together) |
+| `oneOf`                                | No branch matches, or more than one does                                             | `matches`                                                                                                        |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                | `refine`, the entry's key, and the entry's own `params`                                                          |
+| `refineError`                          | A check in code throws, a limit has no value, or the schema itself cannot be applied | `refine`, for a check in code                                                                                    |
+| `schemaNotFound`                       | The datafile has no such schema or field                                             | `schema`, and `field`                                                                                            |
 
-`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, with `formErrors` and `fieldErrors` such as `["displayName": ["..."]]`. `FlattenedIssues(issues)` does the same for any list, such as the package's issues with your own.
+`IssueCode` has a static constant for each, such as `.minLength`, and `IssueCode.all` lists them. A code of your own, such as `"taken"`, is a string literal.
+
+A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about.
+
+`result.flattened` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `FlattenedIssues(issues)` does the same for any list, such as the package's issues with your own:
+
+```swift
+result.flattened
+// formErrors: []
+// fieldErrors: ["displayName": ["Use at least 2 characters"]]
+```
 
 Issues, `FlattenedIssues`, `FieldConstraints`, `SchemaOption` and `SchemaProgress` are `Encodable` with the JavaScript package's names, so a JSON error body is what a JavaScript client reads: `{"formErrors": [...], "fieldErrors": {...}}`, and an issue as `message`, `path`, `code`, `params` and `schema`, with `mutation` when a mutation set the rule. Constraints write `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, and leave out what is unset.
 
@@ -733,17 +770,23 @@ let issues = orderIssues(result.issues, handle: s.get("signUp"))
 focus(issues.first?.field)
 ```
 
-Give it the handle `withInput` makes for the value when mutations or a choice bring some of the fields. A `SchemaIssue` of your own, such as one your server answers with under a code of its own, goes beside its field like the rest.
+Give it the handle `withInput` makes for the value when mutations or a choice bring some of the fields. Both take any list of `SchemaIssue`, so one your server answers with under a code of its own goes beside its field like the rest:
+
+```swift
+let taken = SchemaIssue(path: [.key("email")], code: "taken", message: "That email is registered")
+
+let all = FlattenedIssues(orderIssues(result.issues + [taken], handle: s.get("signUp")))
+```
 
 ### Get a handle
 
-`s.get("signUp")` gives the schema's handle:
+A handle is one schema as a value your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.get("signUp")` gives one:
 
 ```swift
 let signUp = s.get("signUp")
 ```
 
-A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application. `s.get` makes a new handle when it is given options, so a handle per request works but gives up what a handle keeps.
 
 | Member                                  | What it is                                                                                                                |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -762,51 +805,92 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `progress`                              | The fields required now, and those [without a value](#show-what-is-left)                                                  |
 | `reads`                                 | The fields its rules' conditions read                                                                                     |
 | `dependents(_:)`                        | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                        |
-| `version`, `hash`                       | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the build's hash |
+| `version`                               | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)                       |
+| `hash`                                  | Text the build writes, which changes with the schema or what its conditions read                                          |
 | `subscribe(_:)`                         | A call when a [new datafile](#listen-for-changes) changes the schema                                                      |
 | `key`, `path`, `name`                   | The schema's key, and the field's path and own name                                                                       |
 
-`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there. Validating `nil` on a field's handle, such as `signUp.field("email").validate(nil as AnyValue?)`, reads the field as absent. It passes unless the object around the field requires it, and then reports `required`. JSON `null` is a value, which a field that takes it accepts. `field` goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart), and stops at any other `oneOf`. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound` and its `field`, and reports no `schema_not_found` diagnostic, since the schema itself is there.
+
+Form libraries validate an empty field by passing nothing, and a field's handle reads `nil` as a missing field. `signUp.field("taxId").validate(nil as AnyValue?)` passes, and `signUp.field("displayName").validate(nil as AnyValue?)` reports `required`, since `signUp` requires a display name. JSON `null` is a value, which a field that takes it accepts. A key a schema's `required` lists counts as required whether or not `properties` lists it, as `constraints.required` and `required` issues both say, and `required` applies to an object with no `properties` at all.
+
+Before the datafile has arrived, or when its target does not deliver the schema, `hash` is `nil`, so a form can wait for it.
 
 ### Read constraints and choices
 
 `constraints` are named after HTML attributes:
 
 ```swift
-let constraints = signUp.field("displayName").constraints
+signUp.fieldConstraints
+// email: required
+// confirmEmail: required
+// displayName: required, minLength 2, maxLength 40
+// password: minLength 8
+// country: required
+// accountType: required
+// taxId: none
+// referredBy: minLength 2
+// invites: multiple
+
+signUp.field("displayName").constraints
 // required: true, minLength: 2, maxLength: 40
 ```
 
 - `required`, when the key is required, so an input left empty fails
 - `minLength` and `maxLength`, from the same rules on a string
 - `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min: 1`
-- `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, so a number input refuses `1.2` until you write `step="any"` before the constraints
+- `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, and a number input without one refuses `1.2`, so write `step="any"` before the constraints
 - `multiple`, for an array, such as a multiple select
 
-`options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(_:)` finds one, for showing a value saved earlier:
+An input left empty fails only some fields. A nullable field reads it as `nil`, an unchecked box as `false` and an array with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
+
+`options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/annotations/#label-the-choices) say, and `option(_:)` finds one, for showing a value saved earlier. With the choices that [Give choices their own fields](https://featurevisor.com/docs/schemas/annotations/#give-choices-their-own-fields) gives `country`:
 
 ```swift
 let country = signUp.field("country")
 
-country.options                          // nl, de and be
+country.options
+// nl: title Netherlands, flag nl, region benelux
+// de: title Germany, flag de, region dach
+// be: title Belgium, hidden true
+
 country.option(.string("nl"))?.title     // "Netherlands"
 country.option(.string("fr"))            // nil
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `renderAs` answers the switch every generic form writes, from the field's rules alone: `.text`, `.date`, `.dateTime`, `.version`, `.number`, `.boolean`, `.select`, `.multiselect`, `.object` or `.list`. `RenderAs` is a struct with static members, as `IssueCode` is, so match it with `switch` and a `default`, since a later release can add a value. Your own annotation, such as `input: select`, still wins over it.
+A field without choices has none, so `signUp.fieldOptions["country"] ?? []` is safe, and a schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives.
+
+`renderAs` answers the switch every generic form writes, from the field's rules alone:
+
+| `renderAs`           | From                                              |
+| -------------------- | ------------------------------------------------- |
+| `.text`              | `type: string`, or a nullable one                 |
+| `.date`, `.dateTime` | A string with that `format`                       |
+| `.version`           | A string with `format: semver`                    |
+| `.number`            | `type: integer` or `type: number`                 |
+| `.boolean`           | `type: boolean`, or `const: true`                 |
+| `.select`            | Any other `enum`, `const` or `oneOf` of constants |
+| `.multiselect`       | An array whose items are choices                  |
+| `.object`, `.list`   | An object, or any other array                     |
+
+Any other `oneOf` has no `renderAs`, and the handle answers `nil`. `RenderAs` is a struct with static members, as `IssueCode` is, so match it with `switch` and a `default`, since a later release can add a value, and `RenderAs.all` lists them. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 
-A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`. With the annotations of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/):
 
 ```swift
-signUp.annotations["title"] // .string("Create your account")
+signUp.annotations["title"]                       // "Create your account"
+signUp.field("email").annotations["placeholder"]  // "user-1@example.com"
+signUp.field("country").annotations["default"]    // "nl"
 
 signUp.fields.map(\.path)
-// ["displayName", "email", "country"]
+// ["displayName", "email", "country", "accountType", "address", ...]
 ```
 
-`default` is the value a form starts a field with, and a handle from `withInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+The three fields `order` lists come first, and the rest follow in name order by Unicode code point.
+
+Each field from `fields` is the handle `field` gives, with its own `name` and its `path`, the name form libraries, issues and `FlattenedIssues` all use. An object field's `fields` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `withInput` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations, an empty map. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
 ### Start a form
 
@@ -821,7 +905,7 @@ signUp.startingValues(.object(["id": .int(7), "displayName": .string("Ada"), "ac
 ```
 
 - A key the schema does not have is left out, such as the record's `id`, since it would fail the whole form.
-- A field saved as `.null` starts empty, never from its default, so nobody's cleared answer comes back.
+- A field saved as `.null` starts empty, never from its default, so nobody's cleared answer comes back. A record that is `.null` itself is no record, and starts from the defaults.
 - A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass `context:` for another context.
 - `signUp.field("invites[]").startingValues()` is what a new row of a list starts with.
 
@@ -829,7 +913,7 @@ It checks nothing and changes nothing you give it. Before the datafile has arriv
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `withInput(_:)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied, so a tax ID shows as required once a business account is chosen:
 
 ```swift
 let values: [String: AnyValue] = [
@@ -841,7 +925,7 @@ signUp.field("taxId").constraints.required                    // false
 signUp.withInput(values).field("taxId").constraints.required  // true
 ```
 
-Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+Every member follows the input, at every depth: `constraints`, `options`, `renderAs`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `f.setContext(["plan": .string("paid")])` its `fieldConstraints` give the display name `maxLength: 80`, from the `longerNames` mutation. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`.
 
 ### Leave out what does not apply
 
@@ -862,7 +946,9 @@ view.payload
 // ["email": "user-1@example.com", "displayName": "Ada", "accountType": "personal"]
 ```
 
-`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. To send or store a value, use what `validate` or `parse` returns, which leaves out the same and passed every rule. Nothing checks an excluded field, so never store the body of a request itself.
+`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft, or a form library that submits its own copy of the values.
+
+To send or store a value, use what `validate` or `parse` returns, which leaves out the same and passed every rule, as [Send what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked) explains. Nothing checks an excluded field, so never store the body of a request itself.
 
 ### Show what is left
 
@@ -884,6 +970,7 @@ One field's change can make another wrong. `dependents(_:)` gives the fields who
 ```swift
 signUp.dependents("accountType") // ["taxId"]
 signUp.dependents("email")       // ["confirmEmail", "displayName"]
+signUp.dependents("invites.2.admin") // ["invites.2.name"]
 ```
 
 The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with the context or the sticky values its rules read, such as a limit your application fetched late. Validate again when it does:
@@ -907,14 +994,39 @@ let s = Schemas(f, options: SchemasOptions(
 ))
 ```
 
-`HandleOptions(messages:)` with `s.get(_:options:)` words one form, by field and code. For each issue, the first of these that words it wins:
+A second argument to `s.get` words one form, in `HandleOptions(messages:)` by field and code, or in `HandleOptions(nestedMessages:)` in the shape a schema's [messages](https://featurevisor.com/docs/schemas/#word-the-issues) take:
+
+```swift
+let leaderboardSignUp = s.get("signUp", options: HandleOptions(
+    nestedMessages: [
+        "displayName": ["maxLength": "Names on the leaderboard fit {maxLength} characters"],
+    ]
+))
+```
+
+A key that holds a map is a field's path, as [`field`](#get-a-handle) reads one, so `"address.city": ["required": "Which city?"]` words the same field as `"address": ["city": ["required": "Which city?"]]` and as `messages: ["address.city": [.required: "Which city?"]]`, and an item is `[]` at any index. A key that holds a message is an issue code. Define a form's options once, outside the code that renders it, and keep the handle.
+
+For each issue, the first of these that words it wins:
 
 1. A check in code's own message, then the form's.
 2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
 3. The application's, from `SchemasOptions`.
 4. The default, in English.
 
-A `.custom` message that returns `nil` passes to the next message. `translator` on `SchemasOptions` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, the messages hold keys, such as `errors.required`, and `translator` turns each into text.
+A `.custom` message that returns `nil` passes to the next message. `translator` on `SchemasOptions` gets each issue, with the message chosen and the context in its `MessageInfo`, and returns what the issue says, or `nil` to keep it. Swift calls this option `translator`, where JavaScript and the other SDKs call it `translate`.
+
+With translations, the messages hold keys, such as `errors.required`, and `translator` turns each into text. A project writes every message as text or every one as a key, since the last step hands a key on unchanged:
+
+```swift
+let s = Schemas(f, options: SchemasOptions(
+    messages: [.required: "errors.required", .pattern: "errors.pattern"],
+    translator: { issue, info in
+        translate(issue.message, issue.params, locale: info.context["locale"]?.asString())
+    }
+))
+```
+
+`translate` is your translation function. A key reaches `translator` as written, since the package fills a message's `{placeholders}` and changes nothing else. Titles and choices' titles can be keys too, which your components translate as they render them. An issue's `params["title"]` and `params["titles"]` hold them as written, so translate those keys before a message names them.
 
 ### Check in code
 
@@ -932,7 +1044,7 @@ let signUp = s.get("signUp", options: HandleOptions(
 let result = try await signUp.validate(request)
 ```
 
-- A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
+- A check gets the value at its path, and a `CheckInfo` with the whole `input` and the `context`. Both values are as the rules [read them](https://featurevisor.com/docs/schemas/#read-what-people-enter), so a check never sees an empty or excluded field. `info.read("password")` reads another field of the input, which is this SDK's convenience. The check returns `true` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your server.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that throws gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `.error` says which check of which schema threw, once per schema and check for each datafile revision, with its `schemaKey`, `check` and `path` in `details` and the error as `originalError`. A check cancelled with its task reports nothing. A check in a field's handle gets the field's value as its `input`, not the whole object, unless the handle is a view from the schema's root.
@@ -942,7 +1054,7 @@ A check runs once for every row or value its path reaches, so a list of 1,000 ro
 
 ### Options from your application
 
-Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions(optionSources:)`, with a key, a path, and a `search`, a `lookup` or both:
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `HandleOptions(optionSources:)`, with a key, a path and a `search`, a `lookup` or both:
 
 ```swift
 let cities = OptionSource(
@@ -972,7 +1084,7 @@ let suggestions = try await city.search("am")
 
 ### Read form data
 
-A form posted to a server arrives as text, and a query as text too. Validation never coerces, so read it by the schema's types first. `fromFormData(_:)` takes the `[URLQueryItem]` a browser posted, in its order, such as `URLComponents` gives for a query or a form body:
+A form posted to a server arrives as text, and a query as text too. Validation never coerces, so read it by the schema's types first. `fromFormData(_:)` reads three shapes: the `[URLQueryItem]` a browser posted, in its order, such as `URLComponents` gives for a query or a form body, a raw body as a `String`, and an ordered list of `(name, value)` pairs:
 
 ```swift
 var body = URLComponents()
@@ -983,17 +1095,18 @@ let value = subscription.fromFormData(body.queryItems ?? [])
 let result = subscription.validate(value)
 ```
 
-`fromFormData(_:)` also takes the raw `application/x-www-form-urlencoded` body as a `String`, in the order posted, with `+` as a space and `%XX` bytes decoded, and bytes that are not UTF-8 read as replacement characters:
+A raw `application/x-www-form-urlencoded` body is read in the order posted, with `+` as a space and `%XX` bytes decoded, and bytes that are not UTF-8 read as replacement characters:
 
 ```swift
 let value = subscription.fromFormData("country=nl&amount=12&newsletter=on")
+let same = subscription.fromFormData([("country", "nl"), ("amount", "12"), ("newsletter", "on")])
 ```
 
 | Form data                                      | Value                                    |
 | ---------------------------------------------- | ---------------------------------------- |
 | Names such as `address.city` or `items.0.name` | Nested objects and arrays                |
 | A name given several times, or `tags[]`        | An array, for an array field             |
-| An empty text                                  | Missing, or `null` for a nullable field  |
+| An empty string                                | Missing, or `null` for a nullable field  |
 | An `integer` or `number` field                 | The number its text spells, or the text  |
 | A number too large to hold, such as an ID      | The text, which the field's type refuses |
 | `on` or `true` in a `boolean` field            | `true`                                   |
@@ -1002,8 +1115,9 @@ let value = subscription.fromFormData("country=nl&amount=12&newsletter=on")
 | A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
 | A row of objects with every input empty        | `{}`, so later rows keep their indices   |
 | An index not below the number of items posted  | Left out                                 |
+| A file                                         | Left as it is                            |
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A form of three items that names `invites.5000.email` reads no such row, so one name cannot build a list of thousands.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
 
 ### Validate on the server
 
@@ -1018,7 +1132,7 @@ do {
 }
 ```
 
-A rule changed in your project reaches the apps and the server at their next datafile, so the two never disagree.
+A rule changed in your project reaches the apps and the server at their next datafile, so the two never disagree. A schema whose conditions read who is asking, such as `longerNames` reading `plan`, needs the request's context, so pass it with the call: `try s.parse("signUp", request, context: ["plan": .string(plan)])`. Without one, a validation uses the instance's context.
 
 ### Listen for changes
 
@@ -1030,29 +1144,37 @@ let stop = s.get("signUp").field("country").subscribe {
 }
 ```
 
-A datafile whose schema is unchanged calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
+A change to a schema it references counts. So does a change to a segment, flag or global variable its conditions read, since a schema's [`hash`](#get-a-handle) covers them. A datafile that changes none of these calls nothing. `s.close()` stops every listener the instance started and removes its module from the Featurevisor instance.
 
-### Values in Swift's shapes
+### Values in other shapes
 
 A `Codable` struct is validated as the JSON it encodes to, so a `nil` optional is absent, a `Decimal` is the number it encodes to, read as a double, a `Date` is what its encoding strategy writes, and an enum is its raw value. A number written as an integer beyond what a double holds is read as a double, as JavaScript reads it. Keys are text, so a Swift dictionary cannot hold two that become the same text. `parse` and `validate` never change what they are given.
 
+Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so an `AnyValue` object cannot hold two field names that differ only so, and one that holds `e\u{301}` fails a schema that lists `\u{E9}` with `required` and `additionalProperties`, as JavaScript does. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
+
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. Foundation's regular expressions have no limit to set, so a pattern is as safe as the schema that holds it.
 
-#### Schemas that cannot be applied
+### When validation fails closed
 
-These fail the value closed, each with one diagnostic, reported once per datafile and again after a new datafile, whatever its revision:
+A schemas instance reports through the same [diagnostics](#diagnostics), so a schema that fails values closed shows up where flags' errors do:
 
-- A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with `schema_pattern_unsupported`.
-- A mutation whose operations cannot be applied fails the value with `refineError` and `schema_mutation_error`.
-- A value nested more than 128 references deep, such as a tree whose nodes each reference the tree's schema, fails with `schema_reference_depth`. The 128th level passes and the 129th fails closed.
-- A schema the datafile lacks reports `schema_not_found`.
-- A `type` the package does not know fails every value with a `type` issue.
+| Code                         | Reported when                                                                                                                                       |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_not_found`           | A key the datafile does not have is validated, at `warn`                                                                                            |
+| `schema_pattern_unsupported` | A pattern does not compile with the `u` flag, such as `[a-z\_]`                                                                                    |
+| `schema_mutation_error`      | A mutation cannot be applied, with the error in `originalError`                                                                                     |
+| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                                    |
+| `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                                 |
+| `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing`          |
+| `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                                   |
+| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know                                                                       |
+| `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                    |
 
-#### Strings and keys
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, whatever the datafile's revision. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. A `type` the package does not know fails every value with a `type` issue.
 
-Strings compare by Unicode scalars, as JavaScript compares code units, so `const: "\u{E9}"` rejects `e\u{301}`. Swift dictionary keys still treat canonically equivalent strings as one, so an `AnyValue` object cannot hold two field names that differ only so, and one that holds `e\u{301}` fails a schema that lists `\u{E9}` with `required` and `additionalProperties`, as JavaScript does. Where a list needs an order, such as `reads` and the fields without an `order` annotation, names sort by Unicode scalars, since Swift keeps no order of an object's properties.
+Requests cannot make validation do unbounded work. A value nested more than 128 references deep fails closed, the 128th level passing and the 129th failing. A form name has at most 256 steps, a field's index in a view reaches at most 1,024 rows past the end of a list, and a handle keeps at most 1,024 field handles and a store reports at most 1,024 missing keys before it starts again.
 
 ## Close
 
