@@ -1430,7 +1430,7 @@ To verify the public products from clean consumer packages:
 ./scripts/verify-consumers.sh
 ```
 
-Both library products share the package tag `v4.4.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.4.0` before tagging. The release validation workflow tests both public library targets and clean consumers for every release tag.
+The library products share the package tag `v4.4.0`. SwiftPM does not declare the package's own version in `Package.swift` or `Package.resolved`. The lockfile records external dependency versions. Run `bash scripts/verify-release.sh v4.4.0` before tagging. Every pull request runs the tests, the public library targets and the clean consumers on macOS. After it is merged, run the Release validation workflow on `main` with the tag. It checks the version and that the commit is on `main`, then creates the tag, without a macOS machine.
 
 ## License
 
