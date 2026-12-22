@@ -16,6 +16,14 @@ func packageConditionsAreMatched(
     catch is InvalidSelector { return false }
 }
 
+/// What a condition's `valueFrom` reads: an attribute of the context, or a global or feature's
+/// variable through the session, with sticky values and modules. Nil is no value, which is not
+/// null, and so is a source nobody knows.
+func packageRead(_ source: AnyValue, options: EvaluateOptions) throws -> AnyValue? {
+    guard case .object(let from) = source, case .source(let read)? = conditionRead(from, readers: [:]) else { return nil }
+    return try readConditionSide(read, options: options)
+}
+
 /// Conditions given as text are parsed and checked once per text and set of readers, others are
 /// checked on every call, then they are matched. A construct nobody knows is reported once.
 private func packageConditionsMatch(

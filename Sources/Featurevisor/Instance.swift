@@ -370,17 +370,31 @@ public final class Featurevisor: @unchecked Sendable {
                 details: ["type": .string(request.type), "key": .string(request.key)]
             ))
         }
-        body(PackageEvaluationScope(context: evaluated.dependencies.context) { [weak self] conditions, readers in
-            do {
-                let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
-                try session.throwIfFatal()
-                return matched
-            } catch {
-                session.clearFatal()
-                self?.reportPackageError(error, type: request.type, key: request.key)
-                return false
+        body(PackageEvaluationScope(
+            context: evaluated.dependencies.context,
+            matchConditions: { [weak self] conditions, readers in
+                do {
+                    let matched = try packageConditionsAreMatched(conditions, options: evaluated, readers: readers)
+                    try session.throwIfFatal()
+                    return matched
+                } catch {
+                    session.clearFatal()
+                    self?.reportPackageError(error, type: request.type, key: request.key)
+                    return false
+                }
+            },
+            read: { [weak self] source in
+                do {
+                    let value = try packageRead(source, options: evaluated)
+                    try session.throwIfFatal()
+                    return value
+                } catch {
+                    session.clearFatal()
+                    self?.reportPackageError(error, message: "read failed", type: request.type, key: request.key)
+                    return nil
+                }
             }
-        })
+        ))
     }
 
     /// A package's answer for its own entry, through every phase: `beforeEvaluation`, the body,
@@ -445,13 +459,13 @@ public final class Featurevisor: @unchecked Sendable {
 
     /// A package's condition that could not be answered, reported by the instance, as JavaScript
     /// reports it, so every subscriber hears it, the calling module's own included.
-    private func reportPackageError(_ error: Error, type: String, key: String?) {
+    private func reportPackageError(_ error: Error, message: String = "matchConditions failed", type: String, key: String?) {
         var details: [String: AnyValue] = ["type": .string(type)]
         if let key { details["key"] = .string(key) }
         reportDiagnostic(FeaturevisorDiagnostic(
             level: .error,
             code: "evaluation_error",
-            message: "matchConditions failed",
+            message: message,
             originalError: errorText(error),
             details: details
         ))

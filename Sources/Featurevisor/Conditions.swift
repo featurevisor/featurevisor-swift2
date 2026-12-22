@@ -106,11 +106,12 @@ func normalizePortableRegex(_ pattern: String, flags: String? = nil) -> String {
     return result
 }
 
-/// A portable timestamp, as `before`, `after` and a schema's `format: date-time`
-/// read it, to the millisecond, or nil: years 0001 to 9999, offsets up to 14
-/// hours, and fractions up to nine digits.
-package func getPortableTimestamp(_ value: String) -> Date? {
-    parseISO8601Date(value)
+/// A portable timestamp, as a schema's `format: date-time` reads it, to the millisecond, or
+/// nil: years 0001 to 9999, offsets up to 14 hours, and fractions up to nine digits. With
+/// `dates`, as `before` and `after` read both sides, a date alone, such as `2026-12-24`, is
+/// midnight UTC of that day.
+package func getPortableTimestamp(_ value: String, dates: Bool = false) -> Date? {
+    parseISO8601Date(dates && value.utf16.count == 10 ? value + "T00:00:00Z" : value)
 }
 
 private func parseISO8601Date(_ value: String) -> Date? {
@@ -176,9 +177,8 @@ func valueIsMatchedThrowing(
         return op == "empty" ? isEmpty : !isEmpty
     case "before", "after":
         guard case .string(let current)? = attr, case .string(let target)? = expected else { return false }
-        guard hasExplicitTimezone(current), hasExplicitTimezone(target),
-              let leftDate = parseISO8601Date(current),
-              let rightDate = parseISO8601Date(target) else {
+        guard let leftDate = getPortableTimestamp(current, dates: true),
+              let rightDate = getPortableTimestamp(target, dates: true) else {
             return false
         }
         return op == "before" ? leftDate < rightDate : leftDate > rightDate
@@ -356,13 +356,6 @@ func regexOptions(_ flags: String?) throws -> NSRegularExpression.Options {
         )
     }
     return options
-}
-
-private func hasExplicitTimezone(_ value: String) -> Bool {
-    value.range(
-        of: #"T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+\-]\d{2}:\d{2})$"#,
-        options: .regularExpression
-    ) != nil
 }
 
 /// One comparison against a context. One that cannot be answered, such as with an invalid

@@ -57,7 +57,7 @@ final class PackageConditionsConformanceTests: XCTestCase {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-package-conditions.json"))
         let fixture = try JSONDecoder().decode([String: AnyValue].self, from: data)
         XCTAssertEqual(fixture["kind"], .string("featurevisor.sdk-package-conditions"))
-        XCTAssertEqual(fixture["schemaVersion"], .int(2))
+        XCTAssertEqual(fixture["schemaVersion"], .int(3))
         let datafile = try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(fixture["datafile"])))
         let instanceContext = fixture["context"]?.asObject() ?? [:]
         let cases = try XCTUnwrap(fixture["cases"]?.asArray())
@@ -143,6 +143,28 @@ final class PackageConditionsConformanceTests: XCTestCase {
         XCTAssertEqual(run.others.value, [], "\(name): other warnings and errors")
     }
 
+    /// A package's reads, in a package evaluation: each answers a value, or nothing, which is not null.
+    func testEveryRead() throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-package-conditions.json"))
+        let fixture = try JSONDecoder().decode([String: AnyValue].self, from: data)
+        let datafile = try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(fixture["datafile"])))
+        let reads = try XCTUnwrap(fixture["reads"]?.asArray())
+        XCTAssertFalse(reads.isEmpty)
+        for value in reads {
+            let object = try XCTUnwrap(value.asObject())
+            let name = object["name"]?.asString() ?? ""
+            let run = try Run(object, datafile: datafile, context: fixture["context"]?.asObject() ?? [:])
+            defer { run.f.close() }
+            let source = try XCTUnwrap(object["source"])
+            let context = object["context"]?.asObject() ?? [:]
+            let request = PackageEvaluationRequest(type: "schema", key: "subject", context: context)
+            let expected: AnyValue? = object["missing"] == .bool(true) ? nil : object["expected"]
+            XCTAssertEqual(run.api.read(request) { $0.read(source) }, expected, name)
+            let reported = (object["diagnostics"]?.asArray() ?? []).map { "error \($0.asString() ?? "")" }
+            XCTAssertEqual(run.others.value, reported, "\(name): diagnostics")
+        }
+    }
+
     /// Readers by name, each reading `input`, where an absent key reads as nothing, which differs
     /// from null. Swift dictionaries have no order, so the order a call lists them in cannot be
     /// passed: the SDK sees the same set either way.
@@ -177,5 +199,60 @@ final class PackageConditionsConformanceTests: XCTestCase {
         default:
             throw PatchError(description: "patch step \(step) does not fit \(String(describing: conditions))")
         }
+    }
+}
+
+/// A read in `evaluate` fails the whole evaluation, as a condition does, and what the body does
+/// with the failure changes nothing.
+final class PackageReadsTests: XCTestCase {
+    private func setup() throws -> (f: Featurevisor, api: FeaturevisorModuleApi, diagnostics: ConcurrencyBox<[String]>) {
+        let datafile = try DatafileContent.fromData(Data("""
+        {"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{
+          "limit":{"type":"integer","defaultValue":10},
+          "loop":{"type":"integer","defaultValue":1,"overrides":[{"key":"self","conditions":[{"variable":"loop","operator":"equals","value":1}],"value":2}]}}}
+        """.utf8))
+        let diagnostics = ConcurrencyBox<[String]>([])
+        let f = createFeaturevisor(FeaturevisorOptions(
+            datafile: datafile,
+            logLevel: .error,
+            onDiagnostic: { diagnostic in diagnostics.mutate { $0.append(diagnostic.code) } }
+        ))
+        let box = ConcurrencyBox<FeaturevisorModuleApi?>(nil)
+        f.addModule(FeaturevisorModule(name: "package", setup: { box.value = $0 }))
+        return (f, try XCTUnwrap(box.value), diagnostics)
+    }
+
+    private func variable(_ key: String) -> AnyValue { .object(["variable": .string(key)]) }
+
+    func testEvaluateReadsAndFailsWhole() throws {
+        let (f, api, diagnostics) = try setup()
+        defer { f.close() }
+        let request = PackageEvaluationRequest(type: "schema", key: "signUp")
+        let evaluation = api.evaluate(request) { scope in
+            XCTAssertEqual(try scope.read(variable("limit")), .int(10))
+            XCTAssertNil(try scope.read(variable("nothing")))
+            return PackageAnswer(reason: "valid")
+        }
+        XCTAssertEqual(evaluation.reason, EvaluationReason.package("valid"))
+        XCTAssertEqual(diagnostics.value, [])
+
+        let failed = api.evaluate(request) { scope in
+            // What the body does with the failure changes nothing.
+            XCTAssertThrowsError(try scope.read(variable("loop")))
+            XCTAssertThrowsError(try scope.read(variable("limit")))
+            return PackageAnswer(reason: "valid")
+        }
+        XCTAssertEqual(failed.reason, EvaluationReason.error)
+    }
+
+    func testReadFailsOnlyItself() throws {
+        let (f, api, diagnostics) = try setup()
+        defer { f.close() }
+        let value = api.read(PackageEvaluationRequest(type: "schema", key: "signUp")) { scope in
+            (scope.read(variable("loop")), scope.read(variable("limit")))
+        }
+        XCTAssertNil(value.0)
+        XCTAssertEqual(value.1, .int(10))
+        XCTAssertEqual(diagnostics.value, ["evaluation_error"])
     }
 }

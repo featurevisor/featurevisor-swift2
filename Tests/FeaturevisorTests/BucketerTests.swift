@@ -18,7 +18,7 @@ final class BucketerTests: XCTestCase {
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/sdk-v3.json"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
-        XCTAssertEqual(fixture.version, 16)
+        XCTAssertEqual(fixture.version, 17)
         XCTAssertEqual(fixture.bucketedNumbers.count, 18)
         for testCase in fixture.bucketedNumbers {
             let key = testCase.bucketKey

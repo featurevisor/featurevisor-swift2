@@ -73,10 +73,25 @@ public struct PackageEvaluationScope {
     /// The context after every module's `beforeEvaluation`, as a getter's conditions see it.
     public let context: Context
     private let match: @Sendable (AnyValue, [String: ConditionReader]) -> Bool
+    private let reader: @Sendable (AnyValue) -> AnyValue?
 
-    public init(context: Context, matchConditions: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> Bool) {
+    public init(
+        context: Context,
+        matchConditions: @escaping @Sendable (AnyValue, [String: ConditionReader]) -> Bool,
+        read: @escaping @Sendable (AnyValue) -> AnyValue? = { _ in nil }
+    ) {
         self.context = context
         self.match = matchConditions
+        self.reader = read
+    }
+
+    /// Reads what a condition's `valueFrom` reads, in the evaluation's one dependency session:
+    /// `{ "attribute": "country" }`, `{ "variable": "limit", "path": ["max"] }` or
+    /// `{ "feature": "checkout", "variable": "limits", "path": ["rows"] }`. Nothing is returned
+    /// for a read with no value, which differs from a JSON `null`. A read that cannot be
+    /// answered, such as a dependency cycle, reports `evaluation_error` and gives nothing.
+    public func read(_ source: AnyValue) -> AnyValue? {
+        reader(source)
     }
 
     /// Answers conditions with that context, in the evaluation's one dependency
@@ -96,18 +111,25 @@ public struct PackageAnswerScope {
     public let context: Context
     private let state: PackageAnswerState?
     private let match: ((AnyValue, [String: ConditionReader]) throws -> Bool)?
+    private let reader: ((AnyValue) throws -> AnyValue?)?
 
     /// A scope for testing a package's body, whose conditions `matchConditions` answers.
-    public init(context: Context, matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool) {
+    public init(
+        context: Context,
+        matchConditions: @escaping (AnyValue, [String: ConditionReader]) throws -> Bool,
+        read: @escaping (AnyValue) throws -> AnyValue? = { _ in nil }
+    ) {
         self.context = context
         self.state = nil
         self.match = matchConditions
+        self.reader = read
     }
 
     init(context: Context, state: PackageAnswerState) {
         self.context = context
         self.state = state
         self.match = nil
+        self.reader = nil
     }
 
     /// Answers conditions with that context, in the evaluation's one dependency session,
@@ -118,6 +140,14 @@ public struct PackageAnswerScope {
     public func matchConditions(_ conditions: AnyValue, readers: [String: ConditionReader] = [:]) throws -> Bool {
         if let state { return try state.match(conditions, readers: readers) }
         return try match?(conditions, readers) ?? false
+    }
+
+    /// Reads what a condition's `valueFrom` reads, as `PackageEvaluationScope.read` does, with
+    /// no value for a source that has none. A read that cannot be answered fails the whole
+    /// evaluation as a condition does: it is thrown, and every later call throws it again.
+    public func read(_ source: AnyValue) throws -> AnyValue? {
+        if let state { return try state.read(source) }
+        return try reader?(source)
     }
 }
 
@@ -134,6 +164,18 @@ final class PackageAnswerState {
             let matched = try packageConditionsAreMatched(conditions, options: options, readers: readers)
             try options.dependencies.session.throwIfFatal()
             return matched
+        } catch {
+            failure = error
+            throw error
+        }
+    }
+
+    func read(_ source: AnyValue) throws -> AnyValue? {
+        if let failure { throw failure }
+        do {
+            let value = try packageRead(source, options: options)
+            try options.dependencies.session.throwIfFatal()
+            return value
         } catch {
             failure = error
             throw error

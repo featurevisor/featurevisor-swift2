@@ -20,7 +20,7 @@ final class ConditionsTodayConformanceTests: XCTestCase {
     func testEveryCaseThroughTheConditionMatcher() throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "conformance/conditions-today.json"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: data)
-        XCTAssertEqual(fixture.version, 1)
+        XCTAssertEqual(fixture.version, 2)
         XCTAssertEqual(fixture.cases.count, 168)
         let reader = InstanceEvaluationDataProvider(datafile: TestFixtures.basicDatafile(), reportDiagnostic: { _ in })
         for testCase in fixture.cases {
