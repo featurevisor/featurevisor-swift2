@@ -211,6 +211,14 @@ enum JSON {
         private var count = 0
         private static var capacity: Int { 512 }
 
+        /// What was worked out for a node, or nil when nothing was.
+        func peek(_ node: Node) -> Value? {
+            let at = JSON.storageNumber(node)
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[at]?.first(where: { JSON.sameStorage($0.node, node) })?.value
+        }
+
         func value(_ node: Node, _ make: () -> Value) -> Value {
             let at = JSON.storageNumber(node)
             lock.lock()

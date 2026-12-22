@@ -100,6 +100,8 @@ public final class SchemaHandle: @unchecked Sendable {
         let excluded: Bool
         /// The field's value in a view, as the rules read it.
         let value: AnyValue?
+        /// Whether an object the field sits in is read only.
+        var readOnly = false
     }
 
     /// How often defaults are read again under what they gave. Two that depend on each other never settle.
@@ -502,7 +504,10 @@ public final class SchemaHandle: @unchecked Sendable {
                 Engine.report(run, at, .required, Engine.missingParams(name, located.dependentOn))
             }
         } else if let read = located.value {
-            located.validate(read, run, Position(path: [], lookup: located.lookup, around: located.around))
+            // A value of an open object carries its key in its issues, as validating the whole value does.
+            let position = Position(path: [], lookup: located.lookup, around: located.around)
+            if case .key(let name)? = steps.last, located.lookup.mpath.last == "*" { position.openKey = name }
+            located.validate(read, run, position)
         }
         if !located.excluded, let whole = located.whole { entriesAround(whole, run) }
         // Last, once mutations have named their issues.
@@ -565,6 +570,17 @@ public final class SchemaHandle: @unchecked Sendable {
         return checks
     }
 
+    /// Whether a field is one the value's rules have now, under the mutations that match, so none of a variant
+    /// the context does not offer asks an API, as none behind a rule issue does.
+    private func applies(_ located: Located, _ run: Run) -> ([PathKey]) -> Bool {
+        let walk = Store.Walk(value: located.value, from: 0, adjust: Adjust(match: run.match, memo: run.matches))
+        return { [store] path in
+            if path.isEmpty { return true }
+            guard let field = Store.locate(store, located.node, Paths.steps(path), mpath: located.lookup.mpath, scopes: located.lookup.scopes, walk: walk) else { return false }
+            return !field.excluded
+        }
+    }
+
     /// The concrete paths a check's steps reach in a value, with the value at each.
     private static func expand(_ value: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ path: [PathKey], into found: inout [([PathKey], AnyValue)]) {
         guard let value else { return }
@@ -599,13 +615,14 @@ public final class SchemaHandle: @unchecked Sendable {
         var slots: [[SchemaIssue]] = []
         // Checks on one place run in the order given, lookups first, and stop at the first that fails.
         var failed = Set<String>()
+        let applies = applies(located, run)
         for check in checks {
             // An issue in a field the check reads holds back every target.
             if check.reads.contains(where: { read in readIssues.contains { Paths.matches($0.path, read) } }) { continue }
             var targets: [([PathKey], AnyValue)] = []
             // A check sees what the rules do, so none runs for a field that is excluded or blank.
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
-            for target in targets where !Self.blocked(target.0, ruleIssues) {
+            for target in targets where !Self.blocked(target.0, ruleIssues) && applies(target.0) {
                 let place = Self.place(target.0)
                 if failed.contains(place) { continue }
                 slots.append([])
@@ -618,7 +635,12 @@ public final class SchemaHandle: @unchecked Sendable {
                     case .pass?: break
                     case .fail(let params)?:
                         failed.insert(place)
-                        slots[slot] = report(run, located, .refine, check, target.0, given: params)
+                        if params.values.allSatisfy(Self.isJSON) {
+                            slots[slot] = report(run, located, .refine, check, target.0, given: params)
+                        } else {
+                            store.checkFailed(key, check: check.key, path: check.path, CheckFailure("A check's params hold a value that is not JSON."))
+                            slots[slot] = report(run, located, .refineError, check, target.0)
+                        }
                     case nil:
                         failed.insert(place)
                         slots[slot] = report(run, located, .refineError, check, target.0)
@@ -647,15 +669,18 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     private func runChecksAsync(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) async throws -> SchemaResult {
+        // An already cancelled task calls no check that can answer later.
+        try Task.checkCancellation()
         let ruleIssues = run.issues
         let (info, readIssues) = checkInput(located, given: given, run: run)
         // Each check's issues keep their place, whatever order answers arrive in.
         var jobs: [(Check, ([PathKey], AnyValue))] = []
+        let applies = applies(located, run)
         for check in checks {
             if check.reads.contains(where: { read in readIssues.contains { Paths.matches($0.path, read) } }) { continue }
             var targets: [([PathKey], AnyValue)] = []
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
-            for target in targets where !Self.blocked(target.0, ruleIssues) { jobs.append((check, target)) }
+            for target in targets where !Self.blocked(target.0, ruleIssues) && applies(target.0) { jobs.append((check, target)) }
         }
         typealias Outcome = CheckOutcome
         // The places the jobs reach, each with its jobs in the order given: a place runs them one after
@@ -679,8 +704,8 @@ public final class SchemaHandle: @unchecked Sendable {
                         let outcome: Outcome
                         do {
                             switch runner {
-                            case .refine(.sync(let test)): outcome = Self.settled(try test(target.1, info))
-                            case .refine(.async(let test)): outcome = Self.settled(try await test(target.1, info))
+                            case .refine(.sync(let test)): outcome = try Self.settled(try test(target.1, info))
+                            case .refine(.async(let test)): outcome = try Self.settled(try await test(target.1, info))
                             case .lookup(.sync(let lookup)): outcome = Self.found(try lookup(target.1, info)) ? .passed : .failed([:])
                             case .lookup(.async(let lookup)): outcome = Self.found(try await lookup(target.1, info)) ? .passed : .failed([:])
                             }
@@ -724,10 +749,22 @@ public final class SchemaHandle: @unchecked Sendable {
     /// What a check answered, in the terms the issues are made from.
     private enum CheckOutcome: Sendable { case passed, failed([String: AnyValue]), error(String), skipped }
 
-    private static func settled(_ answer: CheckAnswer) -> CheckOutcome {
+    private static func settled(_ answer: CheckAnswer) throws -> CheckOutcome {
         switch answer {
         case .pass: return .passed
-        case .fail(let params): return .failed(params)
+        case .fail(let params):
+            // Params are held to JSON values, so a number JSON cannot hold fails the check closed.
+            guard params.values.allSatisfy(isJSON) else { throw CheckFailure("A check's params hold a value that is not JSON.") }
+            return .failed(params)
+        }
+    }
+
+    private static func isJSON(_ value: AnyValue) -> Bool {
+        switch value {
+        case .double(let number): return number.isFinite
+        case .array(let items): return items.allSatisfy(isJSON)
+        case .object(let object): return object.values.allSatisfy(isJSON)
+        default: return true
         }
     }
 
@@ -792,6 +829,17 @@ public final class SchemaHandle: @unchecked Sendable {
 
     // MARK: Fields
 
+    /// The handle for one key of an object, whatever it holds, such as `a.b` or `2024`, which a path would read otherwise.
+    public func fieldNamed(_ key: String) -> SchemaHandle { child(key) }
+
+    /// A key as a path writes it: as it is where a path reads it so, and quoted in brackets where not.
+    public static func path(forKey key: String) -> String { Paths.joinKey("", key) }
+
+    /// The handle for a row of a list by its index, such as `field(1)`.
+    public func field(_ index: Int) -> SchemaHandle {
+        field(String(index))
+    }
+
     /// The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`.
     public func field(_ path: String) -> SchemaHandle {
         handle(path) { Paths.parse(path) }
@@ -853,9 +901,9 @@ public final class SchemaHandle: @unchecked Sendable {
             let described = { [self, store] (match: Matcher?, read: Reader?) -> Described? in
                 let walk = plainWalk(match)
                 guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
-                guard reads || walk != nil else { return Described(node: field.node, required: field.required, excluded: field.excluded, value: nil) }
+                guard reads || walk != nil else { return Described(node: field.node, required: field.required, excluded: field.excluded, value: nil, readOnly: field.readOnly) }
                 return Described(node: Views.resolveTree(field.node, nil, walk?.adjust ?? .unchanged, store, read: reads ? read : nil, open: true),
-                                 required: field.required, excluded: field.excluded, value: nil)
+                                 required: field.required, excluded: field.excluded, value: nil, readOnly: field.readOnly)
             }
             // What its keywords read, and the mutations that read the context alone, follow the context
             // around it, with no condition that reads the input matched.
@@ -868,7 +916,7 @@ public final class SchemaHandle: @unchecked Sendable {
             guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
             return Described(
                 node: Views.resolveTree(field.node, field.value, adjust, store, read: reads ? read : nil, around: field.around, open: open || field.open),
-                required: field.required, excluded: field.excluded, value: field.value
+                required: field.required, excluded: field.excluded, value: field.value, readOnly: field.readOnly
             )
         }
     }
@@ -956,10 +1004,14 @@ public final class SchemaHandle: @unchecked Sendable {
     public func dependents(_ path: String) -> [String] {
         let index = derive("dependents", otherwise: [String: [String]](), describes: false) { _ in Views.dependentsOf(written(), store) }
         let (read, indexes) = Views.canonicalRead(Paths.parse(path))
-        var found = index[read] ?? []
-        // What a check in code or an option source reads makes its field one to validate again.
-        for check in checkReads() where check.read == read && check.target != read && !found.contains(check.target) { found.append(check.target) }
-        return found.map { Views.placeIndexes($0, read, indexes) }
+        var found = (index[read] ?? []).map { Views.placeIndexes($0, read, indexes) }
+        // What a check in code or an option source reads makes its field one to validate again. A check reads
+        // every row its reads name, so its field stays every row's, and one that reads its own field across
+        // rows, such as a unique email, makes the other rows' fields dependents.
+        for check in checkReads() where check.read == read && (check.target != read || check.target.contains("[]")) && !found.contains(check.target) {
+            found.append(check.target)
+        }
+        return found
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input and
@@ -969,11 +1021,11 @@ public final class SchemaHandle: @unchecked Sendable {
     public var progress: SchemaProgress {
         derive("progress", otherwise: SchemaProgress(required: [], missing: []), describes: false) { _ in
             guard let root = store.resolve(key) else { return SchemaProgress(required: [], missing: []) }
-            return store.read(key, context: view?.context) { _, match, _ in
+            return store.read(key, context: view?.context) { _, match, read in
                 let adjust = Adjust(match: match)
                 let walk = view.map { Store.Walk(value: valuesOf($0, .object(root.node), adjust), from: $0.from, adjust: adjust) }
                 guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return SchemaProgress(required: [], missing: []) }
-                return Views.progressOf(field.node, view == nil ? .object([:]) : field.value, adjust, store)
+                return Views.progressOf(field.node, view == nil ? .object([:]) : field.value, adjust, store, read: read)
             }
         }
     }
@@ -1036,7 +1088,11 @@ public final class SchemaHandle: @unchecked Sendable {
         let constraints = self.fieldConstraints
         func keep(_ key: String, _ value: AnyValue?) {
             let optional = !(constraints[key]?.required ?? false)
-            if value != .null, let own = child(key).start(value, above, written: written, optional: optional) { values[key] = own }
+            let handle = child(key)
+            // An optional object saved with no value, as a form keeps an untouched group, starts as one nothing
+            // was saved for, as validating reads it as absent.
+            let saved = optional && handle.readsAsNothing(value) ? nil : value
+            if saved != .null, let own = handle.start(saved, above, written: written, optional: optional) { values[key] = own }
         }
         let keys = fieldKeys
         let object = JSON.object(given)
@@ -1048,9 +1104,27 @@ public final class SchemaHandle: @unchecked Sendable {
         return given != nil || (!optional && !values.isEmpty) ? .object(values) : nil
     }
 
+    /// Whether a saved value is an object that holds no value, as an untouched group does: empty, or with
+    /// every value blank as reading reads it. An excluded field's value is a value, since it starts with it
+    /// for when it applies.
+    private func readsAsNothing(_ saved: AnyValue?) -> Bool {
+        guard case .object(let object)? = saved else { return false }
+        if object.isEmpty { return true }
+        guard store.readsInput(key) else { return false }
+        let node: AnyValue? = derive("node", otherwise: nil, describes: true) { $0?.node }
+        let read = Reading(.unchanged, store, keepExcluded: true).read(node, saved!)
+        if case .object(let left)? = read ?? saved { return left.isEmpty }
+        return false
+    }
+
     /// Its annotations, over those of a schema its field references.
     public var annotations: [String: AnyValue] {
-        derive("annotations", otherwise: [:]) { Derived.annotations($0?.node, store) }
+        derive("annotations", otherwise: [:]) { described in
+            var annotations = Derived.annotations(described?.node, store)
+            // An object that is read only makes its fields read only.
+            if described?.readOnly == true { annotations["readOnly"] = .bool(true) }
+            return annotations
+        }
     }
 
     /// The keys of an object's fields, in its `order`.
@@ -1100,24 +1174,33 @@ public final class SchemaHandle: @unchecked Sendable {
     /// adds an item. A name given again adds an item to a list, and takes the place of the value before
     /// for any other field. A name the schema has no field for is left out.
     public func fromFormData(_ data: [URLQueryItem], context: Context? = nil) -> AnyValue {
-        let handle = context.map { inContext($0) } ?? self
-        var value = handle.readForm(data)
-        // Mutations can bring fields a form posts, such as a variant for business accounts, so it is
-        // read again under a view of what it read, until two readings agree.
-        guard store.holdsMutations(key) else { return value }
+        // It starts from no input at its own place, whatever a view holds there, so a body reads the same
+        // however it is reached. Around a field of a view, the view's input stays.
+        var reading = made(nil, context).readForm(data, rows: nil)
+        // Mutations can bring fields a form posts, and the variant a value chooses says how a field several
+        // share reads, so it is read again under a view of what it read, until a reading comes back.
+        guard store.readsFormAgain(key) else { return reading.value }
+        var seen = [JSON.canonicalText(reading.value)]
         for _ in 1..<Self.maxStartingRounds {
-            let next = withInput(value, context: context).readForm(data)
-            if JSON.same(next, value) { break }
-            value = next
+            reading = made(reading.value, context).readForm(data, rows: reading.rows)
+            let text = JSON.canonicalText(reading.value)
+            if seen.contains(text) { break }
+            seen.append(text)
         }
-        return value
+        return reading.value
     }
 
-    /// What a form posted, read by this handle's node, with every variant's fields.
-    private func readForm(_ data: [URLQueryItem]) -> AnyValue {
-        // The data says which variant it is, whatever a view's values do.
-        let node = derive("form", otherwise: nil, describes: false) { _ in describe(reads: store.readsValues(key), open: true)?.node }
-        return FormData.read(node, data, store)
+    /// What a form posted, read in this handle's view, whose input is the last reading: each name is found
+    /// as validating walks to it, under the mutations that match the last reading and the context, in the
+    /// variant it chooses. `rows` says where the last reading's rows sit.
+    private func readForm(_ data: [URLQueryItem], rows: FormData.RowPlaces?) -> FormData.Reading {
+        guard let view, let root = store.resolve(key) else { return FormData.Reading(value: .object([:])) }
+        return store.read(key, context: view.context) { _, match, read in
+            let adjust = Adjust(match: match)
+            let walk = Store.Walk(value: valuesOf(view, .object(root.node), adjust), from: view.from, adjust: adjust)
+            guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return FormData.Reading(value: .object([:])) }
+            return FormData.read(field.node, data, store, FormData.Walk(value: field.value, adjust: adjust, rows: rows, read: store.readsValues(key) ? read : nil))
+        }
     }
 
     /// The same handle under a context: a view of its own values, or of nothing outside one.
@@ -1200,12 +1283,11 @@ public final class SchemaHandle: @unchecked Sendable {
     /// Calls back when the datafile changes this handle's schema, until unsubscribed.
     public func subscribe(_ listener: @escaping @Sendable () -> Void) -> FeaturevisorUnsubscribe {
         let store = self.store
-        let key = self.key
-        let version = VersionBox(store.version(key))
-        // The store is the handle's own, so this works for as long as the handle lives.
-        return store.listen {
-            let next = store.version(key)
-            guard !version.update(next) else { return }
+        let version = VersionBox(.string(self.version))
+        // The store is the handle's own, so this works for as long as the handle lives. It calls back when
+        // `version` changes: a datafile that changes the schema, or a context or sticky change its rules read.
+        return store.listen { [self] in
+            guard !version.update(.string(self.version)) else { return }
             listener()
         }
     }

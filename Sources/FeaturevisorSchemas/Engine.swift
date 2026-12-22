@@ -123,6 +123,15 @@ final class Position {
     var title: String?
     /// For a list's item without a title of its own, the list's, which its issues carry instead.
     var listTitle: String?
+    /// For a field's handle on a value of an open object, its key, which no step of the position says.
+    var openKey: String?
+
+    /// For a value of an open object, its key, which every issue about the value carries in its params.
+    var valueKey: String? {
+        if let openKey { return openKey }
+        if messageStep == "*", case .key(let key)? = step { return key }
+        return nil
+    }
     /// An issue entry's `message`, the field's own, which the schema's scopes can replace.
     var own: String?
     /// The object the field sits in, whose fields a lookup's key can read.
@@ -164,6 +173,7 @@ final class Position {
         spare.scopes = scopes
         spare.title = nil
         spare.listTitle = nil
+        spare.openKey = nil
         spare.own = nil
         spare.move(step, mpath: mpath, around: around)
         return spare
@@ -260,6 +270,10 @@ enum Engine {
         done.wait()
     }
 
+    /// Marks the node of an open object's values where it allows any, which no rule judges.
+    static let anyValueKey = "\u{0}any"
+    static let anyValue: AnyValue = .object([anyValueKey: .bool(true)])
+
     /// Where a reference keeps what mutations of the nodes around it change for this use of the schema.
     static let overrides = "\u{0}overrides"
 
@@ -277,6 +291,8 @@ enum Engine {
         var params = params
         // The field's title, so a message can say `{title} is required`.
         if let title = at.title ?? at.listTitle { params["title"] = .string(title) }
+        // An open object's value's key, so a message can name which, never over a key of the issue's own.
+        if let key = at.valueKey, params["key"] == nil { params["key"] = .string(key) }
         let message = Messages.choose(code, params, at.path, at.lookup, run.sources, own: own)
         run.issues.append(SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil))
     }
@@ -1075,9 +1091,10 @@ enum Engine {
                 return JSON.lists(found, key)
             }
             let node = JSON.object(current) ?? [:]
-            // Which variant it is, is always asked for, and a variant can ask for its own fields.
-            if Variants.of(node, resolve)?.key == key { at.append(.string("oneOf")) }
-            else if !asks(node), branchWith(node, asks) != nil { at += [.string("oneOf"), anyBranch] + list }
+            // Which variant it is, is always asked for while there are variants, so only a change to which branches
+            // there are is about it, never one inside a branch. A variant can ask for its own fields.
+            if Variants.of(node, resolve)?.key == key { return (at + [.string("oneOf"), anyBranch], false) }
+            if !asks(node), branchWith(node, asks) != nil { at += [.string("oneOf"), anyBranch] + list }
             else { at += list }
         } else if issue.code == .additionalProperties, let last = path.last {
             at += [.string("properties"), .string(last.description)]
@@ -1095,6 +1112,8 @@ enum Engine {
     /// sets the list is about all of it.
     private static func asksFor(_ operation: Node, _ rule: [AnyValue], _ issue: SchemaIssue) -> Bool {
         guard issue.code == .required else { return true }
+        // A change to which branches there are is about the field that tells them apart, whatever it does.
+        if rule.last == anyBranch { return true }
         let path = JSON.array(operation["path"]) ?? []
         if let own = JSON.array(operation["own"]) { return JSON.lists(.array(own), JSON.string(issue.params["dependentOn"] ?? issue.params["key"]) ?? "") }
         return path.count < rule.count || operation["op"] == .string("set") || operation["value"] == issue.params["key"]
@@ -1433,7 +1452,7 @@ enum Engine {
         "type", "schema", "oneOf", "format", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
         "multipleOf", "minLength", "maxLength", "pattern", "items", "minItems", "maxItems", "uniqueItems", "properties",
         "required", "dependentRequired", "additionalProperties", "excluded", "blank", "trim", "messages", "annotations",
-        "mutations", "issues", "hash", overrides,
+        "mutations", "issues", "hash", overrides, anyValueKey,
     ]
 
     /// The keywords that hold a list, so anything else in one is from a newer release, such as a read.
@@ -1499,6 +1518,7 @@ enum Engine {
 
     private static func compileKnownNode(_ value: AnyValue, _ resolve: Resolver) -> Validator {
         guard case .object(let node) = value else { return { _, _, _ in } }
+        if node[anyValueKey] != nil { return { _, _, _ in } }
         // A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
         if let unsupported = unsupportedKeyword(node) {
             return { _, run, at in

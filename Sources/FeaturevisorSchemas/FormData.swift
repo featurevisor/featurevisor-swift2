@@ -196,12 +196,12 @@ enum FormData {
     }
 
     /// Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
-    private static func keepRow(_ root: Draft, _ steps: [Paths.Step], _ node: AnyValue?, _ resolve: Resolver) {
-        guard let node else { return }
+    private static func keepRow(_ root: Draft, _ steps: [Paths.Step], _ find: ([Paths.Step]) -> Store.Location?, _ resolve: Resolver) {
         for end in stride(from: steps.count - 1, through: 0, by: -1) {
             guard case .index = steps[end] else { continue }
             let row = Array(steps[...end])
-            if let located = Store.locate(resolve, node, row), Derived.isObjectNode(Engine.resolveNode(located.node, resolve)) {
+            // A row that can be null is the object of its other branch.
+            if let located = find(row), let rules = Engine.resolveNode(located.node, resolve), Derived.isObjectNode(Derived.nonNullBranch(rules, resolve)) {
                 set(root, row, Draft(map: ()), keep: true)
                 return
             }
@@ -234,13 +234,13 @@ enum FormData {
     /// at every depth, so an object nothing was sent for holds them too, unless it is one of the objects
     /// around it, as in a schema that references itself. An optional one is filled only when that is all
     /// it requires, so one that needs a text field stays absent. `above` names those objects.
-    private static func settle(_ node: AnyValue?, _ draft: Draft, _ resolve: Resolver, above: [String] = [], absent: Bool = false, depth: Int = 0) -> AnyValue {
+    private static func settle(_ node: AnyValue?, _ draft: Draft, _ resolve: Resolver, _ adjust: Adjust, above: [String] = [], absent: Bool = false, depth: Int = 0) -> AnyValue {
         let at = shallow(draft)
-        let rules = Engine.resolveNode(node, resolve, at).flatMap { Derived.nonNullBranch($0, resolve, at) }
+        let rules = rulesFor(node, at, resolve, adjust)
         if draft.isList {
             let items = rules?["type"] == .string("array") ? rules?["items"] : nil
             guard depth < Engine.maxValueDepth else { return plain(draft) }
-            return .array(draft.rows.map { settle(items, $0, resolve, above: above, depth: depth + 1) })
+            return .array(draft.rows.map { settle(items, $0, resolve, adjust, above: above, depth: depth + 1) })
         }
         guard let fields = draft.map, let rules, depth < Engine.maxValueDepth else { return plain(draft) }
         let own = identity(rules)
@@ -250,25 +250,94 @@ enum FormData {
         let required = (JSON.array(rules["required"]) ?? []).compactMap(JSON.string)
         var value: Node = [:]
         for (key, field) in fields {
-            value[key] = settle(JSON.entry(properties, key) ?? rules["additionalProperties"], field, resolve, above: inside, depth: depth + 1)
+            value[key] = settle(JSON.entry(properties, key) ?? rules["additionalProperties"], field, resolve, adjust, above: inside, depth: depth + 1)
         }
         for key in JSON.sorted(properties.keys) where value[key] == nil {
+            // Only a box reads unticked as false. A yes or no question nobody answered is missing.
+            if Derived.renderAs(properties[key], resolve) == .boolean { value[key] = .bool(false); continue }
             switch fieldType(properties[key], resolve) {
-            case "boolean": value[key] = .bool(false)
             case "array" where required.contains(key): value[key] = .array([])
-            case "object":
-                let filled = JSON.object(settle(properties[key], Draft(map: ()), resolve, above: inside, absent: true, depth: depth + 1)) ?? [:]
-                // An optional object is filled only when what it fills in is all it needs, so one with a
-                // required text field nobody sent stays absent rather than failing.
-                let needs = Engine.resolveNode(properties[key], resolve).flatMap { Derived.nonNullBranch($0, resolve) }?["required"]
-                if !filled.isEmpty, required.contains(key) || JSON.array(needs) == nil
-                    || (JSON.array(needs) ?? []).allSatisfy({ name in JSON.string(name).map { filled[$0] != nil } ?? false }) {
-                    value[key] = .object(filled)
-                }
+            case "object" where required.contains(key):
+                let filled = JSON.object(settle(properties[key], Draft(map: ()), resolve, adjust, above: inside, absent: true, depth: depth + 1)) ?? [:]
+                if !filled.isEmpty { value[key] = .object(filled) }
             default: break
             }
         }
         return .object(value)
+    }
+
+    /// The rules a node has for a value: with the mutations that match it applied, through references, the
+    /// variant the value chooses and a nullable one's other branch, as validating walks them.
+    private static func rulesFor(_ node: AnyValue?, _ value: AnyValue, _ resolve: Resolver, _ adjust: Adjust) -> Node? {
+        var current: AnyValue? = adjust(node, value)
+        for _ in 0...Engine.maxReferenceDepth {
+            guard let map = JSON.object(current) else { return nil }
+            let next: Node?
+            if JSON.string(map["schema"]) != nil { next = Engine.referenceOf(map, resolve) }
+            else { next = Variants.variantFor(map, value, resolve) ?? Derived.nullableOf(map, resolve, value) }
+            guard let next else { return map }
+            current = adjust(.object(next), value)
+        }
+        return nil
+    }
+
+    /// Where each row a reading kept sits once its list is numbered from 0, by the index it was posted
+    /// under, so the next reading finds each row's value.
+    struct RowPlaces {
+        var keys: [String: RowPlaces]?
+        var order: [Int]?
+        var at: [Int: RowPlaces] = [:]
+    }
+
+    private static func placesOf(_ draft: Draft) -> RowPlaces? {
+        if draft.isList {
+            var places = RowPlaces(order: [], at: [:])
+            for index in (draft.indexed ?? [:]).keys.sorted() {
+                places.order!.append(index)
+                if let inner = placesOf(draft.indexed![index]!) { places.at[index] = inner }
+            }
+            return places
+        }
+        guard let map = draft.map else { return nil }
+        var keys: [String: RowPlaces] = [:]
+        for (key, child) in map { if let inner = placesOf(child) { keys[key] = inner } }
+        return keys.isEmpty ? nil : RowPlaces(keys: keys)
+    }
+
+    /// A name's steps with each index as the place its row has in the last reading, whose rows are numbered
+    /// from 0, so the row's value is found. A row the last reading did not keep reads as any row does.
+    private static func placedSteps(_ steps: [Paths.Step], _ places: RowPlaces?) -> [Paths.Step] {
+        var at = places
+        return steps.map { step in
+            switch step {
+            case .key(let key):
+                at = at?.keys?[key]
+                return step
+            case .index(let index):
+                let order = at?.order
+                let position = order?.firstIndex(of: index)
+                at = at?.at[index]
+                guard let position else { return order == nil ? step : .items }
+                return position == index ? step : .index(position)
+            default:
+                at = nil
+                return step
+            }
+        }
+    }
+
+    /// How a reading finds each name's field: by the last reading's value, the mutations it matches and what keywords read.
+    struct Walk {
+        var value: AnyValue?
+        var adjust: Adjust
+        var rows: RowPlaces?
+        var read: Reader?
+    }
+
+    /// What a reading gives: the value, and where its rows sit, for reading again.
+    struct Reading {
+        var value: AnyValue
+        var rows: RowPlaces?
     }
 
     /// Reads names and texts in the order a browser posts them by a schema's types: names such as
@@ -277,14 +346,23 @@ enum FormData {
     /// text, and names the schema does not describe are left out, as is any that would reach an object's
     /// prototype. A list's rows come in index order, numbered from 0, so a form that removed a row reads
     /// the rest in order, and every row posted stays: a row whose inputs were all empty is an empty
-    /// object, and an empty string named by its index in a list of values is an empty string.
-    static func read(_ node: AnyValue?, _ data: [URLQueryItem], _ resolve: Resolver) -> AnyValue {
+    /// object, and an empty string named by its index in a list of values is an empty string. Each name is
+    /// found as validating walks to it: every row and open value under the mutations its own value brings.
+    static func read(_ node: AnyValue?, _ data: [URLQueryItem], _ resolve: Resolver, _ walk: Walk) -> Reading {
         let result = Draft(map: ())
+        let find: ([Paths.Step]) -> Store.Location? = { steps in
+            guard let node, var found = Store.locate(resolve, node, placedSteps(steps, walk.rows), walk: Store.Walk(value: walk.value, from: 0, adjust: walk.adjust)) else { return nil }
+            // A node as a form reads its text: with what its keywords read answered, such as a list of choices.
+            if let read = walk.read, let object = JSON.object(found.node), !Keywords.names(object).isEmpty {
+                found.node = .object(Keywords.describe(object, read, found.around))
+            }
+            return found
+        }
         for item in data {
             let raw = item.value ?? ""
             var steps = Paths.parse(item.name)
             if steps.isEmpty || steps.count > maxSteps || steps.contains(where: { if case .key(let key) = $0 { return unsafeKeys.contains(key) } else { return false } }) { continue }
-            guard let node, var field = Store.locate(resolve, node, steps) else { continue }
+            guard var field = find(steps) else { continue }
 
             if raw.isEmpty {
                 // Clearing a nullable field is how a form sets it to null.
@@ -294,7 +372,7 @@ enum FormData {
                     // A list's item is a value, so an empty one keeps its place.
                     set(result, steps, Draft(leaf: .string("")))
                 } else {
-                    keepRow(result, steps, node, resolve)
+                    keepRow(result, steps, find, resolve)
                 }
                 continue
             }
@@ -302,12 +380,13 @@ enum FormData {
             // A name given several times, or written `tags[]`, fills an array field.
             if Engine.resolveNode(field.node, resolve)?["type"] == .string("array"), steps.last != .items {
                 steps.append(.items)
-                guard let items = Store.locate(resolve, node, steps) else { continue }
+                guard let items = find(steps) else { continue }
                 field = items
             }
             set(result, steps, Draft(leaf: readText(raw, fieldType(field.node, resolve))))
         }
-        return settle(node, result, resolve)
+        let places = placesOf(result)
+        return Reading(value: settle(node, result, resolve, walk.adjust), rows: places)
     }
 
     /// Keys that lead to an object's prototype, which no name a form posts may reach.

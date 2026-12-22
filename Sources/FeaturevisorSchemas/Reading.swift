@@ -48,9 +48,14 @@ final class Reading {
     private var differs = false
     private var settling = false
 
-    init(_ adjust: Adjust, _ resolve: Resolver) {
+    /// Whether excluded fields, and those of variants the value is not, stay, so what is left out is only
+    /// what holds no value, as a saved record is judged.
+    private let keepExcluded: Bool
+
+    init(_ adjust: Adjust, _ resolve: Resolver, keepExcluded: Bool = false) {
         self.adjust = adjust
         self.resolve = resolve
+        self.keepExcluded = keepExcluded
     }
 
     // MARK: Words
@@ -190,7 +195,7 @@ final class Reading {
         for (key, given) in value {
             let own = properties.flatMap { JSON.entry($0, key) }
             guard let field = own ?? node["additionalProperties"], JSON.object(field) != nil else { continue }
-            var absent = Reading.isExcluded(field)
+            var absent = (!keepExcluded && Reading.isExcluded(field))
                 || (Reading.isBlank(given) && Engine.resolveNode(field, resolve)?["blank"] == .string("absent"))
             var found: AnyValue?
             if !absent {
@@ -215,7 +220,7 @@ final class Reading {
             let variant = found.settle(object, found.chosen(value), resolve)
             // Fields of a variant the value is not are left over from another choice, as an excluded one is.
             var own = value
-            let stray = Variants.strayFields(object, value, resolve)
+            let stray = keepExcluded ? [] : Variants.strayFields(object, value, resolve)
             if !stray.isEmpty, case .object(var copy) = value {
                 for key in stray { copy[key] = nil }
                 own = .object(copy)

@@ -44,22 +44,24 @@ enum Derived {
         return (JSON.array(resolved["oneOf"]) ?? []).contains { takesNull($0, resolve, depth: depth + 1) }
     }
 
-    /// Whether a choice is between booleans, such as `const: true` for accepting terms.
-    private static func isBooleanChoice(_ values: [AnyValue]?) -> Bool {
+    /// Whether choices are a box to tick: booleans, null aside, with one answer, such as `const: true` for
+    /// accepting terms. Two answers, `true` and `false`, are a yes or no question, which no unticked box can answer.
+    private static func isBox(_ values: [AnyValue]?) -> Bool {
         guard let values else { return false }
         var some = false
         for value in values {
             if case .bool = value { some = true } else if value != .null { return false }
         }
-        return some
+        return some && !(values.contains(.bool(true)) && values.contains(.bool(false)))
     }
 
-    /// Whether an input left empty fails a field's rules, as `required` tells a browser.
+    /// Whether an input left empty fails a field's rules, as `required` tells a browser. An unchecked box reads
+    /// as `false` and a required list with nothing chosen as `[]`, so each passes unless its rules say
+    /// otherwise, while a question nobody answered is missing.
     private static func emptyFails(_ rules: Node, _ resolve: Resolver) -> Bool {
-        if JSON.string(rules["type"]) == "boolean" { return false }
         if JSON.string(rules["type"]) == "array" { return (JSON.number(rules["minItems"]) ?? 0) > 0 }
-        let values = valuesOf(.object(rules), resolve)
-        return !isBooleanChoice(values) || !(values ?? []).contains(.bool(false))
+        guard let values = valuesOf(.object(rules), resolve) else { return JSON.string(rules["type"]) != "boolean" }
+        return !isBox(values) || !values.contains(.bool(false))
     }
 
     /// A length bound as an `Int`, kept in range so a huge one such as `1e30` cannot abort the process.
@@ -136,11 +138,11 @@ enum Derived {
         func collect(_ node: Node, _ prefix: String, _ ancestors: [String]) {
             guard ancestors.count <= Engine.maxReferenceDepth, let properties = JSON.object(node["properties"]) else { return }
             for (key, property) in properties {
-                let path = prefix + key
+                let path = Paths.joinKey(prefix, key)
                 if let found = read(property, JSON.lists(node["required"], key)) { result[path] = found }
                 guard let child = rulesTarget(property, resolve), isObjectNode(child.node) else { continue }
                 if let schema = child.schema, ancestors.contains(schema) { continue }
-                collect(child.node, path + ".", child.schema.map { ancestors + [$0] } ?? ancestors + [""])
+                collect(child.node, path, child.schema.map { ancestors + [$0] } ?? ancestors + [""])
             }
         }
         if let resolved = rulesTarget(node, resolve), isObjectNode(resolved.node) {
@@ -227,7 +229,7 @@ enum Derived {
         if let schema, seen.contains(schema) { return nil }
         let seen = schema.map { seen + [$0] } ?? seen
         if JSON.array(resolved["enum"]) != nil || resolved["const"] != nil || Engine.isConstList(resolved, resolve) {
-            return isBooleanChoice(valuesOf(.object(resolved), resolve)) ? .boolean : .select
+            return isBox(valuesOf(.object(resolved), resolve)) ? .boolean : .select
         }
         if JSON.array(resolved["oneOf"]) != nil {
             // A nullable field is what its other branch is.

@@ -301,4 +301,45 @@ final class ApiRoundTests: XCTestCase {
         XCTAssertEqual(handle.version, paid)
         XCTAssertFalse(paid.contains("enterprise") || paid.contains("paid"))
     }
+
+    func testAFieldCheckedAcrossRowsListsTheOtherRowsAndFieldTakesARowIndex() throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"object","properties":{"invites":{"type":"array","items":{"type":"object","properties":{"email":{"type":"string"},"name":{"type":"string"}}}}}}}"#)
+        let handle = s.get("a", options: HandleOptions(refine: [
+            Refinement("unique", path: "invites[].email", reads: ["invites[].email"], check: { _, _ in true }),
+        ]))
+        XCTAssertEqual(handle.dependents("invites.1.email"), ["invites[].email"])
+        XCTAssertEqual(handle.reads, ["invites[].email"])
+        XCTAssertEqual(handle.field("invites").field(1).path, "invites.1")
+        XCTAssertEqual(handle.field("invites").field(1).field("email").path, "invites.1.email")
+    }
+
+    func testNoCheckRunsInAVariantTheContextDoesNotOffer() throws {
+        let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"business":{"conditions":[{"attribute":"accountType","operator":"equals","value":"business"}]}},"schemas":{"a":{"hash":"a","type":"object","properties":{"name":{"type":"string"}},"required":[],"mutations":[{"key":"b","conditions":["business"],"operations":[{"op":"set","path":["properties","vat"],"value":{"type":"string"}}]}]}}}"#
+        let calls = Box<[String]>([])
+        for plan in ["personal", "business"] {
+            let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), context: ["accountType": .string(plan)], logLevel: .fatal))
+            let handle = Schemas(f).get("a", options: HandleOptions(refine: [Refinement("vat", path: "vat", check: { _, _ in calls.mutate { $0.append("vat \(plan)") }; return true })]))
+            _ = handle.validate(AnyValue.object(["name": .string("x"), "vat": .string("NL1")]))
+        }
+        XCTAssertEqual(calls.value, ["vat business"])
+    }
+
+    func testSubscribeFollowsTheVersionAContextChangeIncluded() throws {
+        let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{},"schemas":{"o":{"hash":"o","type":"object","properties":{"qty":{"type":"integer","maximum":10}},"required":[],"mutations":[{"key":"free","conditions":[{"attribute":"plan","operator":"equals","value":"free"}],"operations":[{"op":"set","path":["properties","qty","maximum"],"value":2}]}]}}}"#
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), context: ["plan": .string("pro")], logLevel: .fatal))
+        let handle = Schemas(f).get("o")
+        let calls = Box(0)
+        let stop = handle.subscribe { calls.mutate { $0 += 1 } }
+        f.setContext(["locale": .string("nl")])
+        XCTAssertEqual(calls.value, 0)
+        f.setContext(["plan": .string("free")])
+        XCTAssertEqual(calls.value, 1)
+        stop()
+    }
+
+    func testCheckParamsThatAreNotJSONFailTheCheckClosed() throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"string"}}"#)
+        let handle = s.get("a", options: HandleOptions(refine: [Refinement.answering("odd") { _, _ in .fail(params: ["n": .double(.nan)]) }]))
+        XCTAssertEqual(handle.validate(AnyValue.string("x")).issues.map(\.code), [.refineError])
+    }
 }

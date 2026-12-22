@@ -181,6 +181,70 @@ final class BuiltDatafileTests: XCTestCase {
         }
     }
 
+    func testReadsAndDescribesByTheValue() throws {
+        let section = try XCTUnwrap(expected()["byValue"]?.asObject())
+        for testCase in try XCTUnwrap(section["forms"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"])
+            var handle = schemas.get(object["schema"]?.asString() ?? "")
+            if let input = object["input"] { handle = handle.withInput(input) }
+            let value = handle.fromFormData(object["body"]?.asString() ?? "")
+            XCTAssertEqual(canonical(value), canonical(object["value"] ?? .null), "\(object["body"] ?? .null)")
+            let result = schemas.get(object["schema"]?.asString() ?? "").validate(value)
+            XCTAssertEqual(try issuesJSON(result), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "issues of \(object["body"] ?? .null)")
+        }
+        for testCase in try XCTUnwrap(section["fields"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"], context: object["context"]?.asObject())
+            var handle = schemas.get(object["schema"]?.asString() ?? "")
+            if let input = object["input"] { handle = handle.withInput(input) }
+            let name = object["field"]?.asString() ?? ""
+            let field = name.isEmpty ? handle : handle.field(name)
+            let label = "\(object["schema"] ?? .null) \(name)"
+            XCTAssertEqual(field.path, object["path"]?.asString(), "\(label) path")
+            XCTAssertEqual(field.renderAs?.rawValue, object["renderAs"]?.asString(), "\(label) renderAs")
+            let constraints: AnyValue = field.renderAs == .object ? .object(field.fieldConstraints.mapValues(Self.constraints)) : Self.constraints(field.constraints)
+            XCTAssertEqual(canonical(constraints), canonical(object["constraints"] ?? .null), "\(label) constraints")
+            XCTAssertEqual(canonical(.object(field.annotations)), canonical(object["annotations"] ?? .object([:])), "\(label) annotations")
+            XCTAssertEqual(field.reads, (object["reads"]?.asArray() ?? []).compactMap { $0.asString() }, "\(label) reads")
+            var dependents: [String: AnyValue] = [:]
+            for read in field.reads { dependents[read] = .array(field.dependents(read).sorted().map { .string($0) }) }
+            let wanted = (object["dependents"]?.asObject() ?? [:]).mapValues { AnyValue.array(($0.asArray() ?? []).compactMap { $0.asString() }.sorted().map { .string($0) }) }
+            XCTAssertEqual(canonical(.object(dependents)), canonical(.object(wanted)), "\(label) dependents")
+            XCTAssertEqual(
+                canonical(.object(["required": .array(field.progress.required.map { .string($0) }), "missing": .array(field.progress.missing.map { .string($0) })])),
+                canonical(object["progress"] ?? .null), "\(label) progress")
+            if let value = object["value"] {
+                XCTAssertEqual(try issuesJSON(field.validate(value)), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "\(label) issues")
+            }
+        }
+        for testCase in try XCTUnwrap(section["starts"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"])
+            let actual = schemas.get(object["schema"]?.asString() ?? "").startingValues(object["saved"])
+            XCTAssertEqual(canonical(actual ?? .null), canonical(object["startingValues"] ?? .null), "\(object["saved"] ?? .null)")
+        }
+    }
+
+    func testAVersionFollowsADatafileThatKeepsItsRevision() throws {
+        let section = try XCTUnwrap(expected()["keptRevision"]?.asObject())
+        let steps = try XCTUnwrap(section["steps"]?.asArray())
+        let first = try XCTUnwrap(steps.first?.asObject())
+        let f = createFeaturevisor(FeaturevisorOptions(
+            datafile: try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(first["datafile"]))),
+            context: section["context"]?.asObject() ?? [:], logLevel: .fatal))
+        let handle = Schemas(f).get(section["schema"]?.asString() ?? "")
+        var before = handle.version
+        for (index, step) in steps.enumerated() {
+            let object = try XCTUnwrap(step.asObject())
+            if index > 0 { XCTAssertTrue(f.setDatafile(try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(object["datafile"]))))) }
+            XCTAssertEqual(handle.version != before, object["versionChanged"] == .bool(true), "step \(index) version")
+            before = handle.version
+            XCTAssertEqual(canonical(.object(handle.fieldConstraints.mapValues(Self.constraints))), canonical(object["constraints"] ?? .null), "step \(index) constraints")
+            XCTAssertEqual(try issuesJSON(handle.validate(section["value"] ?? .null)), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "step \(index) issues")
+        }
+    }
+
     func testNamesTheCodesAndKindsTheFixtureNames() throws {
         let codes = try XCTUnwrap(expected()["codes"]?.asObject())
         XCTAssertEqual(IssueCode.all.map(\.rawValue).sorted(), (codes["issues"]?.asArray() ?? []).compactMap { $0.asString() }.sorted())

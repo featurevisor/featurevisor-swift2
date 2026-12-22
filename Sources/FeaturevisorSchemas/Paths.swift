@@ -33,6 +33,48 @@ enum Paths {
         !key.isEmpty && key != "*" && index(Substring(key)) == nil && !key.contains(where: { ".[]".contains($0) })
     }
 
+    /// The key in quotes at the start of `rest`, which begins at the opening quote, and what follows the
+    /// bracket that closes it, or nil where no bracket follows the closing quote. A backslash escapes the
+    /// next character, and double quotes read as JSON reads them.
+    private static func readQuoted(_ rest: Substring) -> (key: String, after: Substring)? {
+        guard let quote = rest.first else { return nil }
+        var index = rest.index(after: rest.startIndex)
+        while index < rest.endIndex {
+            let character = rest[index]
+            if character == "\\" {
+                index = rest.index(after: index)
+                if index < rest.endIndex { index = rest.index(after: index) }
+                continue
+            }
+            if character != quote { index = rest.index(after: index); continue }
+            let next = rest.index(after: index)
+            guard next < rest.endIndex, rest[next] == "]" else { return nil }
+            let inside = String(rest[rest.index(after: rest.startIndex)..<index])
+            var key = unescaped(inside)
+            if quote == "\"", let data = ("\"" + inside + "\"").data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(String.self, from: data) { key = decoded }
+            return (key, rest[rest.index(after: next)...])
+        }
+        return nil
+    }
+
+    /// Text with each backslash standing for the character after it.
+    private static func unescaped(_ text: String) -> String {
+        var out = ""
+        var escaped = false
+        for character in text {
+            if escaped || character != "\\" { out.append(character); escaped = false } else { escaped = true }
+        }
+        return out
+    }
+
+    /// A key after a path: by a dot, or quoted in brackets as JSON quotes text where a path would read the
+    /// key otherwise: an empty key, `*`, one with a dot or a bracket, or digits that read as an index.
+    static func joinKey(_ at: String, _ key: String) -> String {
+        if !readsAsKey(key) { return at + "[" + JSON.quote(key) + "]" }
+        return at.isEmpty ? key : at + "." + key
+    }
+
     /// A number after a dot or in brackets is an index, so `items.0` and `items[0]` are the same.
     static func parse(_ path: String) -> [Step] {
         // Without a bracket, a path is its dotted parts.
@@ -66,6 +108,12 @@ enum Paths {
             } else if character == "[" {
                 flush()
                 let rest = characters.dropFirst()
+                // A key in quotes in brackets is that key, whatever it holds.
+                if let quote = rest.first, quote == "\"" || quote == "'", let found = readQuoted(rest) {
+                    steps.append(.key(found.key))
+                    characters = found.after
+                    continue
+                }
                 let end = rest.firstIndex(of: "]")
                 let inside = end.map { rest[..<$0] } ?? rest
                 if inside.isEmpty { steps.append(.items) }
@@ -87,17 +135,25 @@ enum Paths {
 
     /// A handle's path, such as `items[].name`.
     static func format(_ steps: [Step]) -> String {
-        steps.map(\.part).joined(separator: ".").replacingOccurrences(of: ".[]", with: "[]")
+        var text = ""
+        for step in steps {
+            switch step {
+            case .key(let key): text = joinKey(text, key)
+            case .index(let index): text = text.isEmpty ? String(index) : text + "." + String(index)
+            case .items: text += "[]"
+            case .values: text = text.isEmpty ? "*" : text + ".*"
+            }
+        }
+        return text
     }
 
     /// A concrete path as a field name with dots, such as `items.0.name`.
     static func format(_ path: [PathKey]) -> String {
         var text = ""
-        for (position, step) in path.enumerated() {
-            if position > 0 { text.append(".") }
+        for step in path {
             switch step {
-            case .key(let key): text.append(key)
-            case .index(let index): text.append(String(index))
+            case .key(let key): text = joinKey(text, key)
+            case .index(let index): text = text.isEmpty ? String(index) : text + "." + String(index)
             }
         }
         return text

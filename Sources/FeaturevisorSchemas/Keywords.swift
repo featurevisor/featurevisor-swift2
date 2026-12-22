@@ -108,6 +108,13 @@ enum Keywords {
         return source["feature"] == nil ? variable : "\(variable) of feature \(JSON.stringify(source["feature"]))"
     }
 
+    /// Whether a source is a lookup keyed by a field of the object around, which has no value yet.
+    private static func waitsForKey(_ source: Node, _ around: AnyValue?) -> Bool {
+        guard JSON.object(source["lookup"]) != nil, let key = JSON.object(source["key"]), case .string(let path)? = key["input"] else { return false }
+        guard let found = Engine.readInput(around ?? .null, path) else { return true }
+        return found == .null
+    }
+
     /// Whether a value that was read can be a keyword's: a finite bound, a whole length or count, or a list.
     private static func fits(_ keyword: String, _ value: AnyValue) -> Bool {
         if keyword == "enum" { return JSON.array(value) != nil }
@@ -125,6 +132,13 @@ enum Keywords {
             var value = Keywords.source(source, read, around)
             if value == nil || value == .null {
                 let missing = source["ifMissing"]
+                // A form not filled in yet has no value for a field a lookup is keyed by, which is no fault of the
+                // schema's, so the limit waits for it, as an entry waits, and says nothing. A value `ifMissing`
+                // gives is what the author said to use without one.
+                if JSON.object(missing) == nil, waitsForKey(source, around) {
+                    resolved.rules[keyword] = nil
+                    continue
+                }
                 if missing == .string("skip") {
                     resolved.skipped.append((keyword, describe(source)))
                     resolved.rules[keyword] = nil

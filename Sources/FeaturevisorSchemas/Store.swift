@@ -29,7 +29,7 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// What a schema's rules say of it, worked out once per datafile and kept by what it is, then the
     /// schema's key, so nothing on the validation path makes text to look one up.
-    private enum Fact: Int, CaseIterable { case values, input, always, context, contextMutates, mutations, entries }
+    private enum Fact: Int, CaseIterable { case values, input, always, context, contextMutates, mutations, entries, formAgain }
     private var facts: (generation: Int, answers: [Fact: [String: Bool]]) = (0, [:])
 
     /// Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
@@ -93,6 +93,9 @@ final class Store: Resolver, @unchecked Sendable {
     /// Whether a schema has `issues` entries, which a view's field judges on the whole input.
     func holdsEntries(_ key: String) -> Bool { fact(.entries, key, Views.holdsEntries) }
 
+    /// Whether a schema has mutations or variants, so how its form data reads depends on what was read.
+    func readsFormAgain(_ key: String) -> Bool { fact(.formAgain, key, Views.readsFormAgain) }
+
     /// Whether a schema has mutations, so its form data is read again under what it read.
     func holdsMutations(_ key: String) -> Bool { fact(.mutations, key, Views.holdsMutations) }
 
@@ -134,7 +137,9 @@ final class Store: Resolver, @unchecked Sendable {
     /// or `close()` stops it. It belongs to the store, which a handle holds, so it works for as long as the handle lives.
     func listen(_ callback: @escaping @Sendable () -> Void) -> FeaturevisorUnsubscribe {
         let id = UUID()
-        let stop = f.on(.datafileSet) { _ in callback() }
+        // A datafile, a context or a sticky value can each change what a schema's version holds.
+        let stops = [EventName.datafileSet, .contextSet, .stickyFeaturesSet, .stickyVariablesSet].map { event in f.on(event) { _ in callback() } }
+        let stop: FeaturevisorUnsubscribe = { for stop in stops { stop() } }
         lock.locked { listeners[id] = stop }
         return { [weak self] in
             let stop = self?.lock.locked { self?.listeners.removeValue(forKey: id) } ?? nil
@@ -446,6 +451,8 @@ final class Store: Resolver, @unchecked Sendable {
         var around: AnyValue?
         /// Whether the field, or one it sits in, is excluded.
         var excluded: Bool
+        /// Whether an object the field sits in is read only, which makes the field read only too.
+        var readOnly = false
         /// Whether the path names no one value, outside a view or past `[]` or `*`, so any variant can be there.
         var open: Bool
     }
@@ -460,6 +467,14 @@ final class Store: Resolver, @unchecked Sendable {
         var adjust: Adjust
         /// Whether it has no values, and only applies the mutations that always do.
         var open = false
+    }
+
+    /// The node of an open object's values: its `additionalProperties` schema, or any value where it is
+    /// `true`, though not in variants no value has chosen, whose `true` only says nobody can tell an extra key yet.
+    private static func valuesNode(_ node: Node) -> AnyValue? {
+        let additional = node["additionalProperties"]
+        if JSON.object(additional) != nil { return additional }
+        return additional == .bool(true) && !Variants.isUnchosen(node) ? Engine.anyValue : nil
     }
 
     private static func hasField(_ node: Node, _ key: String) -> Bool {
@@ -478,6 +493,7 @@ final class Store: Resolver, @unchecked Sendable {
         var dependentOn: String?
         var around: AnyValue?
         var excluded = false
+        var readOnly = false
         var open = walk?.open ?? true
         var mpath = start
         var scopes = startScopes
@@ -490,6 +506,9 @@ final class Store: Resolver, @unchecked Sendable {
             // The node's messages, then those of each schema it references, at the same depth.
             var seen = Set<String>()
             var resolved: AnyValue? = adjust.map { $0(node, value) } ?? node
+            // An object that is read only makes every field inside it read only, as `excluded` reaches them.
+            readOnly = readOnly || JSON.object(Engine.annotations(node, resolve).map { .object($0) })?["readOnly"] == .bool(true)
+                || JSON.object(JSON.object(resolved)?["annotations"])?["readOnly"] == .bool(true)
             var current: Node = [:]
             // A nullable branch or a variant can lead back to the node it is in, which no path goes through.
             var turns = 0
@@ -533,8 +552,8 @@ final class Store: Resolver, @unchecked Sendable {
                     // can say the field does not apply, and it is judged rather than let through.
                     excluded = excluded || (JSON.object(property)?["excluded"] == .bool(true) && (walk == nil || index >= walk!.from))
                     mpath.append(key)
-                } else if let additional = current["additionalProperties"], JSON.object(additional) != nil {
-                    node = additional
+                } else if let values = valuesNode(current) {
+                    node = values
                     mpath.append("*")
                 } else {
                     return nil
@@ -544,8 +563,8 @@ final class Store: Resolver, @unchecked Sendable {
                     value = JSON.object(value)?[key]
                 }
             case .values:
-                guard let additional = current["additionalProperties"], JSON.object(additional) != nil else { return nil }
-                node = additional
+                guard let values = valuesNode(current) else { return nil }
+                node = values
                 mpath.append("*")
                 // `*` names no one value.
                 open = true
@@ -564,7 +583,7 @@ final class Store: Resolver, @unchecked Sendable {
             }
         }
         return Location(node: node, mpath: mpath, scopes: scopes, value: value, required: required, dependentOn: dependentOn,
-                        around: around, excluded: excluded, open: open)
+                        around: around, excluded: excluded, readOnly: readOnly, open: open)
     }
 
     private static func referenceOrNil(_ map: Node, _ resolve: Resolver) -> AnyValue? {

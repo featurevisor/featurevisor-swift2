@@ -229,7 +229,7 @@ final class SchemasTests: XCTestCase {
         XCTAssertTrue(account.fields[2] === account.field("name"))
         // A key that a path would read as an index keeps its own handle.
         XCTAssertFalse(account.fields[0] === account.field("2"))
-        XCTAssertEqual(account.fields[0].path, "2")
+        XCTAssertEqual(account.fields[0].path, #"["2"]"#)
     }
 
     func testHandlesReadTheCurrentDatafileAndTellWhenTheirSchemaChanges() throws {

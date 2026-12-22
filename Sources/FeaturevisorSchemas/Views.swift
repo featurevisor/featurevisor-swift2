@@ -237,6 +237,11 @@ enum Views {
         }
     }
 
+    /// Whether a schema has mutations or variants at any depth, through references, so how its form data reads depends on what was read.
+    static func readsFormAgain(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in !(JSON.array(each["mutations"]) ?? []).isEmpty || Variants.of(each, resolve) != nil }
+    }
+
     /// Whether a schema has mutations at any depth, through references, which can change how its form data reads.
     static func holdsMutations(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
         someNode(node, resolve) { !(JSON.array($0["mutations"]) ?? []).isEmpty }
@@ -429,6 +434,9 @@ enum Views {
     /// A field path joined as `readsOf` writes them: dots between keys.
     private static func join(_ at: String, _ path: String) -> String { at.isEmpty ? path : "\(at).\(path)" }
 
+    /// A key after a path, quoted where a path would read it otherwise.
+    private static func joinKey(_ at: String, _ key: String) -> String { Paths.joinKey(at, key) }
+
     /// A path relative to a node, which may be the node's own or start at its items, joined to the node's.
     private static func placed(_ at: String, _ path: String) -> String {
         if path.isEmpty { return at }
@@ -519,10 +527,10 @@ enum Views {
                 visit(write.written.part, placed(at, write.written.at), seen, ownerOf(at, write.written, owner), depth + 1)
             }
             // What tells variants apart is read, to know which fields there are.
-            if let variants = Variants.of(current, resolve) { add(join(at, variants.key)) }
+            if let variants = Variants.of(current, resolve) { add(joinKey(at, variants.key)) }
             // A key that brings others is read, to know whether they are required.
             if let dependent = JSON.object(current["dependentRequired"]) {
-                for trigger in JSON.sorted(dependent.keys) { add(join(at, trigger)) }
+                for trigger in JSON.sorted(dependent.keys) { add(joinKey(at, trigger)) }
             }
             if let key = JSON.string(current["schema"]), !seen.contains(key) {
                 visit(Engine.referenceOf(current, resolve).map { .object($0) }, at, seen + [key], owner, depth + 1)
@@ -530,7 +538,7 @@ enum Views {
             children(current) { child, name, many in
                 visit(
                     child,
-                    name.map { join(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at),
+                    name.map { joinKey(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at),
                     seen,
                     name != nil || many == "*" ? at : owner,
                     depth + 1
@@ -626,11 +634,11 @@ enum Views {
             }
             // Choosing another variant takes away the fields of the one before.
             if let variants = Variants.of(current, resolve) {
-                let by = join(at, variants.key)
+                let by = joinKey(at, variants.key)
                 for branch in variants.branches {
                     for name in JSON.sorted((JSON.object(branch.node["properties"]) ?? [:]).keys) {
-                        add(by, join(at, name))
-                        if name != variants.key { hides.append((by, join(at, name))) }
+                        add(by, joinKey(at, name))
+                        if name != variants.key { hides.append((by, joinKey(at, name))) }
                     }
                 }
             }
@@ -638,7 +646,7 @@ enum Views {
                 for trigger in JSON.sorted(dependent.keys) {
                     var names: [String] = []
                     namesIn(dependent[trigger], &names)
-                    for name in names { add(join(at, trigger), join(at, name)) }
+                    for name in names { add(joinKey(at, trigger), joinKey(at, name)) }
                 }
             }
             if let key = JSON.string(current["schema"]), !seen.contains(key) {
@@ -647,7 +655,7 @@ enum Views {
             children(current) { child, name, many in
                 visit(
                     child,
-                    name.map { join(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at),
+                    name.map { joinKey(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at),
                     seen,
                     name != nil || many == "*" ? at : owner,
                     depth + 1
@@ -673,7 +681,7 @@ enum Views {
             for branch in JSON.array(object["oneOf"]) ?? [] { ownFields(branch, seen, &found) }
         }
         func childPath(_ at: String, _ name: String?, _ many: String?) -> String {
-            name.map { join(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at)
+            name.map { joinKey(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at)
         }
         func inside(_ current: AnyValue?, _ at: String, _ seen: [String], _ found: inout [String]) {
             guard let object = JSON.object(current) else { return }
@@ -701,7 +709,7 @@ enum Views {
                     ownFields(child, seen, &own)
                     var found: [String] = []
                     inside(child, path, seen, &found)
-                    for read in found { for field in own { add(read, join(path, field)) } }
+                    for read in found { for field in own { add(read, joinKey(path, field)) } }
                 }
                 optionals(child, path, seen, depth + 1)
             }
@@ -734,7 +742,7 @@ enum Views {
         var indexes: [Int] = []
         for step in steps {
             switch step {
-            case .key(let key): path = join(path, key)
+            case .key(let key): path = joinKey(path, key)
             case .values: path = join(path, "*")
             case .items: path += "[]"
             case .index(let index):
@@ -776,7 +784,7 @@ enum Views {
     /// The fields required now in a value, by dots with each row's index, with each node's matching
     /// mutations applied for the value at it, inside the objects and rows the value holds, and those of
     /// them without a value. A field that is absent is not there, as validation reads it.
-    static func progressOf(_ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver) -> SchemaProgress {
+    static func progressOf(_ node: AnyValue?, _ value: AnyValue?, _ adjust: Adjust, _ resolve: Resolver, read: Reader? = nil) -> SchemaProgress {
         var required: [String] = []
         var missing: [String] = []
         func visit(_ current: AnyValue?, _ at: String, _ value: AnyValue?, _ seen: [String], _ hops: Int, _ depth: Int) {
@@ -809,18 +817,21 @@ enum Views {
                 let field = properties?[name]
                 // An object is no field to fill: its own required fields are, below.
                 if JSON.object(field)?["excluded"] == .bool(true) || Reading.holdsObject(field, resolve) { continue }
-                let path = join(at, name)
+                let path = joinKey(at, name)
                 let given = object[name]
                 required.append(path)
-                if given == nil || given == .array([]) || !isChoice(field, given!, resolve) { missing.append(path) }
+                // The choices it has now, such as those a lookup by another field gives.
+                var choices = field
+                if let read, let object = JSON.object(field), !Keywords.names(object).isEmpty { choices = .object(Keywords.describe(object, read, value)) }
+                if given == nil || given == .array([]) || !isChoice(choices, given!, resolve) { missing.append(path) }
             }
             // In name order, which every SDK can follow whatever its maps keep. A required object
             // nothing was entered for counts what it asks for.
             for name in JSON.sorted((properties ?? [:]).keys) {
                 let field = properties![name]
-                if let child = object[name] { visit(field, join(at, name), child, followed, 0, depth + 1) }
+                if let child = object[name] { visit(field, joinKey(at, name), child, followed, 0, depth + 1) }
                 else if asked.contains(name), JSON.object(field)?["excluded"] != .bool(true), Reading.holdsObject(field, resolve) {
-                    visit(field, join(at, name), .object([:]), followed, 0, depth + 1)
+                    visit(field, joinKey(at, name), .object([:]), followed, 0, depth + 1)
                 }
             }
         }

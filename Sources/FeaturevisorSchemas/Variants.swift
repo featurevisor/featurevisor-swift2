@@ -117,8 +117,14 @@ struct Variants {
                 return .object(mutation)
             })
         }
+        if index == -1 { _ = Variants.unchosen.value(settled) { true } }
         return settled
     }
+
+    /// The nodes that are a variant no value has chosen, whose `additionalProperties` says only that nobody can tell an extra key yet.
+    private static let unchosen = JSON.NodeMemo<Bool>()
+
+    static func isUnchosen(_ node: Node) -> Bool { unchosen.peek(node) != nil }
 
     /// A branch's operation on the variant it is part of. One that sets or removes a whole list or map
     /// of the branch's, such as its `required`, leaves what the node shares in place, and says which
