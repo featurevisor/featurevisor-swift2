@@ -20,16 +20,14 @@ final class Store: Resolver, @unchecked Sendable {
     private var closed = false
     /// Subscriptions to datafile changes, kept here so a handle's `subscribe` outlives the `Schemas` that made it.
     private var listeners: [UUID: FeaturevisorUnsubscribe] = [:]
-    /// A number that changes when the instance's context or sticky values do, counted from the first view.
-    private var contextChanges = 0
-    private var watching: [FeaturevisorUnsubscribe]?
-    /// Counts the datafiles the instance accepts, which what is worked out from other schemas depends on.
-    private var changes = 0
-    private var changeWatch: FeaturevisorUnsubscribe?
+    /// Counts the datafiles the instance accepts, for what is reported once for each.
+    private var datafiles = 0
+    private var datafileWatch: FeaturevisorUnsubscribe?
 
     /// What a schema's rules say of it, worked out once per datafile and kept by what it is, then the
     /// schema's key, so nothing on the validation path makes text to look one up.
     private enum Fact: Int, CaseIterable { case values, input, always, context, contextMutates, mutations, entries, formAgain }
+    private var editions: (generation: Int, number: Int, entries: [String: Node]) = (Int.min, 0, [:])
     private var facts: (generation: Int, answers: [Fact: [String: Bool]]) = (0, [:])
 
     /// Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
@@ -58,10 +56,34 @@ final class Store: Resolver, @unchecked Sendable {
         self.holdsName = holds
         self.removeModule = remove
         self.api = captured.api ?? FeaturevisorModuleApi(getRevision: { "unknown" }, onDiagnostic: { _, _ in {} }, reportDiagnostic: { _ in })
-        changeWatch = f.on(.datafileSet) { [weak self] _ in self?.lock.locked { self?.changes += 1 } }
+        datafileWatch = f.on(.datafileSet) { [weak self] _ in self?.lock.locked { self?.datafiles += 1 } }
     }
 
-    var generation: Int { lock.locked { changes } }
+    /// The SDK's count of changes to the datafile, the context, sticky values and modules, which a view's
+    /// conditions read. It grows before a listener hears of one, so what is kept against it is never read
+    /// as current by a listener registered ahead of this package's.
+    var changes: Int { Int(truncatingIfNeeded: api.getGeneration()) }
+
+    /// What anything worked out from schemas is kept against, which a change of the context leaves alone.
+    var generation: Int { edition() }
+
+    /// A number that changes when any schema does, whatever revision the datafile gives, since what is kept of
+    /// one schema can rest on those it references. The entries are compared only once another datafile is set,
+    /// and one the datafile kept compares without being read through.
+    func edition() -> Int {
+        let current = Int(truncatingIfNeeded: api.getDatafileGeneration())
+        let seen = lock.locked { editions }
+        if seen.generation >= current { return seen.number }
+        var entries: [String: Node] = [:]
+        for key in api.getEntryKeys(Store.section) { entries[key] = entry(key) }
+        let same = entries == seen.entries
+        return lock.locked {
+            if editions.generation < current {
+                editions = (current, same ? editions.number : editions.number + 1, entries)
+            }
+            return editions.number
+        }
+    }
 
     private func fact(_ fact: Fact, _ key: String, _ work: (AnyValue?, Resolver) -> Bool) -> Bool {
         let current = generation
@@ -110,13 +132,13 @@ final class Store: Resolver, @unchecked Sendable {
     /// Dropping the last reference to the store does the same, so `close()` is for stopping early.
     func close() {
         let (stops, first) = lock.locked { () -> ([FeaturevisorUnsubscribe], Bool) in
-            let stops = Array(listeners.values) + (watching ?? []) + (changeWatch.map { [$0] } ?? [])
+            let stops = Array(listeners.values) + (datafileWatch.map { [$0] } ?? [])
             listeners.removeAll()
-            watching = nil
-            changeWatch = nil
+            datafileWatch = nil
             // What was compiled holds this store, so letting it go ends the cycle.
             compiled.removeAll()
             facts = (0, [:])
+            editions = (Int.min, 0, [:])
             defer { closed = true }
             return (stops, !closed)
         }
@@ -145,29 +167,6 @@ final class Store: Resolver, @unchecked Sendable {
             let stop = self?.lock.locked { self?.listeners.removeValue(forKey: id) } ?? nil
             stop?()
         }
-    }
-
-    /// A number that changes when the instance's context or sticky values do, which a view's conditions read.
-    /// It counts from its first call, which starts the listening, so an instance without a view never has
-    /// the SDK work out what changed.
-    func contextVersion() -> Int {
-        let start = lock.locked { () -> Bool in
-            if watching != nil || closed { return false }
-            watching = []
-            return true
-        }
-        if start {
-            let stops = [EventName.contextSet, .stickyFeaturesSet, .stickyVariablesSet].map { event in
-                f.on(event) { [weak self] _ in self?.lock.locked { self?.contextChanges += 1 } }
-            }
-            let stale = lock.locked { () -> Bool in
-                if closed { return true }
-                watching = stops
-                return false
-            }
-            if stale { for stop in stops { stop() } }
-        }
-        return lock.locked { contextChanges }
     }
 
     /// The entry as the datafile holds it, or nil.
@@ -232,17 +231,20 @@ final class Store: Resolver, @unchecked Sendable {
         let readsInput: Bool
         /// Whether anything in the schema can read an attribute or a variable, so validating needs the reader.
         let reads: Bool
-        /// The datafile it was worked out for, which an entry without a hash depends on through the schemas it references.
-        let generation: Int
+        /// Whether the schema names another anywhere, so a walk of a deep value can go deep in references.
+        let refers: Bool
+        /// The edition of the schemas it was worked out for.
+        let edition: Int
 
-        init(entry: AnyValue, node: Node, validate: @escaping Validator, valid: AnyValue, readsInput: Bool, reads: Bool, generation: Int) {
+        init(entry: AnyValue, node: Node, validate: @escaping Validator, valid: AnyValue, readsInput: Bool, reads: Bool, refers: Bool, edition: Int) {
             self.entry = entry
             self.node = node
             self.validate = validate
             self.valid = valid
             self.readsInput = readsInput
             self.reads = reads
-            self.generation = generation
+            self.refers = refers
+            self.edition = edition
         }
 
         /// What changes when the schema does, as `version(_:)` reads it.
@@ -257,36 +259,23 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// The schema, compiled once per entry, for a validation to resolve once.
     func root(_ key: String) -> Root? {
-        // Within one datafile the compiled schema is the schema, so there is no entry to read and compare.
-        let (hit, current) = lock.locked { () -> (Root?, Int) in
-            if let cached = compiled[key], cached.generation == changes { return (cached, changes) }
-            return (nil, changes)
-        }
-        if let hit { return hit }
+        // While no schema changes, the compiled schema is the schema, so there is no entry to read and compare.
+        // The edition is read before the entry, so what is kept is never taken for newer than it is.
+        let edition = edition()
+        let cached = lock.locked({ compiled[key] })
+        if let cached, cached.edition == edition { return cached }
         guard let node = entry(key) else { return nil }
         let entry = AnyValue.object(node)
-        if let cached = lock.locked({ compiled[key] }), Store.sameEntry(cached.entry, entry, { current == cached.generation }) {
-            // The datafile changed and this schema did not: it is the same for this one.
-            let kept = Root(entry: entry, node: node, validate: cached.validate, valid: cached.valid, readsInput: cached.readsInput, reads: cached.reads, generation: current)
-            lock.locked { if (compiled[key]?.generation ?? 0) <= current { compiled[key] = kept } }
-            return kept
-        }
         var valid: Node = ["valid": .bool(true), "issues": .array([])]
         if let hash = JSON.string(node["hash"]) { valid["hash"] = .string(hash) }
-        let generation = current
-        let root = Root(entry: entry, node: node, validate: Engine.compileNode(entry, self), valid: .object(valid),
-                        readsInput: Reading.readsInput(entry, self), reads: Engine.mayRead(entry) || !(JSON.array(node["issues"]) ?? []).isEmpty,
-                        generation: generation)
-        lock.locked { if (compiled[key]?.generation ?? 0) <= generation { compiled[key] = root } }
+        // A validator resolves references when called, so it is compiled again only for its own entry.
+        // What is worked out from the schemas it references is worked out again.
+        let root = Root(entry: entry, node: node, validate: cached?.node == node ? cached!.validate : Engine.compileNode(entry, self),
+                        valid: .object(valid), readsInput: Reading.readsInput(entry, self),
+                        reads: Engine.mayRead(entry) || !(JSON.array(node["issues"]) ?? []).isEmpty,
+                        refers: Engine.refers(entry), edition: edition)
+        lock.locked { if (compiled[key]?.edition ?? 0) <= edition { compiled[key] = root } }
         return root
-    }
-
-    /// Whether a datafile still holds the entry a schema compiled from: by its hash, which Core writes, or else by value.
-    private static func sameEntry(_ first: AnyValue, _ second: AnyValue, _ sameDatafile: () -> Bool) -> Bool {
-        if case .string(let hash)? = JSON.object(first)?["hash"], case .string(let other)? = JSON.object(second)?["hash"] {
-            return hash == other
-        }
-        return sameDatafile()
     }
 
     /// Runs the body in a read of the schema, as a getter runs a flag's: modules'
@@ -342,8 +331,8 @@ final class Store: Resolver, @unchecked Sendable {
     /// Reports a diagnostic once per `id` for the datafile it concerns: what was reported is
     /// forgotten when the revision changes, since a new datafile may fail again, or no longer.
     private func once(_ id: String, _ diagnostic: @autoclosure () -> FeaturevisorDiagnostic) {
-        let current = generation
         let first = lock.locked { () -> Bool in
+            let current = datafiles
             if current != reportedFor {
                 reportedFor = current
                 reported.removeAll()

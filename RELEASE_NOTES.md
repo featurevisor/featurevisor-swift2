@@ -15,7 +15,7 @@
 - An issue no message words has the form's words for a field with a title, such as `Amount must be at most 5.`, and a default for whoever wrote the code for one without. `required` issues from `dependentRequired` carry `dependentOn` in `params`. An issue names the mutation that added or removed the key it is about, and never one for a choice of variant.
 - A handle has `startingValues(_:context:)`, `fromFormData(_:)`, which takes the `[URLQueryItem]` a browser posted, `excluded`, `payload`, `progress` with `required` and `missing`, `dependents(_:)`, `version` and `hash`. `orderIssues(_:handle:)` puts issues in the order of the form. `SchemaIssue` has a public initializer, for a server's own findings.
 - `startingValues(_:)` reads a record saved as `.null` as no record, and starts from the defaults. A listed `const` or `enum` value is checked against every `format`, as the text of a field is.
-- A reference that comes back to a schema already being followed, at the same place in the value, fails closed at once with `refineError` and `schema_reference_depth`, so branches that each lead back cannot multiply to 2^128 steps. A tree 128 references deep walks on a thread with a large stack from the 16th level, since a level takes about 4 KB and a thread Foundation or Dispatch starts has 512 KB. What a store remembers of what it reported, and the field handles a handle keeps, are bounded at 1,024. A form name has at most 256 steps. Numbers in messages are written as JavaScript writes them, such as `73786976294838210000`.
+- A reference that comes back to a schema already being followed, at the same place in the value, fails closed at once with `refineError` and `schema_reference_depth`, so branches that each lead back cannot multiply to 2^128 steps. A tree 128 references deep walks on a thread with a large stack from the 16th level, since a level takes about 4 KB and a thread Foundation or Dispatch starts has 512 KB. What a store remembers of what it reported, is bounded at 1,024, and the field handles a handle keeps at 4,096. A form name has at most 256 steps. Numbers in messages are written as JavaScript writes them, such as `73786976294838210000`.
 - Bounded walks: a schema that is a variant of itself, a nullable branch that leads back to where it started, and a value more than 1,024 levels deep end instead of overflowing the stack. A list is checked for repeats in one pass whatever its length.
 - The module API's package scopes have `read(_:)`, which gives what a condition's `valueFrom` reads in the same session, or `nil` for a read with no value. A read that fails fails the whole of `evaluate`, and only itself in `read`. The initializers of `PackageEvaluationScope` and `PackageAnswerScope` gained a parameter with a default.
 - A schema spec in the CLI takes `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
@@ -48,6 +48,16 @@
 - A key the datafile lacks leaves nothing behind in a store's per key facts.
 - Validation is faster. The SDK's package evaluation makes its context copy, session and options only when a condition, a read, a module or an observer needs them, a node with a known `type` checks its kind once, a walk moves one position from field to field and keeps one below each position, an object requires only what is fixed per node and checks presence with one lookup per field, an `enum` of plain values is a set lookup, text length counts code points only when its byte length cannot settle the bounds, a mutated node's rules, which mutations matched, and the number a form field spells are worked out once, and a view copies only the nodes something changes.
 - `fromFormData` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
+- A release before `blank` accepts an empty text for a required field, which a target's `engines` does not stop, so upgrade every application before a schema relies on it.
+- The module API gains `getGeneration`, a number that grows whenever the datafile, the context, sticky values or the modules change, and before any listener hears of it. An API you build yourself answers 0 until you set it.
+
+Fixed:
+
+- A request no longer decides how long a validation takes: a `oneOf` whose branches lead back to its schema, checks in code beside many failing rows, many combinations of mutations, very long field paths and objects deep in a tree are all bounded by the size of what is sent.
+- A listener for `datafileSet`, `contextSet` or a sticky event registered before `Schemas(_:)` reads the new rules from a handle it holds.
+- `startingValues` no longer crashes on a saved value nested about a hundred levels deep or more on a small thread, and is faster for long lists.
+- Validating every field of a view reads the view's input once rather than once for each field.
+- A merged datafile that keeps its revision and changes only a referenced schema now reaches every handle of the schemas that reference it.
 
 ## 4.3.0
 

@@ -45,6 +45,7 @@ public final class Featurevisor: @unchecked Sendable {
     private var stickyFeatures: StickyFeatures?
     private var stickyVariables: StickyVariables?
     private var stateGeneration: UInt64 = 0
+    private var datafileGeneration: UInt64 = 0
     /// The identity of the sticky maps an evaluation begins with. A session compares it only with
     /// the tokens of maps a module puts in their place, which are new each time, and tells this
     /// instance's maps before and after a setter by `stateGeneration`, so one identity serves every
@@ -138,6 +139,7 @@ public final class Featurevisor: @unchecked Sendable {
             self.datafile = storedDatafile
             self.evaluationData = newInstanceEvaluationDataProvider
             stateGeneration &+= 1
+            datafileGeneration &+= 1
             return true
         }
         guard accepted else { return false }
@@ -272,7 +274,7 @@ public final class Featurevisor: @unchecked Sendable {
     }
 
     private func getModuleApi(_ module: FeaturevisorModule) -> FeaturevisorModuleApi {
-        FeaturevisorModuleApi(
+        var api = FeaturevisorModuleApi(
             getRevision: { [weak self] in
                 self?.getRevision() ?? "unknown"
             },
@@ -340,6 +342,16 @@ public final class Featurevisor: @unchecked Sendable {
                 return self.answerPackage(request, body)
             }
         )
+        api.getDatafileGeneration = { [weak self] in
+            guard let self else { return 0 }
+            return self.lock.withLock { self.datafileGeneration }
+        }
+        api.getGeneration = { [weak self] in
+            guard let self else { return 0 }
+            // Both only grow, so their sum does.
+            return self.lock.withLock { self.stateGeneration } &+ self.modulesManager.getRevision()
+        }
+        return api
     }
 
     /// The options a package's evaluation of its own entry begins with, in a session of its own

@@ -286,6 +286,12 @@ func answerWithoutModules(
 
 public struct FeaturevisorModuleApi: Sendable {
     public var getRevision: @Sendable () -> String
+    /// A number that grows whenever the datafile, the context, sticky values or the modules change, and
+    /// before any listener hears of it, for what a module keeps of evaluations. An API built by hand counts nothing.
+    public var getGeneration: @Sendable () -> UInt64 = { 0 }
+    /// A number that grows only when a datafile is set, for the packages beside the SDK to tell whether
+    /// what they worked out from its sections still stands without reading them.
+    package var getDatafileGeneration: @Sendable () -> UInt64 = { 0 }
     public var reportDiagnostic: @Sendable (FeaturevisorModuleReportedDiagnostic) -> Void
     /// An entry of a datafile section, such as `getEntry("schemas", "signUp")`, or
     /// nil when the section or the entry is missing. A section is any top level

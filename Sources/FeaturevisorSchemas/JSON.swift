@@ -248,20 +248,54 @@ enum JSON {
     }
 
     /// Deep equality of JSON values: arrays item by item, objects key by key in any order, numbers by value.
+    /// A list or a map is the same as itself without being read.
     static func same(_ first: AnyValue?, _ second: AnyValue?) -> Bool {
+        same(first, second, depth: 0)
+    }
+
+    /// How deep a value is compared on the stack. A deeper one, which only code can build, is walked without it.
+    private static let maxSameDepth = 64
+
+    private static func same(_ first: AnyValue?, _ second: AnyValue?, depth: Int) -> Bool {
         switch (first, second) {
         case (nil, nil): return true
         case (.null?, .null?): return true
         case (.string(let a)?, .string(let b)?): return sameText(a, b)
         case (.bool(let a)?, .bool(let b)?): return a == b
         case (.array(let a)?, .array(let b)?):
-            return a.count == b.count && zip(a, b).allSatisfy { same($0, $1) }
+            if sameStorage(first!, second!) { return true }
+            if depth >= maxSameDepth { return sameDeep(first!, second!) }
+            return a.count == b.count && zip(a, b).allSatisfy { same($0, $1, depth: depth + 1) }
         case (.object(let a)?, .object(let b)?):
-            return a.count == b.count && a.allSatisfy { key, value in b[key] != nil && same(value, b[key]) }
+            if sameStorage(a, b) { return true }
+            if depth >= maxSameDepth { return sameDeep(first!, second!) }
+            return a.count == b.count && a.allSatisfy { key, value in b[key] != nil && same(value, b[key], depth: depth + 1) }
         default:
             if let a = number(first), let b = number(second) { return a == b }
             return false
         }
+    }
+
+    private static func sameDeep(_ first: AnyValue, _ second: AnyValue) -> Bool {
+        var pending = [(first, second)]
+        while let (first, second) = pending.popLast() {
+            switch (first, second) {
+            case (.array(let a), .array(let b)):
+                if sameStorage(first, second) { continue }
+                guard a.count == b.count else { return false }
+                pending.append(contentsOf: zip(a, b))
+            case (.object(let a), .object(let b)):
+                if sameStorage(a, b) { continue }
+                guard a.count == b.count else { return false }
+                for (key, value) in a {
+                    guard let other = b[key] else { return false }
+                    pending.append((value, other))
+                }
+            default:
+                if !same(first, second, depth: 0) { return false }
+            }
+        }
+        return true
     }
 
     /// The kind of a value, as an issue names what it received.

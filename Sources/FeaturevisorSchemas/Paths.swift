@@ -3,6 +3,11 @@ import Foundation
 
 /// Field paths as form libraries write them: `address.city`, `items.0.name`, `items[].name`, `labels.*`.
 enum Paths {
+    /// How many steps a form name or a field's path can have.
+    static let maxSteps = 256
+    /// How long a path can be and still be kept, since a request can name one of any length.
+    static let maxKeptLength = 256
+
     /// One step of a field path: an object key, an array index, every item, or every value of an open object.
     enum Step: Equatable, Sendable {
         case key(String)
@@ -173,6 +178,38 @@ enum Paths {
     /// Whether `inner` is `outer` or a path inside it.
     static func isAtOrInside(_ inner: [PathKey], _ outer: [PathKey]) -> Bool {
         inner.count >= outer.count && zip(inner, outer).allSatisfy { $0.description == $1.description }
+    }
+
+    /// Concrete paths, asked whether any is at or inside another without reading each.
+    final class Tree {
+        private var inside: [String: Tree] = [:]
+        /// Whether a path ends here or goes on from here.
+        private var reached = false
+
+        func add(_ path: [PathKey]) {
+            var node = self
+            node.reached = true
+            for part in path {
+                let text = part.description
+                if let next = node.inside[text] {
+                    node = next
+                } else {
+                    let next = Tree()
+                    node.inside[text] = next
+                    node = next
+                }
+                node.reached = true
+            }
+        }
+
+        func reaches(_ path: [PathKey]) -> Bool {
+            var node = self
+            for part in path {
+                guard let next = node.inside[part.description] else { return false }
+                node = next
+            }
+            return node.reached
+        }
     }
 
     /// Whether a concrete path matches a path with `[]` and `*` steps, at or inside it.

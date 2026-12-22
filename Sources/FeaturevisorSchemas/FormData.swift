@@ -84,7 +84,6 @@ enum FormData {
     }
 
     /// How many steps a name can have, since a request chooses its names.
-    private static let maxSteps = 256
 
     /// The largest whole number a double holds exactly.
     private static let maxSafeInteger = 9_007_199_254_740_991.0
@@ -377,7 +376,7 @@ enum FormData {
         for item in data {
             let raw = item.value ?? ""
             var steps = Paths.parse(item.name)
-            if steps.isEmpty || steps.count > maxSteps || steps.contains(where: { if case .key(let key) = $0 { return unsafeKeys.contains(key) } else { return false } }) { continue }
+            if steps.isEmpty || steps.count > Paths.maxSteps || steps.contains(where: { if case .key(let key) = $0 { return unsafeKeys.contains(key) } else { return false } }) { continue }
             guard var field = find(steps) else { continue }
 
             if raw.isEmpty {

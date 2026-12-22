@@ -41,6 +41,45 @@ public final class SchemaHandle: @unchecked Sendable {
         private let lock = NSLock()
         private var shared: (version: AnyValue?, generation: Int, context: Int, read: AnyValue??)?
 
+        /// What validating the view's fields needs of its own values, worked out once while each field is
+        /// validated with the value the view holds for it, as a form's are, and kept while the datafile and
+        /// the context the rules were answered with stay.
+        final class Judged: @unchecked Sendable {
+            let generation: Int
+            let changes: Int
+            let context: Context
+            /// The values as validating reads them.
+            let values: AnyValue?
+            private let lock = NSLock()
+            private var found: Paths.Tree?
+
+            init(generation: Int, changes: Int, context: Context, values: AnyValue?) {
+                self.generation = generation
+                self.changes = changes
+                self.context = context
+                self.values = values
+            }
+
+            /// Where the issue entries report in them, worked out when a field first asks. The tree is
+            /// only read once made.
+            func entries(_ make: () -> Paths.Tree) -> Paths.Tree {
+                if let found = lock.locked({ found }) { return found }
+                let made = make()
+                lock.locked { found = made }
+                return made
+            }
+        }
+
+        private var judging: Judged?
+
+        func judged(_ generation: Int, _ changes: Int, _ context: Context, _ read: () -> AnyValue?) -> Judged {
+            if let judging = lock.locked({ judging }), judging.generation == generation,
+               judging.changes == changes, judging.context == context { return judging }
+            let made = Judged(generation: generation, changes: changes, context: context, values: read())
+            lock.locked { judging = made }
+            return made
+        }
+
         init(values: AnyValue?, context: Context?, from: Int) {
             self.values = values
             self.context = context
@@ -91,6 +130,8 @@ public final class SchemaHandle: @unchecked Sendable {
         let at: Messages.Lookup
         /// The field's path from the view's root.
         let inside: [PathKey]
+        /// What is kept of the input, where the field's value is the one the view holds.
+        let judged: View.Judged?
     }
 
     /// What a handle describes: its node, in a view resolved, and where its field stands.
@@ -108,7 +149,7 @@ public final class SchemaHandle: @unchecked Sendable {
     private static let maxStartingRounds = 10
 
     /// How many field handles a handle keeps for the paths asked of it.
-    private static let maxFieldHandles = 1024
+    private static let maxFieldHandles = 4096
 
     private let store: Store
     private let instanceOptions: SchemasOptions
@@ -129,6 +170,8 @@ public final class SchemaHandle: @unchecked Sendable {
     private let view: View?
     private let lock = NSLock()
     private var handles: [String: SchemaHandle] = [:]
+    /// The handle the fields are asked from, or nil for that handle itself. It holds them, so they do not hold it.
+    private weak var base: SchemaHandle?
     private var memo: (version: AnyValue?, generation: Int, context: Int?, described: Described??, made: [String: Any])?
     private var compiled: (version: AnyValue?, generation: Int, located: Located)?
 
@@ -143,7 +186,8 @@ public final class SchemaHandle: @unchecked Sendable {
         self.view = nil
     }
 
-    private init(_ parent: SchemaHandle, steps: [Paths.Step], view: View?) {
+    private init(_ parent: SchemaHandle, steps: [Paths.Step], view: View?, base: SchemaHandle? = nil) {
+        self.base = base
         store = parent.store
         instanceOptions = parent.instanceOptions
         key = parent.key
@@ -326,10 +370,12 @@ public final class SchemaHandle: @unchecked Sendable {
         let evaluation = store.evaluate(key, context: contextFor(given), reads: root?.reads ?? false) { info, match, reader, halt in
             let current = newRun(info, match, reader, halt: halt, readsInput: root?.readsInput ?? false)
             run = current
-            located = applyRules(value, current, root)
-            if let located {
-                read = located.value
-                if let reading = current.reading, let found = located.value { read = reading.settled(located.node, found) ?? found }
+            if root?.refers == true, Engine.needsLargeStack(value) || Engine.needsLargeStack(view?.values) {
+                var made: (Located?, AnyValue?) = (nil, value)
+                Engine.onLargeStack { made = self.judge(value, current, root) }
+                (located, read) = made
+            } else {
+                (located, read) = judge(value, current, root)
             }
             return Self.answer(current, root)
         }
@@ -342,6 +388,14 @@ public final class SchemaHandle: @unchecked Sendable {
             if run?.issues.isEmpty != false { return (closedRun(given, run), nil, value) }
         }
         return (run!, located, read)
+    }
+
+    /// Applies the rules, and answers where the field sits and the value as they judged it.
+    private func judge(_ value: AnyValue?, _ run: Run, _ root: Store.Root?) -> (Located?, AnyValue?) {
+        guard let located = applyRules(value, run, root) else { return (nil, value) }
+        var read = located.value
+        if let reading = run.reading, let found = located.value { read = reading.settled(located.node, found) ?? found }
+        return (located, read)
     }
 
     /// A run with one `refineError` at the root, for a value failed closed, worded as any other issue.
@@ -407,7 +461,7 @@ public final class SchemaHandle: @unchecked Sendable {
         guard store.readsInput(key) else { return view.values }
         let make = { [self] in readView(root, view.values, Reading(adjust, store)) }
         if own { return make() }
-        return view.read(store.stamp(key), store.generation, store.contextVersion(), make)
+        return view.read(store.stamp(key), store.generation, store.changes, make)
     }
 
     /// How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
@@ -449,12 +503,23 @@ public final class SchemaHandle: @unchecked Sendable {
         }
         let reading = run.reading
         let inside = Array(steps[view.from...])
-        let place = Views.place(view.values, steps[view.from...], value)
-        let values = reading.map { readView(root.entry, place, $0) ?? place } ?? place
+        let placeable = Views.canPlace(view.values, steps[view.from...])
+        // A path longer than any form's is not written into the values, so the field is judged beside them.
+        let place = placeable ? Views.place(view.values, steps[view.from...], value) : view.values
+        // A path that names one place in a view has been read there. Any other is read alone.
+        let placed = placeable && inside.allSatisfy { if case .key = $0 { return true } else if case .index = $0 { return true } else { return false } }
+        let holdsEntries = placed && !inside.isEmpty && store.holdsEntries(key)
+        // Reading the input and judging its entries cost as much as the whole form, so the fields that hold the
+        // view's values share them. A field's own list or object is handed on to the caller, so it is read for itself.
+        var judged: View.Judged?
+        if reading != nil || holdsEntries, Views.unchanged(view.values, place), value.map(JSON.isPrimitive) ?? true {
+            judged = view.judged(store.generation, store.changes, run.sources.info.context) {
+                reading.map { readView(root.entry, place, $0) ?? place } ?? place
+            }
+        }
+        let values = judged.map(\.values) ?? reading.map { readView(root.entry, place, $0) ?? place } ?? place
         let walk = Store.Walk(value: values, from: view.from, adjust: Adjust(match: run.match))
         guard let field = Store.locate(store, root.entry, steps, walk: walk) else { return nil }
-        // A path that names one place in a view has been read there. Any other is read alone.
-        let placed = Views.canPlace(view.values, steps[view.from...]) && inside.allSatisfy { if case .key = $0 { return true } else if case .index = $0 { return true } else { return false } }
         var read = value
         if let reading, let value { read = placed ? field.value : readAlone(field.node, value, reading) }
         else if reading != nil { read = placed ? field.value : nil }
@@ -463,7 +528,7 @@ public final class SchemaHandle: @unchecked Sendable {
                               dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read,
                               input: inRootView ? values : read)
         // The entries of the objects around a field judge the view's whole input, as validating it would.
-        if placed, !inside.isEmpty, store.holdsEntries(key) {
+        if holdsEntries {
             typealias Start = (validate: Validator, mpath: [String], scopes: [Messages.Scope])
             let start: Start? = view.from == 0 ? (root.validate, [], [])
                 : Store.locate(store, root.entry, Array(steps[..<view.from])).map { (Engine.compileNode($0.node, store), $0.mpath, $0.scopes) }
@@ -473,7 +538,7 @@ public final class SchemaHandle: @unchecked Sendable {
                     return .key(step.part)
                 }
                 located.whole = Whole(validate: start.validate, value: values ?? .null,
-                                      at: Messages.Lookup(mpath: start.mpath, scopes: start.scopes), inside: path)
+                                      at: Messages.Lookup(mpath: start.mpath, scopes: start.scopes), inside: path, judged: judged)
             }
         }
         return located
@@ -518,9 +583,19 @@ public final class SchemaHandle: @unchecked Sendable {
     /// The issues a field's own node cannot report: those the entries of the objects around it report about
     /// the field, or a field inside it, judged on the view's whole input. Their paths start at the field.
     private func entriesAround(_ whole: Whole, _ run: Run) {
-        let around = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match, read: run.read,
-                         halt: run.halt, reading: run.reading, matches: run.matches)
-        around.unsupported = run.unsupported
+        // Every field of a form asks for the same input, so where its entries report is found once, and
+        // only the fields they report about word them.
+        if let judged = whole.judged {
+            let entries = judged.entries {
+                let found = Paths.Tree()
+                let collect = run.entriesRun()
+                collect.collected = found
+                whole.validate(whole.value, collect, Position(path: [], lookup: whole.at))
+                return found
+            }
+            guard entries.reaches(whole.inside) else { return }
+        }
+        let around = run.entriesRun()
         around.entriesAbove = whole.inside.count
         whole.validate(whole.value, around, Position(path: [], lookup: whole.at))
         for issue in around.issues where issue.code == .refine && Paths.isAtOrInside(issue.path, whole.inside) {
@@ -615,7 +690,8 @@ public final class SchemaHandle: @unchecked Sendable {
     /// Runs the checks that answer at once, and reports the ones that answer later as unanswered.
     private func runChecks(_ read: AnyValue?, given: Context?, run: Run, located: Located, checks: [Check]) -> SchemaResult {
         let ruleIssues = run.issues
-        let (info, readIssues) = checkInput(located, given: given, run: run)
+        let (info, readIssues) = checkInput(located, given: given, run: run, checks: checks)
+        let refused = Self.tree(ruleIssues)
         var slots: [[SchemaIssue]] = []
         // Checks on one place run in the order given, lookups first, and stop at the first that fails.
         var failed = Set<String>()
@@ -626,7 +702,7 @@ public final class SchemaHandle: @unchecked Sendable {
             var targets: [([PathKey], AnyValue)] = []
             // A check sees what the rules do, so none runs for a field that is excluded or blank.
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
-            for target in targets where !Self.blocked(target.0, ruleIssues) && applies(target.0) {
+            for target in targets where !refused.reaches(target.0) && applies(target.0) {
                 let place = Self.place(target.0)
                 if failed.contains(place) { continue }
                 slots.append([])
@@ -676,7 +752,8 @@ public final class SchemaHandle: @unchecked Sendable {
         // An already cancelled task calls no check that can answer later.
         try Task.checkCancellation()
         let ruleIssues = run.issues
-        let (info, readIssues) = checkInput(located, given: given, run: run)
+        let (info, readIssues) = checkInput(located, given: given, run: run, checks: checks)
+        let refused = Self.tree(ruleIssues)
         // Each check's issues keep their place, whatever order answers arrive in.
         var jobs: [(Check, ([PathKey], AnyValue))] = []
         let applies = applies(located, run)
@@ -684,7 +761,7 @@ public final class SchemaHandle: @unchecked Sendable {
             if check.reads.contains(where: { read in readIssues.contains { Paths.matches($0.path, read) } }) { continue }
             var targets: [([PathKey], AnyValue)] = []
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
-            for target in targets where !Self.blocked(target.0, ruleIssues) && applies(target.0) { jobs.append((check, target)) }
+            for target in targets where !refused.reaches(target.0) && applies(target.0) { jobs.append((check, target)) }
         }
         typealias Outcome = CheckOutcome
         // The places the jobs reach, each with its jobs in the order given: a place runs them one after
@@ -784,24 +861,28 @@ public final class SchemaHandle: @unchecked Sendable {
 
     /// What checks see: in a view from the root, a field's checks see the whole input with the value in
     /// its place, as they would validating the schema, and the issues of the fields they read hold them back.
-    private func checkInput(_ located: Located, given: Context?, run: Run) -> (CheckInfo, [SchemaIssue]) {
+    private func checkInput(_ located: Located, given: Context?, run: Run, checks: [Check]) -> (CheckInfo, [SchemaIssue]) {
         let context = run.sources.info.context
         let info = CheckInfo(input: located.input, context: context)
-        guard inRootView else { return (info, run.issues) }
+        // Judging the whole input is only for the checks that read other fields.
+        guard inRootView, checks.contains(where: { !$0.reads.isEmpty }) else { return (info, run.issues) }
         return (info, rootRuleIssues(located.input, given))
     }
 
-    /// Whether an issue of the rules holds a check back at its target: at or inside the target's path.
-    private static func blocked(_ path: [PathKey], _ ruleIssues: [SchemaIssue]) -> Bool {
-        ruleIssues.contains(where: { Paths.isAtOrInside($0.path, path) })
+    /// The paths of the rules' issues, since one at or inside a check's target holds it back.
+    private static func tree(_ ruleIssues: [SchemaIssue]) -> Paths.Tree {
+        let tree = Paths.Tree()
+        for issue in ruleIssues { tree.add(issue.path) }
+        return tree
     }
 
     /// The schema's own rules on a whole input, untranslated, for knowing which fields have issues.
     private func rootRuleIssues(_ input: AnyValue?, _ given: Context?) -> [SchemaIssue] {
-        guard let root = store.resolve(key), let input else { return [] }
+        guard let root = store.root(key), let input else { return [] }
         return evaluated(given) { base in
             let run = base.untranslated()
-            root.validate(input, run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: [])))
+            let walk = { root.validate(input, run, Position(path: [], lookup: Messages.Lookup(mpath: [], scopes: []))) }
+            if root.refers, Engine.needsLargeStack(input) { Engine.onLargeStack(walk) } else { walk() }
             return run.issues
         }
     }
@@ -860,11 +941,27 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     private func handle(_ id: String, _ more: () -> [Paths.Step]) -> SchemaHandle {
-        lock.locked {
+        if let existing = lock.locked({ handles[id] }) { return existing }
+        let next = steps + more()
+        // The handle the fields are asked from keeps each by its path, so `field("rows").field(1)` is the
+        // one `field("rows.1")` gives. A path too long to hold anything is not written out.
+        // Asked of that handle itself, without brackets, the path is as it keeps it.
+        if base == nil, !id.utf8.contains(0x5B) { return keep(id, SchemaHandle(self, steps: next, view: view, base: self)) }
+        let owner = base ?? self
+        let path = next.count > Paths.maxSteps ? nil : Paths.format(Array(next.dropFirst(owner.steps.count)))
+        var field = path.flatMap { path in owner.lock.locked { owner.handles[path] } }
+            ?? SchemaHandle(self, steps: next, view: view, base: owner)
+        if let path { field = owner.keep(path, field) }
+        return keep(id, field)
+    }
+
+    /// Keeps a field's handle, and answers the one kept. A long lived handle can be asked for any row a
+    /// request names, so what it keeps is bounded.
+    private func keep(_ id: String, _ field: SchemaHandle) -> SchemaHandle {
+        if id.utf8.count > Paths.maxKeptLength { return field }
+        return lock.locked {
             if let existing = handles[id] { return existing }
-            // A long lived handle can be asked for any row a request names, so what it keeps is bounded.
             if handles.count >= Self.maxFieldHandles { handles.removeAll() }
-            let field = SchemaHandle(self, steps: steps + more(), view: view)
             handles[id] = field
             return field
         }
@@ -939,7 +1036,7 @@ public final class SchemaHandle: @unchecked Sendable {
         let generation = store.generation
         let reads = store.readsValues(key)
         // A handle outside a view follows the context too where mutations read it alone.
-        let context = view != nil || reads || store.contextMutates(key) ? store.contextVersion() : nil
+        let context = view != nil || reads || store.contextMutates(key) ? store.changes : nil
         let known = lock.locked { () -> (stored: Any?, described: Described??) in
             guard let memo, memo.version == version, memo.generation == generation, memo.context == context else { return (nil, nil) }
             return (memo.made[kind], memo.described)
@@ -1008,6 +1105,9 @@ public final class SchemaHandle: @unchecked Sendable {
     /// that mutation changes and the field that entry reports at, matching now or not. A row's path,
     /// such as `items.2.room`, gives that row's fields, `items.2.price`.
     public func dependents(_ path: String) -> [String] {
+        // No form holds a field so deep, so a path a request makes up costs nothing.
+        let own = Paths.parse(path)
+        if own.count > Paths.maxSteps { return [] }
         let index = derive("dependents", otherwise: [String: [String]](), describes: false) { _ in Views.dependentsOf(written(), store) }
         let (read, indexes) = Views.canonicalRead(Paths.parse(path))
         var found = (index[read] ?? []).map { Views.placeIndexes($0, read, indexes) }
@@ -1018,14 +1118,14 @@ public final class SchemaHandle: @unchecked Sendable {
         func checked(_ key: String) -> [String] {
             checks.filter { $0.read == key && ($0.target != key || $0.target.contains("[]")) }.map { $0.target }
         }
+        var listed = Set(found)
         func append(_ list: [String], where keep: (String) -> Bool = { _ in true }) {
-            for dependent in list where keep(dependent) && !found.contains(dependent) { found.append(dependent) }
+            for dependent in list where keep(dependent) && listed.insert(dependent).inserted { found.append(dependent) }
         }
         append(checked(read))
         // What reads around this field is a dependent too, since a change inside a value changes it, the
         // nearest first and never the whole value, and what reads a field inside it, except the fields at or
         // inside this one, which validating it covers.
-        let own = Paths.parse(path)
         let canonical = Paths.parse(read)
         let outside: (String) -> Bool = { !Paths.parse($0).starts(with: own) }
         var around: [String] = []
@@ -1093,13 +1193,27 @@ public final class SchemaHandle: @unchecked Sendable {
         let saved = saved == .null ? nil : saved
         let above = steps.isEmpty ? [key] : []
         func start(_ values: AnyValue?) -> AnyValue? { made(values, context).start(saved, above) }
-        var values = start(saved)
-        for _ in 1..<Self.maxStartingRounds {
-            let next = start(values)
-            if JSON.same(next, values) { break }
-            values = next
+        var values: AnyValue?
+        let fill = { [self] in
+            values = start(saved)
+            for _ in 1..<Self.maxStartingRounds {
+                let next = start(values)
+                if JSON.same(next, values) { break }
+                values = next
+            }
         }
+        // Each level of a tree takes a few frames, more than a small thread has for a deep saved record.
+        if store.root(key)?.refers == true, Engine.needsLargeStack(saved) { Engine.onLargeStack(fill) } else { fill() }
         return values == nil && renderAs == .object ? .object([:]) : values
+    }
+
+    /// Whether nothing in the schema can make a field's rules depend on the value: no mutation or variant,
+    /// no keyword that is read and no key that requires another.
+    private var rowsAlike: Bool {
+        derive("rowsAlike", otherwise: false, describes: false) { _ in
+            !store.readsFormAgain(key) && !store.readsValues(key)
+                && !Views.requiresByKey(store.entry(key).map { .object($0) }, store)
+        }
     }
 
     /// What this field starts with, from its saved value or its default, or nil for neither. `above`
@@ -1117,7 +1231,9 @@ public final class SchemaHandle: @unchecked Sendable {
         if given == .null { return nil }
         let renderAs = self.renderAs
         if renderAs == .list, case .array(let rows)? = given {
-            return .array(rows.enumerated().map { index, row in row == .null ? row : field(String(index)).start(row, above, written: written) ?? row })
+            // Where no row's rules can differ from another's, one handle describes them all.
+            let alike = rowsAlike
+            return .array(rows.enumerated().map { index, row in row == .null ? row : field(alike ? "0" : String(index)).start(row, above, written: written) ?? row })
         }
         if renderAs != .object || (given != nil && JSON.object(given) == nil) { return given }
 

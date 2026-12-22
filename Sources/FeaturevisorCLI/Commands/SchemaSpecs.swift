@@ -71,10 +71,10 @@ extension TestCommand {
         let value = assertion["value"].map(CLIHelpers.anyToAnyValue) ?? .null
         let issues = schemas.validate(schemaKey, value).issues.map(describeIssue)
         // What a form reads at each expected field, through `withInput`, compared once validated.
-        var found: [[String: AnyValue]] = []
+        var found: [[String: AnyValue]?] = []
         if let expected = assertion["expectedConstraints"] as? [Any] {
             let view = schemas.get(schemaKey).withInput(value)
-            found = expected.map { constraintsAt(view, ($0 as? [String: Any])?["path"]) }
+            found = expected.map { constraintsAt(view, value, ($0 as? [String: Any])?["path"]) }
         }
         // The fields the view leaves out, by path, when the assertion lists them.
         var excluded: [String] = []
@@ -162,10 +162,37 @@ extension TestCommand {
         return "\(where_) lacks schema \"\(schemaKey)\", since its file could not be read. Run lint to see why."
     }
 
+    /// Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+    /// constraints. Text is a key the value holds, a field the object lists, or a key whose values the schema
+    /// describes. A number is a row the value holds, or any row of a list, since a form can add it.
+    private func namesField(_ view: SchemaHandle, _ value: AnyValue, _ path: [AnyValue]) -> Bool {
+        var at = view
+        var held: AnyValue? = value
+        for step in path {
+            if case .string(let key) = step {
+                var child: AnyValue?
+                if case .object(let object)? = held { child = object[key] }
+                let next = at.fieldNamed(key)
+                if child == nil, !at.fields.contains(where: { $0.name == key }), next.renderAs == nil { return false }
+                at = next
+                held = child
+            } else {
+                guard let index = step.asInt(), index >= 0, index <= 999_999_999 else { return false }
+                var row: AnyValue?
+                if case .array(let rows)? = held, index < rows.count { row = rows[index] }
+                if row == nil, at.renderAs != .list, at.renderAs != .multiselect { return false }
+                at = at.field(index)
+                held = row
+            }
+        }
+        return true
+    }
+
     /// A field's constraints as a form reads them from a view: the object holding it lists them by
     /// key, so a row's field reads its row's, and the value itself has its own.
-    private func constraintsAt(_ view: SchemaHandle, _ path: Any?) -> [String: AnyValue] {
+    private func constraintsAt(_ view: SchemaHandle, _ value: AnyValue, _ path: Any?) -> [String: AnyValue]? {
         guard let path = (path as? [Any])?.map(CLIHelpers.anyToAnyValue) else { return [:] }
+        guard namesField(view, value, path) else { return nil }
         func plain(_ constraints: FieldConstraints) -> [String: AnyValue] {
             var map: [String: AnyValue] = [:]
             if constraints.required { map["required"] = .bool(true) }
@@ -195,12 +222,16 @@ extension TestCommand {
     private static let constraintMembers = ["required", "minLength", "maxLength", "min", "max", "step", "multiple", "minItems", "maxItems"]
 
     /// Compares the constraints an assertion expects with what a form reads, with `undefined` for one the field does not have.
-    private func checkConstraints(_ assertion: [String: Any], found: [[String: AnyValue]], fail: (String, String, Any?, Any?) -> Void) {
+    private func checkConstraints(_ assertion: [String: Any], found: [[String: AnyValue]?], fail: (String, String, Any?, Any?) -> Void) {
         guard let expected = assertion["expectedConstraints"] as? [Any], !expected.isEmpty else { return }
         var lines: [String] = []
         for (index, item) in expected.enumerated() {
             let entry = (item as? [String: Any]) ?? [:]
-            let actual = index < found.count ? found[index] : [:]
+            let read: [String: AnyValue]? = index < found.count ? found[index] : [:]
+            guard let actual = read else {
+                lines.append("       \(compactJSON(CLIHelpers.anyToAnyValue(entry["path"] as Any))) names no field")
+                continue
+            }
             let members = Self.constraintMembers.filter { entry[$0] != nil }
             for member in members {
                 let want = CLIHelpers.anyToAnyValue(entry[member] as Any)
@@ -212,7 +243,7 @@ extension TestCommand {
             }
         }
         if !lines.isEmpty {
-            fail("The constraints differ from expectedConstraints:\n" + lines.joined(separator: "\n"), "schema", expected, found.map { foundationValue(.object($0)) })
+            fail("The constraints differ from expectedConstraints:\n" + lines.joined(separator: "\n"), "schema", expected, found.map { $0.map { foundationValue(.object($0)) } ?? NSNull() })
         }
     }
 

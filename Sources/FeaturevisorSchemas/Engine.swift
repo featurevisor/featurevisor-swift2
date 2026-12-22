@@ -7,6 +7,31 @@ final class Halt {
     var conditionFailed = false
 }
 
+/// What the branches of a `oneOf` tried in one validation said of the objects and lists they judged, so a
+/// schema whose branches lead back to it judges each value once by each branch, not twice as often per level.
+final class Trials {
+    /// One compiled branch.
+    final class Branch: Sendable {}
+
+    struct Key: Hashable {
+        let branch: ObjectIdentifier
+        /// One place in one validation holds one value, unless it is read, which each entry checks.
+        let path: [PathKey]
+        let depth: Int
+        let following: [String]
+        /// Whether the branch is given the object around the value, which the place fixes too.
+        let surrounded: Bool
+    }
+
+    struct Entry {
+        let value: AnyValue
+        let around: AnyValue?
+        let failed: Bool
+    }
+
+    var known: [Key: [Entry]] = [:]
+}
+
 /// One validation: where issues go and how they are worded.
 final class Run {
     let schema: String
@@ -37,9 +62,13 @@ final class Run {
     let matches: MatchMemo
     /// The first construct in conditions the SDK does not know, which fails a node closed.
     var unsupported: (@Sendable (AnyValue) -> String?)?
+    /// Shared by a validation's run and the runs its branches are tried in, and made when the first is.
+    var trials: Trials?
     /// Reports only the issue entries of the objects above this depth, for a field of a view, which judges
     /// the entries around it on the whole input and its own below it.
     var entriesAbove: Int?
+    /// Takes where the issue entries report, instead of wording any issue.
+    var collected: Paths.Tree?
 
     init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?,
          match: @escaping Matcher, read: Reader? = nil, trial: Bool = false, halt: Halt? = nil, reading: Reading? = nil,
@@ -63,6 +92,14 @@ final class Run {
         run.depth = depth
         run.following = following
         run.onLargeStack = onLargeStack
+        run.unsupported = unsupported
+        run.trials = trials
+        return run
+    }
+
+    /// A run for the entries of the objects around a field, judged on the input the field sits in.
+    func entriesRun() -> Run {
+        let run = Run(schema: schema, sources: sources, translate: translate, match: match, read: read, halt: halt, reading: reading, matches: matches)
         run.unsupported = unsupported
         return run
     }
@@ -234,8 +271,7 @@ protocol Resolver: AnyObject {
     func node(_ key: String) -> Node?
     /// Reports why a schema fails values closed, once per datafile.
     func fail(_ failure: Failure)
-    /// A number that changes with every datafile the instance accepts, for what is worked out from the
-    /// schemas a node references.
+    /// A number that changes when any schema does, for what is worked out from the schemas a node references.
     var generation: Int { get }
 }
 
@@ -251,6 +287,42 @@ enum Engine {
     /// After this many references a walk goes on a thread with a large stack, since a frame of a tree's level
     /// takes about 4 KB and a thread Foundation, Dispatch or iOS starts has 512 KB, which 128 levels outgrow.
     static let stackHop = 16
+
+    /// Whether this thread has room for the deepest walk as it is, as a process's first thread has.
+    static var hasRoom: Bool {
+        #if canImport(Darwin)
+            return pthread_get_stacksize_np(pthread_self()) >= 4 << 20
+        #else
+            return false
+        #endif
+    }
+
+    /// Whether a walk of a value can go past `stackHop` references on a small thread, so the whole of it
+    /// takes one large thread, rather than every object at that depth starting one of its own.
+    static func needsLargeStack(_ value: AnyValue?) -> Bool {
+        guard let value, nests(value, deeperThan: stackHop) else { return false }
+        return !hasRoom
+    }
+
+    private static func nests(_ value: AnyValue, deeperThan levels: Int) -> Bool {
+        switch value {
+        case .array(let items): return levels == 0 || items.contains { nests($0, deeperThan: levels - 1) }
+        case .object(let object): return levels == 0 || object.values.contains { nests($0, deeperThan: levels - 1) }
+        default: return false
+        }
+    }
+
+    /// Whether anything in a node names another schema.
+    static func refers(_ value: AnyValue, depth: Int = 0) -> Bool {
+        guard depth < maxValueDepth else { return true }
+        switch value {
+        case .array(let items): return items.contains { refers($0, depth: depth + 1) }
+        case .object(let object):
+            if case .string? = object["schema"] { return true }
+            return object.values.contains { refers($0, depth: depth + 1) }
+        default: return false
+        }
+    }
 
     /// Runs the body on a thread of its own with room for the deepest walk, and waits for it. Only the
     /// pages a walk touches are ever given memory.
@@ -288,6 +360,10 @@ enum Engine {
         if shapeCodes.contains(code) { run.shapes.append(at.path) }
         // Once a condition failed the evaluation, the value fails closed and these issues are dropped.
         if run.trial || run.halted { return }
+        if let collected = run.collected {
+            if code == .refine { collected.add(at.path) }
+            return
+        }
         var params = params
         // The field's title, so a message can say `{title} is required`.
         if let title = at.title ?? at.listTitle { params["title"] = .string(title) }
@@ -497,7 +573,7 @@ enum Engine {
         }
     }
 
-    /// What a `oneOf` works out from the schemas its branches reference, kept until the datafile changes.
+    /// What a `oneOf` works out from the schemas its branches reference, kept until any schema changes.
     private final class OneOfKnown: @unchecked Sendable {
         struct Facts {
             let generation: Int
@@ -533,9 +609,19 @@ enum Engine {
     }
 
     private static func compileOneOf(_ node: Node, _ resolve: Resolver) -> Validator {
-        if isConstList(node, resolve) { return compileConstList(node, resolve) }
+        // A nullable branch leads to what it wraps, which can be a reference too.
+        let inPlace = (JSON.array(node["oneOf"]) ?? []).allSatisfy { JSON.object($0)?["schema"] == nil && JSON.object($0)?["oneOf"] == nil }
+        if inPlace { return isConstList(node, resolve) ? compileConstList(node, resolve) : compileBranches(node, resolve) }
+        // Whether branches that lead to other schemas are all constants is what those schemas say now.
+        let constants = compileConstList(node, resolve)
+        let branches = compileBranches(node, resolve)
+        return { value, run, at in (isConstList(node, resolve) ? constants : branches)(value, run, at) }
+    }
+
+    private static func compileBranches(_ node: Node, _ resolve: Resolver) -> Validator {
         let branchNodes = JSON.array(node["oneOf"]) ?? []
         let branches = branchNodes.map { compileNode($0, resolve) }
+        let tried = branchNodes.map { _ in Trials.Branch() }
         let known = OneOfKnown()
         return { value, run, at in
             let facts = known.facts(resolve.generation) { (Variants.of(node, resolve), kindSelection(branchNodes, resolve)) }
@@ -558,11 +644,9 @@ enum Engine {
             var matches = 0
             var taken: (branch: AnyValue, read: AnyValue?)?
             for (index, branch) in branches.enumerated() {
-                let trial = run.trialRun()
                 // Each branch can exclude, trim or leave blank other fields than the next.
                 let read = run.reading?.read(branchNodes[index], value, at: at.path)
-                branch(read ?? value, trial, at)
-                if !trial.failed {
+                if !failsIn(tried[index], branch, read ?? value, run, at) {
                     matches += 1
                     taken = (branchNodes[index], read)
                 }
@@ -570,6 +654,26 @@ enum Engine {
             if matches != 1 { report(run, at, .oneOf, ["matches": .int(matches)]) }
             else if let reading = run.reading, let taken { reading.took(node, value, at: at.path, branch: taken.branch, read: taken.read) }
         }
+    }
+
+    /// Whether a branch refuses a value. Outside a branch being tried a walk comes to each value once, so
+    /// only inside one is what it said of an object or a list remembered.
+    private static func failsIn(_ branch: Trials.Branch, _ validate: Validator, _ value: AnyValue, _ run: Run, _ at: Position) -> Bool {
+        var key: Trials.Key?
+        if run.trial, !JSON.isPrimitive(value) {
+            let made = Trials.Key(branch: ObjectIdentifier(branch), path: at.path, depth: run.depth,
+                                  following: run.following.filter { $0.level == at.depth }.map(\.key), surrounded: at.around != nil)
+            for entry in run.trials?.known[made] ?? [] {
+                // A value read by the branches around it can differ from one of them to the next, as can what is beside it.
+                if run.reading == nil || (JSON.same(entry.value, value) && JSON.same(entry.around, at.around)) { return entry.failed }
+            }
+            key = made
+        }
+        if run.trials == nil { run.trials = Trials() }
+        let trial = run.trialRun()
+        validate(value, trial, at)
+        if let key { run.trials?.known[key, default: []].append(Trials.Entry(value: value, around: at.around, failed: trial.failed)) }
+        return trial.failed
     }
 
     // MARK: Typed rules
@@ -812,8 +916,22 @@ enum Engine {
         }
     }
 
+    private final class ChangedUse: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made: (generation: Int, validate: Validator)?
+
+        func validator(_ generation: Int, _ make: () -> Validator) -> Validator {
+            if let found = lock.locked({ made }), found.generation == generation { return found.validate }
+            let validate = make()
+            lock.locked { made = (generation, validate) }
+            return validate
+        }
+    }
+
     private static func compileRules(_ node: Node, _ resolve: Resolver) -> Validator {
         if let reference = JSON.string(node["schema"]) {
+            // What a use of a schema changes is compiled once until a schema changes, so its branches are the same ones each time.
+            let changed = ChangedUse()
             return { value, run, at in
                 let level = at.depth
                 // A walk only goes deeper into the value, so the same key at the same depth is the same value.
@@ -825,7 +943,7 @@ enum Engine {
                 // A schema with no overrides is the one compiled for its entry, kept until the datafile changes it.
                 let validate: Validator
                 if node[overrides] == nil, let entry = resolve.resolve(reference) { validate = entry.validate }
-                else if let target = referenceOf(node, resolve) { validate = compileNode(.object(target), resolve) }
+                else if let target = referenceOf(node, resolve) { validate = changed.validator(resolve.generation) { compileNode(.object(target), resolve) } }
                 else {
                     report(run, at, .schemaNotFound, ["schema": .string(reference)])
                     return
@@ -836,7 +954,7 @@ enum Engine {
                     run.depth -= 1
                     run.following.removeLast()
                 }
-                if run.depth == stackHop && !run.onLargeStack {
+                if run.depth == stackHop && !run.onLargeStack && !hasRoom {
                     run.onLargeStack = true
                     defer { run.onLargeStack = false }
                     onLargeStack { validate(value, run, at) }
@@ -1303,6 +1421,9 @@ enum Engine {
     /// A node whose rules change under conditions: each value is validated against the node with every
     /// mutation whose conditions match applied, in order. Each combination of matches compiles once and is
     /// kept for the node. An issue whose rule a matching mutation set or changed names the last such mutation.
+    /// How many sets of matching mutations a node keeps rules for, which a value chooses among.
+    static let maxCombinations = 256
+
     private static func compileMutations(_ node: Node, _ resolve: Resolver) -> Validator {
         let mutations = (JSON.array(node["mutations"]) ?? []).map { JSON.object($0) ?? [:] }
         let compiled = Compiled()
@@ -1321,6 +1442,7 @@ enum Engine {
                     variant = .some(nil)
                 }
                 compiled.lock.lock()
+                if compiled.byId.count >= maxCombinations { compiled.byId.removeAll() }
                 compiled.byId[id] = variant
                 compiled.lock.unlock()
             }

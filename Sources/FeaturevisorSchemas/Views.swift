@@ -331,6 +331,11 @@ enum Views {
             || (JSON.array(node["mutations"]) ?? []).contains { JSON.array(JSON.object($0)?["operations"])?.contains { operationReads(JSON.object($0) ?? [:]) } ?? false }
     }
 
+    /// Whether a key of an object requires others, at any depth and through references.
+    static func requiresByKey(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { $0["dependentRequired"] != nil }
+    }
+
     /// Whether any keyword of a node, at any depth and through references, or any `default` beside
     /// them, is read rather than written, or can be once a mutation matches, so what describes the node
     /// depends on the context.
@@ -354,6 +359,7 @@ enum Views {
 
     /// Whether `place` can put a value at a path in the values, which it cannot for an index far past the end of a list.
     static func canPlace(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>) -> Bool {
+        if steps.count > Paths.maxSteps { return false }
         var current = values
         for step in steps {
             switch step {
@@ -368,22 +374,39 @@ enum Views {
         return true
     }
 
-    /// A copy of values with a value at a path, so the fields around it read as they will. `[]` and `*` name no one place.
+    /// Whether two values are one: the same list or map, or equal otherwise.
+    static func unchanged(_ first: AnyValue?, _ second: AnyValue?) -> Bool {
+        switch (first, second) {
+        case (nil, nil): return true
+        case (let a?, let b?): return JSON.sameStorage(a, b)
+        default: return false
+        }
+    }
+
+    /// Values with a value at a path, so the fields around it read as they will: the values themselves
+    /// where they hold it already, as they do for every field of a form but the one that changes, or a
+    /// copy. `[]` and `*` name no one place.
     static func place(_ values: AnyValue?, _ steps: ArraySlice<Paths.Step>, _ value: AnyValue?) -> AnyValue? {
         guard let step = steps.first else { return value }
         let rest = steps.dropFirst()
         switch step {
         case .key(let key):
             var copy = JSON.object(values) ?? [:]
-            copy[key] = place(copy[key], rest, value)
+            let held = copy[key]
+            let placed = place(held, rest, value)
+            if unchanged(held, placed), JSON.object(values) != nil { return values }
+            copy[key] = placed
             return .object(copy)
         case .index(let index):
             var list = JSON.array(values) ?? []
             // An index far beyond the list names no place a form could fill, and padding up to it would
             // allocate that much, so the values stay as they are.
             guard index <= list.count + maxPadding else { return values }
+            let held = index < list.count ? list[index] : nil
+            let placed = place(held, rest, value)
+            if index < list.count, unchanged(held, placed ?? .null) { return values }
             while list.count <= index { list.append(.null) }
-            list[index] = place(list[index], rest, value) ?? .null
+            list[index] = placed ?? .null
             return .array(list)
         default:
             return values
@@ -600,6 +623,10 @@ enum Views {
     /// field's rules changes the entry's answer, and any rule reads an excluded field as absent.
     static func dependentsOf(_ node: AnyValue?, _ resolve: Resolver) -> [String: [String]] {
         var index: [String: [String]] = [:]
+        // The keys in the order added, so a list has the same order each time.
+        var order: [String] = []
+        // What each list holds, since a wide group lists thousands.
+        var listed: [String: Set<String>] = [:]
         var entries: [(reads: [String], target: String)] = []
         // The fields whose exclusion a field decides, by that field.
         var hides: [(by: String, field: String)] = []
@@ -608,7 +635,8 @@ enum Views {
         var rewritten: [String] = []
         func add(_ read: String, _ target: String) {
             if target.isEmpty || target == read { return }
-            if index[read]?.contains(target) != true { index[read, default: []].append(target) }
+            if index[read] == nil { order.append(read) }
+            if listed[read, default: []].insert(target).inserted { index[read, default: []].append(target) }
         }
         func visit(_ node: AnyValue?, _ at: String, _ seen: [String], _ owner: String?, _ depth: Int) {
             guard depth < Engine.maxValueDepth, let current = JSON.object(node) else { return }
@@ -690,11 +718,15 @@ enum Views {
                 if !seen.contains(key) { ownFields(Engine.referenceOf(object, resolve).map { .object($0) }, seen + [key], &found) }
                 return
             }
-            for name in JSON.sorted((JSON.object(object["properties"]) ?? [:]).keys) where !found.contains(name) { found.append(name) }
+            for name in JSON.sorted((JSON.object(object["properties"]) ?? [:]).keys) { found.append(name) }
             for branch in JSON.array(object["oneOf"]) ?? [] { ownFields(branch, seen, &found) }
         }
         func childPath(_ at: String, _ name: String?, _ many: String?) -> String {
             name.map { joinKey(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at)
+        }
+        func once(_ names: [String]) -> [String] {
+            var seen = Set<String>()
+            return names.filter { seen.insert($0).inserted }
         }
         func inside(_ current: AnyValue?, _ at: String, _ seen: [String], _ found: inout [String]) {
             guard let object = JSON.object(current) else { return }
@@ -704,7 +736,7 @@ enum Views {
             }
             children(object) { child, name, many in
                 let path = childPath(at, name, many)
-                if (name != nil || many != nil), !found.contains(path) { found.append(path) }
+                if name != nil || many != nil { found.append(path) }
                 inside(child, path, seen, &found)
             }
         }
@@ -726,7 +758,8 @@ enum Views {
                     ownFields(child, seen, &own)
                     var found: [String] = []
                     inside(child, path, seen, &found)
-                    for read in found { for field in own { add(read, joinKey(path, field)) } }
+                    let fields = once(own)
+                    for read in once(found) { for field in fields { add(read, joinKey(path, field)) } }
                 }
                 optionals(child, path, seen, depth + 1)
             }
@@ -736,7 +769,8 @@ enum Views {
         let shaped = JSON.sorted(index.keys)
         for entry in entries {
             for read in entry.reads { add(read, entry.target) }
-            for changed in shaped where index[changed]?.contains(where: { entry.reads.contains($0) }) == true { add(changed, entry.target) }
+            let reads = Set(entry.reads)
+            for changed in shaped where listed[changed]?.isDisjoint(with: reads) == false { add(changed, entry.target) }
         }
         // Rules read an excluded field as absent, so what decides that decides what they answer too,
         // through as many fields as exclude one another in turn.
@@ -745,8 +779,8 @@ enum Views {
         while !hides.isEmpty, before != size() {
             before = size()
             for (by, field) in hides {
-                for (read, fields) in index where read == field || read.hasPrefix(field + ".") || read.hasPrefix(field + "[]") {
-                    for target in fields { add(by, target) }
+                for read in order where read == field || read.hasPrefix(field + ".") || read.hasPrefix(field + "[]") {
+                    for target in index[read] ?? [] { add(by, target) }
                 }
             }
         }

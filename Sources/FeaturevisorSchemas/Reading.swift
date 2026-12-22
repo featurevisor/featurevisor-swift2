@@ -167,7 +167,7 @@ final class Reading {
     private var onLargeStack = false
 
     private func follow(_ reference: Node, _ value: AnyValue, _ spot: Int, _ depth: Int, _ hops: Int) -> AnyValue? {
-        guard depth == Engine.stackHop, !onLargeStack else { return followHere(reference, value, spot, depth, hops) }
+        guard depth == Engine.stackHop, !onLargeStack, !Engine.hasRoom else { return followHere(reference, value, spot, depth, hops) }
         // Deep enough to need a stack of its own, as validating the same value does.
         onLargeStack = true
         defer { onLargeStack = false }
