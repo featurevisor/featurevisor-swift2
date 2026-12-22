@@ -20,14 +20,30 @@ enum FormData {
         return kind == "number" || kind == "boolean" ? kind : nil
     }
 
-    /// The type the rules a field's text is read by say: a nullable field's are its other branch's.
-    private static func fieldType(_ node: AnyValue?, _ resolve: Resolver) -> String? {
+    /// The kind several branches' texts are read as: the one kind they all have, or nil where they differ.
+    private static func agreedKind(_ kinds: [String?]) -> String? {
+        let first = kinds[0]
+        if kinds.allSatisfy({ $0 == first }) { return first == "object" || first == "array" ? nil : first }
+        return kinds.allSatisfy({ $0 == "integer" || $0 == "number" }) ? "number" : nil
+    }
+
+    /// The kind of value a field's text fills. A nullable field's is its other branch's, and that of a `oneOf` of
+    /// several, such as choices written as constants, is the kind they all have. Nodes have no identity here, so
+    /// `seen` holds the schemas on the way, and one that comes back to itself stops.
+    private static func fieldType(_ node: AnyValue?, _ resolve: Resolver, seen: [String] = []) -> String? {
         guard let resolved = Engine.resolveNode(node, resolve) else { return nil }
+        let schema = Engine.target(node, resolve)?.schema
+        if let schema, seen.contains(schema) { return nil }
         if let type = JSON.string(resolved["type"]) { return type }
         if let options = JSON.array(resolved["enum"]) { return listedType(options) }
         if let constant = resolved["const"] { return listedType([constant]) }
-        if JSON.array(resolved["oneOf"]) != nil, let branch = Derived.nonNullBranch(resolved, resolve) { return JSON.string(branch["type"]) }
-        return nil
+        guard let branches = JSON.array(resolved["oneOf"]) else { return nil }
+        let inside = schema.map { seen + [$0] } ?? seen
+        let kinds = branches
+            .filter { Engine.resolveNode($0, resolve).map { $0["const"] != .null } ?? false }
+            .map { fieldType($0, resolve, seen: inside) }
+        if kinds.isEmpty { return nil }
+        return kinds.count == 1 ? kinds[0] : agreedKind(kinds)
     }
 
     /// The names and texts of a raw `application/x-www-form-urlencoded` body, in the order posted.
@@ -377,13 +393,15 @@ enum FormData {
                 continue
             }
 
+            var type = fieldType(field.node, resolve)
             // A name given several times, or written `tags[]`, fills an array field.
-            if Engine.resolveNode(field.node, resolve)?["type"] == .string("array"), steps.last != .items {
+            if type == "array", steps.last != .items {
                 steps.append(.items)
                 guard let items = find(steps) else { continue }
                 field = items
+                type = fieldType(field.node, resolve)
             }
-            set(result, steps, Draft(leaf: readText(raw, fieldType(field.node, resolve))))
+            set(result, steps, Draft(leaf: readText(raw, type)))
         }
         let places = placesOf(result)
         return Reading(value: settle(node, result, resolve, walk.adjust), rows: places)

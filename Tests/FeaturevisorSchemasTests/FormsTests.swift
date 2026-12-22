@@ -61,6 +61,12 @@ final class FormsTests: XCTestCase {
         XCTAssertEqual(orderIssues(result.issues.reversed(), handle: handle).map(\.field), ["b", "a", "rows.0.z", "rows.1.z", "extra"])
     }
 
+    func testChoicesWrittenAsConstantsAndNullableListsAreReadByTheirKind() throws {
+        let s = try schemas(#"{"form":{"hash":"f","type":"object","properties":{"level":{"oneOf":[{"const":1},{"const":2}]},"extras":{"oneOf":[{"type":"array","items":{"type":"string"}},{"const":null}]},"loop":{"schema":"loop"}}},"loop":{"hash":"l","oneOf":[{"schema":"loop"},{"const":null}]}}"#)
+        // Numbers as constants are numbers, a nullable list by its name twice fills both, and a schema that comes back to itself ends.
+        XCTAssertEqual(s.get("form").fromFormData("level=2&extras=a&extras=b&loop=1"), try value(#"{"level":2,"extras":["a","b"],"loop":"1"}"#))
+    }
+
     func testHostileSchemasEndInsteadOfOverflowing() throws {
         let s = try schemas(#"{"x":{"hash":"x","oneOf":[{"schema":"x"}]},"t":{"hash":"t","type":"object","properties":{"next":{"oneOf":[{"schema":"t"},{"const":null}]}}}}"#)
         XCTAssertFalse(s.validate("x", .string("a")).isValid)
