@@ -262,6 +262,15 @@ public struct CheckInfo: Sendable {
     }
 }
 
+/// What a check in code answers: `.pass`, or `.fail(params:)`, whose params join the issue's and fill its
+/// message, such as the slug that is taken. A boolean literal is `true` for a pass and `false` for a failure.
+public enum CheckAnswer: Sendable, ExpressibleByBooleanLiteral {
+    case pass
+    case fail(params: [String: AnyValue] = [:])
+
+    public init(booleanLiteral value: Bool) { self = value ? .pass : .fail() }
+}
+
 /// A check in code that rules cannot express, such as whether a username is taken.
 ///
 /// It gets the value at its path and passes with `true`. It runs after the
@@ -275,8 +284,8 @@ public struct CheckInfo: Sendable {
 /// ```
 public struct Refinement: Sendable {
     enum Check: Sendable {
-        case sync(@Sendable (AnyValue, CheckInfo) throws -> Bool)
-        case async(@Sendable (AnyValue, CheckInfo) async throws -> Bool)
+        case sync(@Sendable (AnyValue, CheckInfo) throws -> CheckAnswer)
+        case async(@Sendable (AnyValue, CheckInfo) async throws -> CheckAnswer)
     }
 
     public let key: String
@@ -300,7 +309,37 @@ public struct Refinement: Sendable {
         self.path = path
         self.reads = reads
         self.message = message
-        self.check = .sync(check)
+        self.check = .sync { value, info in try check(value, info) ? .pass : .fail() }
+    }
+
+    /// A check that answers at once with a `CheckAnswer`, so a failure can give params for its message.
+    public static func answering(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        _ answer: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) throws -> CheckAnswer
+    ) -> Refinement {
+        Refinement(key, path: path, reads: reads, message: message, made: .sync(answer))
+    }
+
+    /// A check that answers later with a `CheckAnswer`, so a failure can give params for its message.
+    public static func answeringLater(
+        _ key: String,
+        path: String = "",
+        reads: [String] = [],
+        message: String? = nil,
+        _ answer: @escaping @Sendable (_ value: AnyValue, _ info: CheckInfo) async throws -> CheckAnswer
+    ) -> Refinement {
+        Refinement(key, path: path, reads: reads, message: message, made: .async(answer))
+    }
+
+    private init(_ key: String, path: String, reads: [String], message: String?, made: Check) {
+        self.key = key
+        self.path = path
+        self.reads = reads
+        self.message = message
+        self.check = made
     }
 
     /// A check that answers later, such as one asking a server. Only the asynchronous `validate` waits for it.
@@ -315,7 +354,7 @@ public struct Refinement: Sendable {
         self.path = path
         self.reads = reads
         self.message = message
-        self.check = .async(asyncCheck)
+        self.check = .async { value, info in try await asyncCheck(value, info) ? .pass : .fail() }
     }
 }
 
@@ -426,10 +465,14 @@ public struct FieldConstraints: Equatable, Sendable, Encodable {
     public var step: Double?
     /// Whether the field is a list, as a multiple select is.
     public var multiple = false
+    /// The fewest items a list takes, for a counter such as "1 of 3 at least".
+    public var minItems: Int?
+    /// The most items a list takes, so an add button can stop there.
+    public var maxItems: Int?
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey { case required, minLength, maxLength, min, max, step, multiple }
+    private enum CodingKeys: String, CodingKey { case required, minLength, maxLength, min, max, step, multiple, minItems, maxItems }
 
     /// As JSON in the JavaScript package's shape, leaving out what is unset.
     public func encode(to encoder: Encoder) throws {
@@ -441,6 +484,8 @@ public struct FieldConstraints: Equatable, Sendable, Encodable {
         try container.encodeIfPresent(max, forKey: .max)
         try container.encodeIfPresent(step, forKey: .step)
         if multiple { try container.encode(true, forKey: .multiple) }
+        try container.encodeIfPresent(minItems, forKey: .minItems)
+        try container.encodeIfPresent(maxItems, forKey: .maxItems)
     }
 }
 

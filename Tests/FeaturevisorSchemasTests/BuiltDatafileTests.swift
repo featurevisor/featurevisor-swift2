@@ -136,6 +136,51 @@ final class BuiltDatafileTests: XCTestCase {
         }
     }
 
+    private func schemas(of datafile: AnyValue?, context: Context? = nil) throws -> Schemas {
+        Schemas(createFeaturevisor(FeaturevisorOptions(
+            datafile: try DatafileContent.fromData(JSONEncoder().encode(try XCTUnwrap(datafile))), context: context ?? [:], logLevel: .fatal
+        )))
+    }
+
+    private func issuesJSON(_ result: SchemaResult) throws -> [String] {
+        try result.issues.map { canonical(try json($0)) }.sorted()
+    }
+
+    func testAFieldInAViewRunsTheEntriesAroundIt() throws {
+        for testCase in try XCTUnwrap(expected()["viewFields"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = Schemas(try instance([:]))
+            var handle = schemas.get(object["schema"]?.asString() ?? "")
+            if let input = object["input"] { handle = handle.withInput(input) }
+            let result = handle.field(object["field"]?.asString() ?? "").validate(object["value"])
+            XCTAssertEqual(try issuesJSON(result), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "\(object["field"] ?? .null) \(object["value"] ?? .null)")
+        }
+    }
+
+    func testReadsFormDataUnderMutations() throws {
+        let section = try XCTUnwrap(expected()["formsUnderMutations"]?.asObject())
+        for testCase in try XCTUnwrap(section["cases"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"])
+            let handle = schemas.get(object["schema"]?.asString() ?? "")
+            let value = handle.fromFormData(object["body"]?.asString() ?? "", context: object["context"]?.asObject())
+            XCTAssertEqual(canonical(value), canonical(object["value"] ?? .null), "\(object["body"] ?? .null) \(object["context"] ?? .null)")
+        }
+    }
+
+    func testWordsAnOpenObjectsKeysByTheirOwnKey() throws {
+        let section = try XCTUnwrap(expected()["openKeys"]?.asObject())
+        for testCase in try XCTUnwrap(section["cases"]?.asArray()) {
+            let object = try XCTUnwrap(testCase.asObject())
+            let schemas = try schemas(of: section["datafile"])
+            var handle = schemas.get(object["schema"]?.asString() ?? "")
+            if let input = object["input"] { handle = handle.withInput(input) }
+            let result: SchemaResult
+            if let field = object["field"]?.asString() { result = handle.field(field).validate(object["value"]) } else { result = handle.validate(object["value"] ?? .null) }
+            XCTAssertEqual(try issuesJSON(result), (object["issues"]?.asArray() ?? []).map(canonical).sorted(), "\(object["field"] ?? .null) \(object["value"] ?? .null)")
+        }
+    }
+
     func testNamesTheCodesAndKindsTheFixtureNames() throws {
         let codes = try XCTUnwrap(expected()["codes"]?.asObject())
         XCTAssertEqual(IssueCode.all.map(\.rawValue).sorted(), (codes["issues"]?.asArray() ?? []).compactMap { $0.asString() }.sorted())
@@ -180,6 +225,9 @@ final class BuiltDatafileTests: XCTestCase {
             "subscription": schemas.get("subscription"), "subscriptionReader": schemas.get("subscription").field("readers[]"),
             "subscriptionNotify": schemas.get("subscription").field("notify"),
             "order": order, "dutchOrder": dutchOrder, "dutchOrderKind": dutchOrder.field("documentKind"),
+            "membershipBusinessBilling": memberBusiness.field("billing").withInput(try json(#"{"country":"nl","city":5}"#)),
+            "membershipBilling": schemas.get("membership").field("billing").withInput(try json(#"{"city":5}"#)),
+            "orderInNl": Schemas(try instance(["country": .string("nl")])).get("order"),
         ]
         XCTAssertEqual(handles.count, members.count, "the fixture describes as many handles as the test builds")
         for (name, handle) in handles {
@@ -263,6 +311,8 @@ final class BuiltDatafileTests: XCTestCase {
         if let value = constraints.max { map["max"] = .double(value) }
         if let value = constraints.step { map["step"] = .double(value) }
         if constraints.multiple { map["multiple"] = .bool(true) }
+        if let value = constraints.minItems { map["minItems"] = .int(value) }
+        if let value = constraints.maxItems { map["maxItems"] = .int(value) }
         return .object(map)
     }
 }

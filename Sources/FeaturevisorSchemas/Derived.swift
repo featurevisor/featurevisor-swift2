@@ -119,6 +119,9 @@ enum Derived {
             constraints.step = range.step
         case "array":
             constraints.multiple = true
+            // So an add button can stop at the limit and a counter say "3 of 20".
+            constraints.minItems = JSON.number(rules["minItems"]).flatMap(clamped)
+            constraints.maxItems = JSON.number(rules["maxItems"]).flatMap(clamped)
         default:
             break
         }

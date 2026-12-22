@@ -118,11 +118,88 @@ enum Views {
         return found
     }
 
+    /// Whether a schema has `issues` entries at any depth, or a mutation that writes them, through references too.
+    static func holdsEntries(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            if !(JSON.array(each["issues"]) ?? []).isEmpty { return true }
+            return (JSON.array(each["mutations"]) ?? []).contains { mutation in
+                (JSON.array(JSON.object(mutation)?["operations"]) ?? []).contains { operation in
+                    (JSON.array(JSON.object(operation)?["path"]) ?? []).contains(.string("issues"))
+                }
+            }
+        }
+    }
+
     /// Whether a schema has mutations that always apply, at any depth, which the build could not apply itself.
     static func alwaysChanges(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
         someNode(node, resolve) { each in
             JSON.array(each["mutations"])?.contains { JSON.object($0)?["conditions"] == .string("*") } ?? false
         }
+    }
+
+    /// The attributes a schema's rules read from outside the value, in its conditions and its keywords' and
+    /// defaults' reads, and whether that is all they read. A segment, a feature or a variable reads more than
+    /// an attribute, so a schema that has one is not complete.
+    static func outsideReads(_ node: AnyValue?, _ resolve: Resolver) -> (names: [String], complete: Bool) {
+        var names = Set<String>()
+        var complete = true
+        func source(_ value: AnyValue?) {
+            guard let object = JSON.object(value) else { return }
+            if case .string(let name)? = object["attribute"] { names.insert(String(name.split(separator: ".").first ?? "")) }
+            else if object["input"] == nil, object["table"] == nil { complete = false }
+            if object["lookup"] != nil { source(object["lookup"]); source(object["key"]) }
+        }
+        func conditions(_ value: AnyValue?, _ depth: Int) {
+            guard depth < Engine.maxValueDepth, let tree = Engine.conditionTree(value) else { return }
+            switch tree {
+            case .string(let text): if text != "*" { complete = false }
+            case .array(let items): for item in items { conditions(item, depth + 1) }
+            case .object(let object):
+                let groups = ["and", "or", "not"].filter { object[$0] != nil }
+                if !groups.isEmpty { for group in groups { conditions(object[group], depth + 1) }; return }
+                if case .string(let name)? = object["attribute"] { names.insert(String(name.split(separator: ".").first ?? "")) }
+                else if object["input"] == nil { complete = false }
+                if let from = object["valueFrom"] { source(from) }
+            default: break
+            }
+        }
+        _ = someNode(node, resolve) { each in
+            for list in ["mutations", "issues"] {
+                for entry in JSON.array(each[list]) ?? [] { conditions(JSON.object(entry)?["conditions"], 0) }
+            }
+            for keyword in Keywords.names(each) { source(each[keyword]) }
+            if Keywords.isDefaultRead(each) { source(JSON.object(each["annotations"])?["default"]) }
+            return false
+        }
+        return (names.sorted(), complete)
+    }
+
+    /// Whether conditions read the value at their node, through `input` or a `valueFrom` that reads it.
+    static func readsInputCondition(_ conditions: AnyValue?) -> Bool {
+        var found = false
+        inputs(conditions) { _ in found = true }
+        return found
+    }
+
+    /// A matcher for what describes a schema without an input: conditions that read the input do not
+    /// match, and those that read only the context, or nothing, as `*`, are answered.
+    static func contextOnly(_ match: @escaping Matcher) -> Matcher {
+        { conditions, input in !readsInputCondition(conditions) && match(conditions, input) }
+    }
+
+    /// Whether a schema has mutations, at any depth and through references, whose conditions read the context alone.
+    static func contextMutates(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { each in
+            JSON.array(each["mutations"])?.contains { mutation in
+                let conditions = JSON.object(mutation)?["conditions"]
+                return conditions != .string("*") && !readsInputCondition(conditions)
+            } ?? false
+        }
+    }
+
+    /// Whether a schema has mutations at any depth, through references, which can change how its form data reads.
+    static func holdsMutations(_ node: AnyValue?, _ resolve: Resolver) -> Bool {
+        someNode(node, resolve) { !(JSON.array($0["mutations"]) ?? []).isEmpty }
     }
 
     /// The keys of the schemas a node references, one through another and through a nullable one's branch.
@@ -538,6 +615,58 @@ enum Views {
             }
         }
         visit(node, "", [], nil, 0)
+        // An optional object left with no values once read is not there, so each field inside one
+        // decides whether its own fields are asked for, at every depth.
+        func holdsObject(_ field: AnyValue?) -> Bool {
+            var target = JSON.object(field)
+            if let reference = target, JSON.string(reference["schema"]) != nil { target = Engine.referenceOf(reference, resolve) }
+            guard let target else { return false }
+            return target["type"] == .string("object") || JSON.object(target["properties"]) != nil || JSON.array(target["oneOf"]) != nil
+        }
+        func ownFields(_ current: AnyValue?, _ seen: [String], _ found: inout [String]) {
+            guard let object = JSON.object(current) else { return }
+            if let key = JSON.string(object["schema"]) {
+                if !seen.contains(key) { ownFields(Engine.referenceOf(object, resolve).map { .object($0) }, seen + [key], &found) }
+                return
+            }
+            for name in JSON.sorted((JSON.object(object["properties"]) ?? [:]).keys) where !found.contains(name) { found.append(name) }
+            for branch in JSON.array(object["oneOf"]) ?? [] { ownFields(branch, seen, &found) }
+        }
+        func childPath(_ at: String, _ name: String?, _ many: String?) -> String {
+            name.map { join(at, $0) } ?? (many == "[]" ? at + "[]" : many.map { join(at, $0) } ?? at)
+        }
+        func inside(_ current: AnyValue?, _ at: String, _ seen: [String], _ found: inout [String]) {
+            guard let object = JSON.object(current) else { return }
+            if let key = JSON.string(object["schema"]) {
+                if !seen.contains(key) { inside(Engine.referenceOf(object, resolve).map { .object($0) }, at, seen + [key], &found) }
+                return
+            }
+            children(object) { child, name, many in
+                let path = childPath(at, name, many)
+                if (name != nil || many != nil), !found.contains(path) { found.append(path) }
+                inside(child, path, seen, &found)
+            }
+        }
+        func optionals(_ current: AnyValue?, _ at: String, _ seen: [String], _ depth: Int) {
+            guard depth < Engine.maxValueDepth, let object = JSON.object(current) else { return }
+            if let key = JSON.string(object["schema"]) {
+                if !seen.contains(key) { optionals(Engine.referenceOf(object, resolve).map { .object($0) }, at, seen + [key], depth + 1) }
+                return
+            }
+            children(object) { child, name, many in
+                let path = childPath(at, name, many)
+                if let name, holdsObject(child) {
+                    _ = name
+                    var own: [String] = []
+                    ownFields(child, seen, &own)
+                    var found: [String] = []
+                    inside(child, path, seen, &found)
+                    for read in found { for field in own { add(read, join(path, field)) } }
+                }
+                optionals(child, path, seen, depth + 1)
+            }
+        }
+        optionals(node, "", [], 0)
         // Entries judge no shape themselves, so one pass over what the rest can change is enough.
         let shaped = JSON.sorted(index.keys)
         for entry in entries {
@@ -594,6 +723,16 @@ enum Views {
 
     // MARK: Progress
 
+    /// Whether a value is one of a field's choices now, or the field has none. A list of choices is,
+    /// while one of its items still is.
+    private static func isChoice(_ field: AnyValue?, _ value: AnyValue, _ resolve: Resolver) -> Bool {
+        let options = Derived.options(field, resolve)
+        if options.isEmpty { return true }
+        let offered = { (item: AnyValue) in options.contains { JSON.same($0.value, item) } }
+        if case .array(let items) = value { return items.contains(where: offered) }
+        return offered(value)
+    }
+
     /// The fields required now in a value, by dots with each row's index, with each node's matching
     /// mutations applied for the value at it, inside the objects and rows the value holds, and those of
     /// them without a value. A field that is absent is not there, as validation reads it.
@@ -624,15 +763,25 @@ enum Views {
             }
             guard case .object(let object)? = value else { return }
             let properties = JSON.object(rules["properties"])
-            for (name, _) in Engine.requiredKeys(rules, value) {
-                if JSON.object(properties?[name])?["excluded"] == .bool(true) { continue }
+            let keys = Engine.requiredKeys(rules, value)
+            let asked = Set(keys.map(\.key))
+            for (name, _) in keys {
+                let field = properties?[name]
+                // An object is no field to fill: its own required fields are, below.
+                if JSON.object(field)?["excluded"] == .bool(true) || Reading.holdsObject(field, resolve) { continue }
                 let path = join(at, name)
+                let given = object[name]
                 required.append(path)
-                if object[name] == nil { missing.append(path) }
+                if given == nil || given == .array([]) || !isChoice(field, given!, resolve) { missing.append(path) }
             }
-            // In name order, which every SDK can follow whatever its maps keep.
+            // In name order, which every SDK can follow whatever its maps keep. A required object
+            // nothing was entered for counts what it asks for.
             for name in JSON.sorted((properties ?? [:]).keys) {
-                if let child = object[name] { visit(properties![name], join(at, name), child, followed, 0, depth + 1) }
+                let field = properties![name]
+                if let child = object[name] { visit(field, join(at, name), child, followed, 0, depth + 1) }
+                else if asked.contains(name), JSON.object(field)?["excluded"] != .bool(true), Reading.holdsObject(field, resolve) {
+                    visit(field, join(at, name), .object([:]), followed, 0, depth + 1)
+                }
             }
         }
         visit(node, "", value, [], 0, 0)

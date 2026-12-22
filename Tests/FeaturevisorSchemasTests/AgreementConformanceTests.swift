@@ -18,6 +18,8 @@ final class AgreementConformanceTests: XCTestCase {
         if let value = constraints.max { map["max"] = .double(value) }
         if let value = constraints.step { map["step"] = .double(value) }
         if constraints.multiple { map["multiple"] = .bool(true) }
+        if let value = constraints.minItems { map["minItems"] = .int(value) }
+        if let value = constraints.maxItems { map["maxItems"] = .int(value) }
         return .object(map)
     }
 

@@ -73,6 +73,13 @@ enum FormData {
     /// The largest whole number a double holds exactly.
     private static let maxSafeInteger = 9_007_199_254_740_991.0
 
+    /// Whether text is a sign and digits, so `55.000` or `1e3` stay text an `integer` refuses.
+    private static func spellsInteger(_ text: String) -> Bool {
+        var bytes = Array(text.utf8)[...]
+        if bytes.first == 0x2B || bytes.first == 0x2D { bytes = bytes.dropFirst() }
+        return !bytes.isEmpty && bytes.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
+
     /// Whether text spells a number as JavaScript's `Number` does: `[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?`, all of it.
     private static func spellsNumber(_ text: String) -> Bool {
         var bytes = text.utf8.makeIterator()
@@ -104,7 +111,7 @@ enum FormData {
         switch type {
         case "integer", "number":
             let text = JSON.trimmed(raw)
-            guard spellsNumber(text), let number = Double(text) else { return .string(raw) }
+            guard type == "integer" ? spellsInteger(text) : spellsNumber(text), let number = Double(text) else { return .string(raw) }
             // One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
             let whole = number.isFinite && number.rounded() == number
             let held = type == "integer" && whole ? abs(number) <= maxSafeInteger : number.isFinite
@@ -119,22 +126,29 @@ enum FormData {
         }
     }
 
-    /// What is read so far: a value, a list that can have gaps, or an object. A class, so a value is set
-    /// where it goes without copying what is around it.
+    /// What is read so far: a value, a list, or an object. A class, so a value is set where it goes without
+    /// copying what is around it. A list is its rows by index, then those `[]` or a repeated name add, in
+    /// the order they were posted, and numbers its rows from 0 once everything is read, so a form that
+    /// removed a row reads the rest.
     private final class Draft {
         var leaf: AnyValue?
-        var list: [Draft?]?
+        var indexed: [Int: Draft]?
+        var added: [Draft] = []
         var map: [String: Draft]?
 
         init(leaf: AnyValue) { self.leaf = leaf }
-        init(list: Void) { self.list = [] }
+        init(list: Void) { self.indexed = [:] }
         init(map: Void) { self.map = [:] }
 
-        var isContainer: Bool { list != nil || map != nil }
+        var isList: Bool { indexed != nil }
+        var isContainer: Bool { indexed != nil || map != nil }
+
+        /// A list's rows in index order, then those added.
+        var rows: [Draft] { (indexed ?? [:]).sorted { $0.key < $1.key }.map(\.value) + added }
 
         func child(_ step: Paths.Step) -> Draft? {
             switch step {
-            case .index(let index): return list.flatMap { index < $0.count ? $0[index] : nil } ?? map?[String(index)]
+            case .index(let index): return indexed?[index] ?? map?[String(index)]
             case .key(let key): return map?[key]
             case .values: return map?["*"]
             case .items: return nil
@@ -144,35 +158,16 @@ enum FormData {
         func put(_ step: Paths.Step, _ draft: Draft) {
             switch step {
             case .index(let index):
-                if list != nil {
-                    while list!.count <= index { list!.append(nil) }
-                    list![index] = draft
-                } else if map != nil { map![String(index)] = draft }
+                if indexed != nil { indexed![index] = draft } else if map != nil { map![String(index)] = draft }
             case .key(let key): map?[key] = draft
             case .values: map?["*"] = draft
-            case .items: list?.append(draft)
+            case .items: if indexed != nil { added.append(draft) }
             }
         }
     }
 
-    /// The gaps a path leaves in the lists it passes and those it makes, before anything is set.
-    private static func gaps(_ root: Draft, _ steps: [Paths.Step]) -> Int {
-        var gaps = 0
-        var at: Draft? = root
-        for step in steps {
-            if case .index(let index) = step, index > (at?.list?.count ?? 0) { gaps += index - (at?.list?.count ?? 0) }
-            at = step == .items ? nil : at?.child(step)
-        }
-        return gaps
-    }
-
-    /// Sets a value at a path, making the objects and lists on the way. With `keep`, an existing value
-    /// stays. A path that would leave more gaps in the lists on its way than `room` has left sets
-    /// nothing, so a few names never fill millions of rows.
-    private static func set(_ root: Draft, _ steps: [Paths.Step], _ value: Draft, _ room: inout Int, keep: Bool = false) {
-        let needed = gaps(root, steps)
-        if needed > room { return }
-        room -= needed
+    /// Sets a value at a path, making the objects and lists on the way. With `keep`, an existing value stays.
+    private static func set(_ root: Draft, _ steps: [Paths.Step], _ value: Draft, keep: Bool = false) {
         var container = root
         for (index, step) in steps.enumerated() {
             let last = index == steps.count - 1
@@ -181,7 +176,7 @@ enum FormData {
                 return Draft(map: ())
             }
             if case .items = step {
-                guard container.list != nil else { return }
+                guard container.isList else { return }
                 if last { container.put(step, value) } else {
                     let made = child()
                     container.put(step, made)
@@ -200,14 +195,14 @@ enum FormData {
         }
     }
 
-    /// Keeps the row an empty input sits in, so the rows after it keep their indices.
-    private static func keepRow(_ root: Draft, _ steps: [Paths.Step], _ node: AnyValue?, _ resolve: Resolver, _ room: inout Int) {
+    /// Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
+    private static func keepRow(_ root: Draft, _ steps: [Paths.Step], _ node: AnyValue?, _ resolve: Resolver) {
         guard let node else { return }
         for end in stride(from: steps.count - 1, through: 0, by: -1) {
             guard case .index = steps[end] else { continue }
             let row = Array(steps[...end])
             if let located = Store.locate(resolve, node, row), Derived.isObjectNode(Engine.resolveNode(located.node, resolve)) {
-                set(root, row, Draft(map: ()), &room, keep: true)
+                set(root, row, Draft(map: ()), keep: true)
                 return
             }
         }
@@ -221,7 +216,7 @@ enum FormData {
     /// What a draft says as a value, settled by nothing.
     private static func plain(_ draft: Draft) -> AnyValue {
         if let leaf = draft.leaf { return leaf }
-        if let list = draft.list { return .array(list.map { $0.map(plain) ?? .null }) }
+        if draft.isList { return .array(draft.rows.map(plain)) }
         return .object((draft.map ?? [:]).mapValues(plain))
     }
 
@@ -242,13 +237,10 @@ enum FormData {
     private static func settle(_ node: AnyValue?, _ draft: Draft, _ resolve: Resolver, above: [String] = [], absent: Bool = false, depth: Int = 0) -> AnyValue {
         let at = shallow(draft)
         let rules = Engine.resolveNode(node, resolve, at).flatMap { Derived.nonNullBranch($0, resolve, at) }
-        if let list = draft.list {
+        if draft.isList {
             let items = rules?["type"] == .string("array") ? rules?["items"] : nil
-            let rows = Derived.isObjectNode(Engine.resolveNode(items, resolve))
             guard depth < Engine.maxValueDepth else { return plain(draft) }
-            return .array(list.compactMap { slot in
-                slot == nil && !rows ? nil : settle(items, slot ?? Draft(map: ()), resolve, above: above, depth: depth + 1)
-            })
+            return .array(draft.rows.map { settle(items, $0, resolve, above: above, depth: depth + 1) })
         }
         guard let fields = draft.map, let rules, depth < Engine.maxValueDepth else { return plain(draft) }
         let own = identity(rules)
@@ -281,25 +273,28 @@ enum FormData {
 
     /// Reads names and texts in the order a browser posts them by a schema's types: names such as
     /// `address.city` or `items[0].name` nest, a name given several times fills an array field, an
-    /// empty text is absent, or `null` for a nullable field, numbers and booleans are read from their
-    /// text, and names the schema does not describe are left out. So is a name with an index no smaller
-    /// than the number of entries, and one that would leave the lists more gaps than that number, since
-    /// no form sends either.
+    /// empty string is absent, or `null` for a nullable field, numbers and booleans are read from their
+    /// text, and names the schema does not describe are left out, as is any that would reach an object's
+    /// prototype. A list's rows come in index order, numbered from 0, so a form that removed a row reads
+    /// the rest in order, and every row posted stays: a row whose inputs were all empty is an empty
+    /// object, and an empty string named by its index in a list of values is an empty string.
     static func read(_ node: AnyValue?, _ data: [URLQueryItem], _ resolve: Resolver) -> AnyValue {
         let result = Draft(map: ())
-        var room = data.count
         for item in data {
             let raw = item.value ?? ""
             var steps = Paths.parse(item.name)
-            if steps.isEmpty || steps.count > maxSteps || steps.contains(where: { if case .index(let index) = $0 { return index >= data.count } else { return false } }) { continue }
+            if steps.isEmpty || steps.count > maxSteps || steps.contains(where: { if case .key(let key) = $0 { return unsafeKeys.contains(key) } else { return false } }) { continue }
             guard let node, var field = Store.locate(resolve, node, steps) else { continue }
 
             if raw.isEmpty {
                 // Clearing a nullable field is how a form sets it to null.
                 if Derived.takesNull(field.node, resolve) && fieldType(field.node, resolve) != "array" {
-                    set(result, steps, Draft(leaf: .null), &room)
+                    set(result, steps, Draft(leaf: .null))
+                } else if case .index? = steps.last, !Derived.isObjectNode(Engine.resolveNode(field.node, resolve)) {
+                    // A list's item is a value, so an empty one keeps its place.
+                    set(result, steps, Draft(leaf: .string("")))
                 } else {
-                    keepRow(result, steps, node, resolve, &room)
+                    keepRow(result, steps, node, resolve)
                 }
                 continue
             }
@@ -310,8 +305,11 @@ enum FormData {
                 guard let items = Store.locate(resolve, node, steps) else { continue }
                 field = items
             }
-            set(result, steps, Draft(leaf: readText(raw, fieldType(field.node, resolve))), &room)
+            set(result, steps, Draft(leaf: readText(raw, fieldType(field.node, resolve))))
         }
         return settle(node, result, resolve)
     }
+
+    /// Keys that lead to an object's prototype, which no name a form posts may reach.
+    private static let unsafeKeys: Set<String> = ["__proto__", "prototype", "constructor"]
 }

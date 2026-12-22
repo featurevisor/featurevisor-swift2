@@ -145,7 +145,7 @@ final class ApiRoundTests: XCTestCase {
 
     func testADatafileWithTheSameRevisionIsNotServedStaleToAHeldView() throws {
         func datafile(_ country: String) -> String {
-            #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":""# + country + #""}]}},"schemas":{"signUp":{"hash":"s","type":"object","properties":{"taxId":{"type":"string"}},"mutations":[{"key":"dutch","conditions":["dutch"],"operations":[{"op":"append","path":["required"],"value":"taxId"}]}]}}}"#
+            #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":""# + country + #""}]}},"schemas":{"signUp":{"hash":"s","type":"object","properties":{"taxId":{"type":"string"}},"required":[],"mutations":[{"key":"dutch","conditions":["dutch"],"operations":[{"op":"append","path":["required"],"value":"taxId"}]}]}}}"#
         }
         let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile("nl")), context: ["country": .string("nl")], logLevel: .fatal))
         let s = Schemas(f)
@@ -234,5 +234,56 @@ final class ApiRoundTests: XCTestCase {
         XCTAssertEqual(s.keys, ["Alpha", "alpha", "zeta"])
         let handle = try schemas(#"{"f":{"hash":"f","type":"object","properties":{"age":{"type":"integer"}}}}"#).get("f")
         XCTAssertEqual(handle.fromFormData([("age", "12")]), try value(#"{"age":12}"#))
+    }
+
+    func testAFailedCheckGivesParamsForItsMessageAndChecksOnOnePlaceStopAtTheFirstFailure() async throws {
+        let s = try schemas(#"{"a":{"hash":"a","type":"object","properties":{"slug":{"type":"string","annotations":{"title":"Slug"}}}}}"#)
+        let calls = Box<[String]>([])
+        let handle = s.get("a", options: HandleOptions(refine: [
+            Refinement.answering("shape", path: "slug", message: "{slug} is not a slug") { value, _ in
+                calls.mutate { $0.append("shape") }
+                return value.asString()?.contains(" ") == true ? .fail(params: ["slug": value, "refine": .string("no"), "title": .string("no")]) : .pass
+            },
+            Refinement.answeringLater("free", path: "slug") { _, _ in
+                calls.mutate { $0.append("free") }
+                return false
+            },
+        ]))
+        let bad = try await handle.validate(AnyValue.object(["slug": .string("a b")]))
+        XCTAssertEqual(bad.issues.map(\.message), ["a b is not a slug"])
+        XCTAssertEqual(bad.issues.first?.params["refine"], .string("shape"))
+        XCTAssertEqual(bad.issues.first?.params["title"], .string("Slug"))
+        XCTAssertEqual(calls.value, ["shape"])
+        calls.mutate { $0 = [] }
+        let taken = try await handle.validate(AnyValue.object(["slug": .string("ab")]))
+        XCTAssertEqual(taken.issues.map(\.code), [.refine])
+        XCTAssertEqual(calls.value, ["shape", "free"])
+    }
+
+    func testACheckOnAFieldOnlyAMutationAddsHasItsTitle() throws {
+        let s = try schemas(#"{"o":{"hash":"o","type":"object","properties":{"business":{"type":"boolean"}},"mutations":[{"key":"b","conditions":[{"input":"business","operator":"equals","value":true}],"operations":[{"op":"set","path":["properties","vat"],"value":{"type":"string","annotations":{"title":"VAT number"}}}]}]}}"#)
+        let handle = s.get("o", options: HandleOptions(refine: [Refinement("known", path: "vat", check: { _, _ in false })]))
+        let result = handle.validate(AnyValue.object(["business": .bool(true), "vat": .string("NL1")]))
+        XCTAssertEqual(result.issues.first?.params["title"], .string("VAT number"))
+        XCTAssertEqual(result.issues.first?.message, "VAT number is not valid.")
+    }
+
+    func testAVersionFollowsWhatTheSchemaReadsAndHoldsNoContext() throws {
+        let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{},"schemas":{"signUp":{"hash":"s1","type":"object","properties":{"displayName":{"type":"string","maxLength":10}},"required":[],"mutations":[{"key":"paying","conditions":[{"attribute":"plan","operator":"in","value":["paid","enterprise"]}],"operations":[{"op":"set","path":["properties","displayName","maxLength"],"value":80}]}]}}}"#
+        let f = createFeaturevisor(FeaturevisorOptions(datafile: try DatafileContent.fromJSON(datafile), context: ["plan": .string("free"), "email": .string("user-1@example.com")], logLevel: .fatal))
+        let handle = Schemas(f).get("signUp")
+        let free = handle.version
+        // The locale is read by nothing, so a language switch asks nothing again.
+        f.setContext(["locale": .string("nl")])
+        XCTAssertEqual(handle.version, free)
+        f.setContext(["plan": .string("paid")])
+        let paid = handle.version
+        XCTAssertNotEqual(paid, free)
+        // From paid to enterprise reads the same attribute, whose value differs, so the digest follows it.
+        f.setContext(["plan": .string("enterprise")])
+        XCTAssertNotEqual(handle.version, paid)
+        let view = handle.withInput(AnyValue.object([:]), context: ["email": .string("user-2@example.com"), "plan": .string("free")])
+        XCTAssertFalse(view.version.contains("example"))
+        XCTAssertFalse(view.version.contains("free"))
     }
 }

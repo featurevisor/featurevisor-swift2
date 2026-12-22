@@ -35,6 +35,11 @@ final class Run {
     var reading: Reading?
     /// Which mutations matched which value at which node, shared by reading the value and judging it.
     let matches: MatchMemo
+    /// The first construct in conditions the SDK does not know, which fails a node closed.
+    var unsupported: (@Sendable (AnyValue) -> String?)?
+    /// Reports only the issue entries of the objects above this depth, for a field of a view, which judges
+    /// the entries around it on the whole input and its own below it.
+    var entriesAbove: Int?
 
     init(schema: String, sources: Messages.Sources, translate: (@Sendable (SchemaIssue, MessageInfo) -> String?)?,
          match: @escaping Matcher, read: Reader? = nil, trial: Bool = false, halt: Halt? = nil, reading: Reading? = nil,
@@ -58,11 +63,14 @@ final class Run {
         run.depth = depth
         run.following = following
         run.onLargeStack = onLargeStack
+        run.unsupported = unsupported
         return run
     }
 
     func untranslated() -> Run {
-        Run(schema: schema, sources: sources, translate: nil, match: match, read: read, halt: halt, reading: reading, matches: matches)
+        let run = Run(schema: schema, sources: sources, translate: nil, match: match, read: read, halt: halt, reading: reading, matches: matches)
+        run.unsupported = unsupported
+        return run
     }
 }
 
@@ -113,6 +121,8 @@ final class Position {
     var scopes: [Messages.Scope]
     /// The field's `title` annotation, which every issue about the field carries in its params.
     var title: String?
+    /// For a list's item without a title of its own, the list's, which its issues carry instead.
+    var listTitle: String?
     /// An issue entry's `message`, the field's own, which the schema's scopes can replace.
     var own: String?
     /// The object the field sits in, whose fields a lookup's key can read.
@@ -153,6 +163,7 @@ final class Position {
         // This position may have other messages around it than at the last walk.
         spare.scopes = scopes
         spare.title = nil
+        spare.listTitle = nil
         spare.own = nil
         spare.move(step, mpath: mpath, around: around)
         return spare
@@ -200,7 +211,7 @@ enum Failure {
     case mutation(schema: String, error: Error)
     case referenceDepth(schema: String)
     /// A key or a `format` this release does not read, from a newer release, by its name.
-    case keyword(schema: String, keyword: String, format: String?)
+    case keyword(schema: String, keyword: String, format: String?, construct: String? = nil)
     /// A keyword's value that has none, or one the keyword cannot use, by what it reads.
     case read(code: String, schema: String, keyword: String, read: String)
     case skipped(schema: String, keyword: String, read: String)
@@ -265,7 +276,7 @@ enum Engine {
         if run.trial || run.halted { return }
         var params = params
         // The field's title, so a message can say `{title} is required`.
-        if let title = at.title { params["title"] = .string(title) }
+        if let title = at.title ?? at.listTitle { params["title"] = .string(title) }
         let message = Messages.choose(code, params, at.path, at.lookup, run.sources, own: own)
         run.issues.append(SchemaIssue(message: message, path: at.path, code: code, params: params, schema: run.schema, mutation: nil))
     }
@@ -669,7 +680,11 @@ enum Engine {
                 var position: Position?
                 for (index, item) in list.enumerated() {
                     if let moving = position { moving.move(.index(index), mpath: "[]", around: at.around) }
-                    else { position = at.child(.index(index), mpath: "[]", around: at.around) }
+                    else {
+                        position = at.child(.index(index), mpath: "[]", around: at.around)
+                        // An item without a title of its own is about the list, so it takes the list's.
+                        position!.listTitle = at.title ?? at.listTitle
+                    }
                     let here = position!
                     if let items { items(item, run, here) }
                     else if case .string = item {} else {
@@ -1066,6 +1081,9 @@ enum Engine {
             else { at += list }
         } else if issue.code == .additionalProperties, let last = path.last {
             at += [.string("properties"), .string(last.description)]
+        } else if issue.code == .enum, let object = JSON.object(current), isConstList(object, resolve) {
+            // A list of consts reports `enum` for itself, so its rule is its `oneOf`, branches and all.
+            at.append(.string("oneOf"))
         } else {
             at.append(.string(issue.code.rawValue))
         }
@@ -1137,17 +1155,61 @@ enum Engine {
         return JSON.object(try applyVariableOperations(.object(rules), operations: decoded)) ?? [:]
     }
 
-    /// Applies one mutation's operations, as the SDK does. A change past a reference stays with the
-    /// reference instead, since the schema it leads to belongs to every other use too, and can change
-    /// on its own.
+    /// The operations the SDK knows, whose paths must reach what they change. The SDK refuses any other.
+    private static let knownOperations: Set<String> = ["set", "append", "appendUnique", "removeValue", "prepend", "before", "after", "remove"]
+
+    /// What one part of an operation's path reaches in a node's rules, or nil when it reaches nothing.
+    private static func reachedBy(_ current: AnyValue?, _ part: AnyValue) -> AnyValue? {
+        switch current {
+        case .array(let list)?:
+            if case .int(let index) = part { return list.indices.contains(index) ? list[index] : nil }
+            guard let select = JSON.object(JSON.object(part)?["select"]), let property = JSON.string(select["property"]),
+                  let values = JSON.array(select["values"]) else { return nil }
+            // An item a selector picks, as the SDK picks it.
+            for item in list {
+                if let found = JSON.object(item)?[property], values.contains(where: { JSON.same($0, found) }) { return item }
+            }
+            return nil
+        case .object(let object)?:
+            guard case .string(let key) = part else { return nil }
+            return object[key]
+        default:
+            return nil
+        }
+    }
+
+    /// Whether an operation's path reaches what it changes, as lint requires: every part must be there,
+    /// but for a `set` that adds a key to an object, or an item at a list's end. A schema's mutation that
+    /// reaches nothing is from a datafile lint never checked, which fails closed.
+    private static func operationReaches(_ rules: Node, _ operation: Node) -> Bool {
+        guard case .string(let op)? = operation["op"], knownOperations.contains(op), let path = JSON.array(operation["path"]) else { return true }
+        var current: AnyValue? = .object(rules)
+        for (index, part) in path.enumerated() {
+            guard let next = reachedBy(current, part) else {
+                guard index == path.count - 1, op == "set" else { return false }
+                if case .array(let list)? = current, case .int(let at) = part { return at == list.count }
+                if case .object? = current, case .string = part { return true }
+                return false
+            }
+            current = next
+        }
+        return true
+    }
+
+    private struct UnreachableMutation: Error {}
+
+    /// Applies one mutation's operations in order, as the SDK does, each of which must reach what it
+    /// changes. A change past a reference stays with the reference instead, since the schema it leads to
+    /// belongs to every other use too, and can change on its own.
     private static func applyMutation(_ rules: Node, _ mutation: Node) throws -> Node {
         let operations = JSON.array(mutation["operations"]) ?? []
-        let paths = operations.map { JSON.array(JSON.object($0)?["path"]) ?? [] }
-        if !paths.contains(where: { pastReference(.object(rules), $0) != nil }) { return try apply(rules, operations) }
         var rules = rules
-        for (operation, path) in zip(operations, paths) {
+        for operation in operations {
             var applied = operation
-            if let owner = pastReference(.object(rules), path) {
+            let path = JSON.array(JSON.object(operation)?["path"]) ?? []
+            let owner = pastReference(.object(rules), path)
+            if owner == nil, !operationReaches(rules, JSON.object(operation) ?? [:]) { throw UnreachableMutation() }
+            if let owner {
                 var change = JSON.object(operation) ?? [:]
                 change["path"] = .array(Array(path.dropFirst(owner.count)))
                 var reference = JSON.object(valueAt(.object(rules), owner)) ?? [:]
@@ -1332,6 +1394,7 @@ enum Engine {
             let before = run.shapes.count
             rules(value, run, at)
             guard case .object = value else { return }
+            if let above = run.entriesAbove, at.depth >= above { return }
             let found = run.shapes[before...].map { $0.dropFirst(min(at.depth, $0.count)) }
             let input = inputReader(value)
             for (index, entry) in entries.enumerated() {
@@ -1405,8 +1468,36 @@ enum Engine {
         return nil
     }
 
+    /// What each node's mutations and issue entries hold that the SDK does not know, once asked.
+    private static let unknownConditions = JSON.NodeMemo<String?>()
+
+    /// The first construct in a node's mutations' and issue entries' conditions that the SDK does not
+    /// know, or nil. Such conditions would not match, so a rule that tightens what the node accepts would
+    /// let through what it refuses: the node fails closed instead.
+    private static func unsupportedConditions(_ node: Node, _ run: Run) -> String? {
+        guard let unsupported = run.unsupported else { return nil }
+        return unknownConditions.value(node) {
+            for list in [node["mutations"], node["issues"]] {
+                for entry in JSON.array(list) ?? [] {
+                    if let conditions = JSON.object(entry)?["conditions"], let construct = unsupported(conditions) { return construct }
+                }
+            }
+            return nil
+        }
+    }
+
     /// Compiles a schema node into a validator, with its messages and title in scope.
     static func compileNode(_ value: AnyValue, _ resolve: Resolver) -> Validator {
+        let validate = compileKnownNode(value, resolve)
+        guard case .object(let node) = value, hasMutations(node) || !(JSON.array(node["issues"]) ?? []).isEmpty else { return validate }
+        return { input, run, at in
+            guard let construct = unsupportedConditions(node, run) else { return validate(input, run, at) }
+            resolve.fail(.keyword(schema: run.schema, keyword: "conditions", format: nil, construct: construct))
+            report(run, at, .refineError, [:])
+        }
+    }
+
+    private static func compileKnownNode(_ value: AnyValue, _ resolve: Resolver) -> Validator {
         guard case .object(let node) = value else { return { _, _, _ in } }
         // A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
         if let unsupported = unsupportedKeyword(node) {

@@ -48,7 +48,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags() throws {
-        let schemas = #"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#
+        let schemas = #"{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"required":[],"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}"#
         let datafile = #"{"schemaVersion":"4","revision":"1","features":{},"variables":{},"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":"nl"}]}},"schemas":"# + schemas + "}"
         let seen = Box<[String]>([])
         let geo = FeaturevisorModule(name: "geo", beforeEvaluation: { options in
@@ -344,7 +344,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testViewFollowsContext() throws {
-        let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"tax":{"type":"string"}},"required":[],"mutations":[{"key":"nl","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"tax"}]}]}}"#
         let (f, _) = try make(schema)
         let view = Schemas(f).get("o").withInput(.object([:])).field("tax")
         XCTAssertFalse(view.constraints.required)
@@ -393,7 +393,7 @@ final class SchemasTests: XCTestCase {
     }
 
     func testTranslatorSeesMutationAndUnknownTypeFails() throws {
-        let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
+        let schema = #"{"o":{"hash":"1","type":"object","properties":{"a":{"type":"string"}},"required":[],"mutations":[{"key":"m","conditions":[{"attribute":"x","operator":"exists"}],"operations":[{"op":"appendUnique","path":["required"],"value":"a"}]}]},"t":{"hash":"2","type":"null"}}"#
         let (f, _) = try make(schema, context: ["x": .string("1")])
         let seenMutation = Box<[String?]>([])
         let s = Schemas(f, options: SchemasOptions(translate: { issue, _ in seenMutation.mutate { $0.append(issue.mutation) }; return nil }))

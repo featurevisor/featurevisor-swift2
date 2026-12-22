@@ -74,12 +74,23 @@ public final class SchemaHandle: @unchecked Sendable {
         let value: AnyValue?
         /// The whole input as the rules read it, in a view from the schema's root, or the value.
         let input: AnyValue?
+        /// For a field of a view, the view's whole input, whose objects' entries about the field it runs.
+        var whole: Whole?
 
         /// The same place, for the value read there.
         func reading(_ value: AnyValue?) -> Located {
             Located(validate: validate, node: node, lookup: lookup, required: required, dependentOn: dependentOn, around: around,
                     excluded: excluded, value: value, input: value)
         }
+    }
+
+    /// A view's whole input, with a field's value in its place, and where the field sits in it.
+    private struct Whole {
+        let validate: Validator
+        let value: AnyValue
+        let at: Messages.Lookup
+        /// The field's path from the view's root.
+        let inside: [PathKey]
     }
 
     /// What a handle describes: its node, in a view resolved, and where its field stands.
@@ -284,8 +295,11 @@ public final class SchemaHandle: @unchecked Sendable {
     private func newRun(_ info: MessageInfo, _ match: @escaping Matcher, _ read: @escaping Reader, halt: Halt? = nil, readsInput: Bool? = nil) -> Run {
         let memo = MatchMemo()
         let reading = readsInput ?? store.readsInput(key) ? Reading(Adjust(match: match, memo: memo), store) : nil
-        return Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
-                   translate: instanceOptions.translate, match: match, read: read, halt: halt, reading: reading, matches: memo)
+        let run = Run(schema: key, sources: Messages.Sources(form: formMessages, app: instanceOptions.messages, info: info),
+                      translate: instanceOptions.translate, match: match, read: read, halt: halt, reading: reading, matches: memo)
+        let api = store.api
+        run.unsupported = { api.findUnsupportedCondition($0, readers: ["input": { _ in nil }]) }
+        return run
     }
 
     /// Runs the body with a run in a read of the schema, so modules' `beforeEvaluation` sees it
@@ -395,8 +409,13 @@ public final class SchemaHandle: @unchecked Sendable {
     }
 
     /// How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
-    private func plainWalk() -> Store.Walk? {
-        store.alwaysChanges(key) ? Store.Walk(value: nil, from: 0, adjust: .always, open: true) : nil
+    private func plainWalk(_ match: Matcher? = nil) -> Store.Walk? {
+        // The mutations whose conditions read no input, answered by the schema's evaluation, or those that
+        // always apply where nothing answers.
+        if let match, store.contextMutates(key) {
+            return Store.Walk(value: nil, from: 0, adjust: Adjust(match: Views.contextOnly(match)), open: true)
+        }
+        return store.alwaysChanges(key) ? Store.Walk(value: nil, from: 0, adjust: .always, open: true) : nil
     }
 
     /// Where this handle's field sits in its schema, or nil when the datafile lacks it. In a view, the
@@ -417,7 +436,7 @@ public final class SchemaHandle: @unchecked Sendable {
             if let compiled = lock.locked({ compiled }), compiled.version == version, compiled.generation == generation {
                 return read(compiled.located)
             }
-            guard let field = Store.locate(store, root.entry, steps, walk: plainWalk()) else { return nil }
+            guard let field = Store.locate(store, root.entry, steps, walk: plainWalk(run.match)) else { return nil }
             let located = Located(
                 validate: steps.isEmpty ? root.validate : Engine.compileNode(field.node, store),
                 node: field.node, lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: field.required,
@@ -437,10 +456,25 @@ public final class SchemaHandle: @unchecked Sendable {
         var read = value
         if let reading, let value { read = placed ? field.value : readAlone(field.node, value, reading) }
         else if reading != nil { read = placed ? field.value : nil }
-        return Located(validate: Engine.compileNode(field.node, store), node: field.node,
-                       lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: field.required,
-                       dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read,
-                       input: inRootView ? values : read)
+        var located = Located(validate: Engine.compileNode(field.node, store), node: field.node,
+                              lookup: Messages.Lookup(mpath: field.mpath, scopes: field.scopes), required: field.required,
+                              dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read,
+                              input: inRootView ? values : read)
+        // The entries of the objects around a field judge the view's whole input, as validating it would.
+        if placed, !inside.isEmpty, store.holdsEntries(key) {
+            typealias Start = (validate: Validator, mpath: [String], scopes: [Messages.Scope])
+            let start: Start? = view.from == 0 ? (root.validate, [], [])
+                : Store.locate(store, root.entry, Array(steps[..<view.from])).map { (Engine.compileNode($0.node, store), $0.mpath, $0.scopes) }
+            if let start {
+                let path = inside.map { step -> PathKey in
+                    if case .index(let index) = step { return .index(index) }
+                    return .key(step.part)
+                }
+                located.whole = Whole(validate: start.validate, value: values ?? .null,
+                                      at: Messages.Lookup(mpath: start.mpath, scopes: start.scopes), inside: path)
+            }
+        }
+        return located
     }
 
     private func applyRules(_ value: AnyValue?, _ run: Run, _ root: Store.Root?) -> Located? {
@@ -458,15 +492,37 @@ public final class SchemaHandle: @unchecked Sendable {
         } else if located.value == nil && !steps.isEmpty {
             // A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
             if located.required {
-                Engine.report(run, Engine.missingField([], located.lookup.mpath, located.lookup.scopes, located.node, store),
-                              .required, Engine.missingParams(name, located.dependentOn))
+                // A key an open object requires is worded by its own key, as validating the whole value words
+                // it, while its value's rules are worded by `*`.
+                var open = false
+                if case .key? = steps.last, located.lookup.mpath.last == "*" { open = true }
+                let at = open
+                    ? Engine.missingField([], Array(located.lookup.mpath.dropLast()) + [name], located.lookup.scopes, nil, store)
+                    : Engine.missingField([], located.lookup.mpath, located.lookup.scopes, located.node, store)
+                Engine.report(run, at, .required, Engine.missingParams(name, located.dependentOn))
             }
         } else if let read = located.value {
             located.validate(read, run, Position(path: [], lookup: located.lookup, around: located.around))
         }
+        if !located.excluded, let whole = located.whole { entriesAround(whole, run) }
         // Last, once mutations have named their issues.
         Engine.translate(run)
         return located
+    }
+
+    /// The issues a field's own node cannot report: those the entries of the objects around it report about
+    /// the field, or a field inside it, judged on the view's whole input. Their paths start at the field.
+    private func entriesAround(_ whole: Whole, _ run: Run) {
+        let around = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match, read: run.read,
+                         halt: run.halt, reading: run.reading, matches: run.matches)
+        around.unsupported = run.unsupported
+        around.entriesAbove = whole.inside.count
+        whole.validate(whole.value, around, Position(path: [], lookup: whole.at))
+        for issue in around.issues where issue.code == .refine && Paths.isAtOrInside(issue.path, whole.inside) {
+            run.issues.append(SchemaIssue(message: issue.message, path: Array(issue.path.dropFirst(whole.inside.count)), code: issue.code,
+                                          params: issue.params, schema: issue.schema, mutation: issue.mutation))
+            run.failed = true
+        }
     }
 
     /// Whether a source's step reaches a handle's: `[]` every index, `*` every key.
@@ -541,6 +597,8 @@ public final class SchemaHandle: @unchecked Sendable {
         let ruleIssues = run.issues
         let (info, readIssues) = checkInput(located, given: given, run: run)
         var slots: [[SchemaIssue]] = []
+        // Checks on one place run in the order given, lookups first, and stop at the first that fails.
+        var failed = Set<String>()
         for check in checks {
             // An issue in a field the check reads holds back every target.
             if check.reads.contains(where: { read in readIssues.contains { Paths.matches($0.path, read) } }) { continue }
@@ -548,23 +606,38 @@ public final class SchemaHandle: @unchecked Sendable {
             // A check sees what the rules do, so none runs for a field that is excluded or blank.
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
             for target in targets where !Self.blocked(target.0, ruleIssues) {
+                let place = Self.place(target.0)
+                if failed.contains(place) { continue }
                 slots.append([])
                 let slot = slots.count - 1
                 switch check.run {
                 case .refine(.sync(let test)):
-                    let answer: Bool?
+                    let answer: CheckAnswer?
                     do { answer = try test(target.1, info) } catch { answer = nil; store.checkFailed(key, check: check.key, path: check.path, error) }
-                    if answer != true { slots[slot] = report(run, located, answer == nil ? .refineError : .refine, check, target.0) }
+                    switch answer {
+                    case .pass?: break
+                    case .fail(let params)?:
+                        failed.insert(place)
+                        slots[slot] = report(run, located, .refine, check, target.0, given: params)
+                    case nil:
+                        failed.insert(place)
+                        slots[slot] = report(run, located, .refineError, check, target.0)
+                    }
                 case .lookup(.sync(let lookup)):
                     let answer: AnyValue??
                     do { answer = .some(try lookup(target.1, info)) } catch { answer = nil; store.checkFailed(key, check: check.key, path: check.path, error) }
                     if let answer {
-                        if !Self.found(answer) { slots[slot] = report(run, located, .enum, check, target.0) }
+                        if !Self.found(answer) {
+                            failed.insert(place)
+                            slots[slot] = report(run, located, .enum, check, target.0)
+                        }
                     } else {
+                        failed.insert(place)
                         slots[slot] = report(run, located, .refineError, check, target.0)
                     }
                 case .refine(.async), .lookup(.async):
                     // A check that answers later cannot be waited for here.
+                    failed.insert(place)
                     slots[slot] = report(run, located, .refineError, check, target.0)
                 }
             }
@@ -584,28 +657,47 @@ public final class SchemaHandle: @unchecked Sendable {
             if !located.excluded { Self.expand(located.value, check.steps[...], [], into: &targets) }
             for target in targets where !Self.blocked(target.0, ruleIssues) { jobs.append((check, target)) }
         }
-        enum Outcome: Sendable { case passed, failed, error(String) }
-        let outcomes = try await withThrowingTaskGroup(of: (Int, Outcome).self) { group -> [Outcome] in
-            for (index, job) in jobs.enumerated() {
-                let (check, target) = job
-                let runner = check.run
+        typealias Outcome = CheckOutcome
+        // The places the jobs reach, each with its jobs in the order given: a place runs them one after
+        // another and stops at the first that fails, and places run side by side.
+        var places: [String: [Int]] = [:]
+        var order: [String] = []
+        for (index, job) in jobs.enumerated() {
+            let place = Self.place(job.1.0)
+            if places[place] == nil { order.append(place) }
+            places[place, default: []].append(index)
+        }
+        let outcomes = try await withThrowingTaskGroup(of: [(Int, Outcome)].self) { group -> [Outcome] in
+            for place in order {
+                let indexes = places[place] ?? []
+                // What each job runs, copied so the task holds no variable.
+                let work = indexes.map { (index: $0, check: jobs[$0].0, target: jobs[$0].1) }
                 group.addTask {
-                    do {
-                        switch runner {
-                        case .refine(.sync(let test)): return (index, try test(target.1, info) ? .passed : .failed)
-                        case .refine(.async(let test)): return (index, try await test(target.1, info) ? .passed : .failed)
-                        case .lookup(.sync(let lookup)): return (index, Self.found(try lookup(target.1, info)) ? .passed : .failed)
-                        case .lookup(.async(let lookup)): return (index, Self.found(try await lookup(target.1, info)) ? .passed : .failed)
+                    var done: [(Int, Outcome)] = []
+                    for (index, check, target) in work {
+                        let runner = check.run
+                        let outcome: Outcome
+                        do {
+                            switch runner {
+                            case .refine(.sync(let test)): outcome = Self.settled(try test(target.1, info))
+                            case .refine(.async(let test)): outcome = Self.settled(try await test(target.1, info))
+                            case .lookup(.sync(let lookup)): outcome = Self.found(try lookup(target.1, info)) ? .passed : .failed([:])
+                            case .lookup(.async(let lookup)): outcome = Self.found(try await lookup(target.1, info)) ? .passed : .failed([:])
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            outcome = .error(String(describing: error))
                         }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        return (index, .error(String(describing: error)))
+                        done.append((index, outcome))
+                        if case .passed = outcome { continue }
+                        break
                     }
+                    return done
                 }
             }
-            var outcomes = [Outcome](repeating: .passed, count: jobs.count)
-            for try await (index, outcome) in group { outcomes[index] = outcome }
+            var outcomes = [Outcome](repeating: .skipped, count: jobs.count)
+            for try await done in group { for (index, outcome) in done { outcomes[index] = outcome } }
             return outcomes
         }
         try Task.checkCancellation()
@@ -613,17 +705,40 @@ public final class SchemaHandle: @unchecked Sendable {
         for (index, outcome) in outcomes.enumerated() {
             let (check, target) = jobs[index]
             let code: IssueCode
+            var given: [String: AnyValue] = [:]
             switch outcome {
-            case .passed: continue
-            case .failed: code = check.kind == .refine ? .refine : .enum
+            case .passed, .skipped: continue
+            case .failed(let params):
+                code = check.kind == .refine ? .refine : .enum
+                given = params
             case .error(let text):
                 // Said once per schema and check, in the order of the checks, whichever answered first.
                 store.checkFailed(key, check: check.key, path: check.path, CheckFailure(text))
                 code = .refineError
             }
-            issues += report(run, located, code, check, target.0)
+            issues += report(run, located, code, check, target.0, given: given)
         }
         return SchemaResult(value: issues.isEmpty ? read : located.value, issues: issues)
+    }
+
+    /// What a check answered, in the terms the issues are made from.
+    private enum CheckOutcome: Sendable { case passed, failed([String: AnyValue]), error(String), skipped }
+
+    private static func settled(_ answer: CheckAnswer) -> CheckOutcome {
+        switch answer {
+        case .pass: return .passed
+        case .fail(let params): return .failed(params)
+        }
+    }
+
+    /// Where a check's target sits, so the checks on one place run in order.
+    private static func place(_ path: [PathKey]) -> String {
+        path.map { step -> String in
+            switch step {
+            case .key(let key): return "k" + key
+            case .index(let index): return "i\(index)"
+            }
+        }.joined(separator: "\u{0}")
     }
 
     /// What checks see: in a view from the root, a field's checks see the whole input with the value in
@@ -650,14 +765,25 @@ public final class SchemaHandle: @unchecked Sendable {
         }
     }
 
-    private func report(_ run: Run, _ located: Located, _ code: IssueCode, _ check: Check, _ path: [PathKey]) -> [SchemaIssue] {
-        let lookup: Messages.Lookup
-        if let field = Store.locate(store, located.node, Paths.steps(path), mpath: located.lookup.mpath, scopes: located.lookup.scopes) {
+    private func report(_ run: Run, _ located: Located, _ code: IssueCode, _ check: Check, _ path: [PathKey], given: [String: AnyValue] = [:]) -> [SchemaIssue] {
+        var lookup: Messages.Lookup
+        // The field as the value's mutations leave it, as the rules' issues name it, so one a mutation adds has its title.
+        let walk = Store.Walk(value: located.value, from: 0, adjust: Adjust(match: run.match, memo: run.matches))
+        if let field = Store.locate(store, located.node, Paths.steps(path), mpath: located.lookup.mpath, scopes: located.lookup.scopes, walk: walk) {
             lookup = Messages.Lookup(mpath: field.mpath, scopes: field.scopes, title: Engine.title(field.node, store))
         } else {
             lookup = Messages.Lookup(mpath: located.lookup.mpath + path.map(\.description), scopes: located.lookup.scopes)
         }
-        let params: [String: AnyValue] = check.kind == .refine ? ["refine": .string(check.key)] : ["optionSource": .string(check.key)]
+        // An item without a title of its own is about the list, so it takes the list's.
+        if lookup.title == nil, case .index? = path.last {
+            let list = Array(path.dropLast())
+            lookup.title = Store.locate(store, located.node, Paths.steps(list), mpath: located.lookup.mpath, scopes: located.lookup.scopes, walk: walk)
+                .flatMap { Engine.title($0.node, store) }
+        }
+        var params: [String: AnyValue] = [:]
+        // A failure's own params fill its message, never over `refine` or `title`.
+        for (name, value) in given where name != "refine" && name != "title" { params[name] = value }
+        if check.kind == .refine { params["refine"] = .string(check.key) } else { params = ["optionSource": .string(check.key)] }
         let reporting = Run(schema: run.schema, sources: run.sources, translate: run.translate, match: run.match)
         Engine.report(reporting, Position(path: path, lookup: lookup), code, params, own: code == .refineError ? nil : check.message)
         Engine.translate(reporting)
@@ -704,6 +830,15 @@ public final class SchemaHandle: @unchecked Sendable {
 
     private func made(_ input: AnyValue?, _ context: Context?) -> SchemaHandle {
         let own = view?.context.map { $0.merging(context ?? [:]) { _, new in new } } ?? context
+        // A field of a view keeps the view's whole input, with this field's value replaced, so the mutations
+        // around it still see the rest. One that names no single place starts at itself.
+        if let view {
+            let inside = steps[view.from...]
+            let single = inside.allSatisfy { if case .key = $0 { return true } else if case .index = $0 { return true } else { return false } }
+            if single, Views.canPlace(view.values, inside) {
+                return SchemaHandle(self, steps: steps, view: View(values: Views.place(view.values, inside, input), context: own, from: view.from))
+            }
+        }
         return SchemaHandle(self, steps: steps, view: View(values: input, context: own, from: steps.count))
     }
 
@@ -715,15 +850,16 @@ public final class SchemaHandle: @unchecked Sendable {
     private func describe(reads: Bool, open: Bool = false) -> Described? {
         guard let root = store.resolve(key) else { return nil }
         guard let view else {
-            let walk = plainWalk()
-            guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
-            guard reads || walk != nil else { return Described(node: field.node, required: field.required, excluded: field.excluded, value: nil) }
-            let described = { [store] (read: Reader?) in
-                Described(node: Views.resolveTree(field.node, nil, walk?.adjust ?? .unchanged, store, read: read, open: true),
-                          required: field.required, excluded: field.excluded, value: nil)
+            let described = { [self, store] (match: Matcher?, read: Reader?) -> Described? in
+                let walk = plainWalk(match)
+                guard let field = Store.locate(store, .object(root.node), steps, walk: walk) else { return nil }
+                guard reads || walk != nil else { return Described(node: field.node, required: field.required, excluded: field.excluded, value: nil) }
+                return Described(node: Views.resolveTree(field.node, nil, walk?.adjust ?? .unchanged, store, read: reads ? read : nil, open: true),
+                                 required: field.required, excluded: field.excluded, value: nil)
             }
-            // What its keywords read follows the context around it, with no condition matched.
-            return reads ? store.read(key, context: nil) { _, _, read in described(read) } : described(nil)
+            // What its keywords read, and the mutations that read the context alone, follow the context
+            // around it, with no condition that reads the input matched.
+            return reads || store.contextMutates(key) ? store.read(key, context: nil) { _, match, read in described(match, read) } : described(nil, nil)
         }
         // A view's mutations match in a read of the schema, with the view's context.
         return store.read(key, context: view.context) { _, match, read in
@@ -748,7 +884,8 @@ public final class SchemaHandle: @unchecked Sendable {
         // A datafile with the same revision still counts, so what is kept follows the store's own counter.
         let generation = store.generation
         let reads = store.readsValues(key)
-        let context = view != nil || reads ? store.contextVersion() : nil
+        // A handle outside a view follows the context too where mutations read it alone.
+        let context = view != nil || reads || store.contextMutates(key) ? store.contextVersion() : nil
         let known = lock.locked { () -> (stored: Any?, described: Described??) in
             guard let memo, memo.version == version, memo.generation == generation, memo.context == context else { return (nil, nil) }
             return (memo.made[kind], memo.described)
@@ -776,9 +913,26 @@ public final class SchemaHandle: @unchecked Sendable {
         return Store.locate(store, .object(root.node), steps)?.node
     }
 
-    /// The fields, relative to this handle, that its mutations' and issues' conditions read.
+    /// The fields, relative to this handle, that its mutations' and issues' conditions read, and on the
+    /// schema's handle what its checks in code and option sources say they read.
     public var reads: [String] {
-        derive("reads", otherwise: [], describes: false) { _ in Views.readsOf(written(), store) }
+        let own = derive("reads", otherwise: [], describes: false) { _ in Views.readsOf(written(), store) }
+        var extra: [String] = []
+        for check in checkReads() where !own.contains(check.read) && !extra.contains(check.read) { extra.append(check.read) }
+        return own + extra
+    }
+
+    /// What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
+    private func checkReads() -> [(read: String, target: String)] {
+        guard steps.isEmpty, let options = handleOptions else { return [] }
+        var found: [(read: String, target: String)] = []
+        var owners: [(path: String, reads: [String])] = options.optionSources.map { ($0.path, $0.reads) }
+        owners += options.refine.map { ($0.path, $0.reads) }
+        for owner in owners {
+            let target = Views.canonicalRead(Paths.parse(owner.path)).path
+            for read in owner.reads { found.append((Views.canonicalRead(Paths.parse(read)).path, target)) }
+        }
+        return found
     }
 
     /// The hash the build wrote for the schema, which names the rules that answer, or nil when the
@@ -791,9 +945,8 @@ public final class SchemaHandle: @unchecked Sendable {
     /// the schema, and with the context or the sticky values its rules read. A form that validates again
     /// when it does refuses an amount typed before its limit arrived.
     public var version: String {
-        guard case .string(let version)? = store.contextualVersion(key) else { return store.api.getRevision() }
-        guard let context = view?.context, store.followsContext(key) else { return version }
-        return "\(version) \(JSON.canonicalText(.object(context)))"
+        guard case .string(let version)? = store.contextualVersion(key, context: view?.context) else { return store.api.getRevision() }
+        return version
     }
 
     /// The fields, relative to this handle, whose rules read the field at `path`, so a form validates
@@ -803,7 +956,10 @@ public final class SchemaHandle: @unchecked Sendable {
     public func dependents(_ path: String) -> [String] {
         let index = derive("dependents", otherwise: [String: [String]](), describes: false) { _ in Views.dependentsOf(written(), store) }
         let (read, indexes) = Views.canonicalRead(Paths.parse(path))
-        return (index[read] ?? []).map { Views.placeIndexes($0, read, indexes) }
+        var found = index[read] ?? []
+        // What a check in code or an option source reads makes its field one to validate again.
+        for check in checkReads() where check.read == read && check.target != read && !found.contains(check.target) { found.append(check.target) }
+        return found.map { Views.placeIndexes($0, read, indexes) }
     }
 
     /// Every field required now, relative to this handle, under the mutations that match its input and
@@ -860,7 +1016,7 @@ public final class SchemaHandle: @unchecked Sendable {
     /// holds the schemas it sits in, by key. One that comes back to itself, such as a tree, starts one
     /// level deep where nothing is saved, with what a default `written` in it holds left as it is, and
     /// goes no deeper than validating does where it is saved.
-    private func start(_ saved: AnyValue?, _ above: [String], written: Bool = false) -> AnyValue? {
+    private func start(_ saved: AnyValue?, _ above: [String], written: Bool = false, optional: Bool = false) -> AnyValue? {
         let references = derive("references", otherwise: []) { Views.referencesOf($0?.node, store) }
         if written || saved == nil, references.contains(where: above.contains) { return saved }
         if above.count >= Engine.maxReferenceDepth { return saved }
@@ -876,8 +1032,11 @@ public final class SchemaHandle: @unchecked Sendable {
         if renderAs != .object || (given != nil && JSON.object(given) == nil) { return given }
 
         var values: Node = [:]
+        // An object nothing was saved for starts only where the object around it requires it.
+        let constraints = self.fieldConstraints
         func keep(_ key: String, _ value: AnyValue?) {
-            if value != .null, let own = child(key).start(value, above, written: written) { values[key] = own }
+            let optional = !(constraints[key]?.required ?? false)
+            if value != .null, let own = child(key).start(value, above, written: written, optional: optional) { values[key] = own }
         }
         let keys = fieldKeys
         let object = JSON.object(given)
@@ -886,7 +1045,7 @@ public final class SchemaHandle: @unchecked Sendable {
         if let object, derive("open", otherwise: false, { Derived.allowsOtherKeys($0?.node, store) }) {
             for key in JSON.sorted(object.keys) where !keys.contains(key) { keep(key, object[key]) }
         }
-        return given != nil || !values.isEmpty ? .object(values) : nil
+        return given != nil || (!optional && !values.isEmpty) ? .object(values) : nil
     }
 
     /// Its annotations, over those of a schema its field references.
@@ -940,22 +1099,46 @@ public final class SchemaHandle: @unchecked Sendable {
     /// in a view. A name is a path as `field` takes one, `address.city` or `items[0].name`, and `tags[]`
     /// adds an item. A name given again adds an item to a list, and takes the place of the value before
     /// for any other field. A name the schema has no field for is left out.
-    public func fromFormData(_ data: [URLQueryItem]) -> AnyValue {
+    public func fromFormData(_ data: [URLQueryItem], context: Context? = nil) -> AnyValue {
+        let handle = context.map { inContext($0) } ?? self
+        var value = handle.readForm(data)
+        // Mutations can bring fields a form posts, such as a variant for business accounts, so it is
+        // read again under a view of what it read, until two readings agree.
+        guard store.holdsMutations(key) else { return value }
+        for _ in 1..<Self.maxStartingRounds {
+            let next = withInput(value, context: context).readForm(data)
+            if JSON.same(next, value) { break }
+            value = next
+        }
+        return value
+    }
+
+    /// What a form posted, read by this handle's node, with every variant's fields.
+    private func readForm(_ data: [URLQueryItem]) -> AnyValue {
         // The data says which variant it is, whatever a view's values do.
         let node = derive("form", otherwise: nil, describes: false) { _ in describe(reads: store.readsValues(key), open: true)?.node }
         return FormData.read(node, data, store)
     }
 
+    /// The same handle under a context: a view of its own values, or of nothing outside one.
+    private func inContext(_ context: Context) -> SchemaHandle {
+        if let view {
+            let merged = (view.context ?? [:]).merging(context) { _, new in new }
+            return SchemaHandle(self, steps: steps, view: View(values: view.values, context: merged, from: view.from))
+        }
+        return SchemaHandle(self, steps: steps, view: View(values: nil, context: context, from: steps.count))
+    }
+
     /// Reads names and texts given as pairs in the order they were posted.
-    public func fromFormData(_ pairs: [(String, String)]) -> AnyValue {
-        fromFormData(pairs.map { URLQueryItem(name: $0.0, value: $0.1) })
+    public func fromFormData(_ pairs: [(String, String)], context: Context? = nil) -> AnyValue {
+        fromFormData(pairs.map { URLQueryItem(name: $0.0, value: $0.1) }, context: context)
     }
 
     /// Reads the raw body of a form, `application/x-www-form-urlencoded`, in the order it was posted:
     /// `+` is a space, `%41` is a byte, and text that is not UTF-8 is read as replacement characters,
     /// never an error.
-    public func fromFormData(_ body: String) -> AnyValue {
-        fromFormData(FormData.pairs(body))
+    public func fromFormData(_ body: String, context: Context? = nil) -> AnyValue {
+        fromFormData(FormData.pairs(body), context: context)
     }
 
     // MARK: Option sources

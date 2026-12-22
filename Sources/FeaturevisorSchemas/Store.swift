@@ -29,7 +29,7 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// What a schema's rules say of it, worked out once per datafile and kept by what it is, then the
     /// schema's key, so nothing on the validation path makes text to look one up.
-    private enum Fact: Int, CaseIterable { case values, input, always, context }
+    private enum Fact: Int, CaseIterable { case values, input, always, context, contextMutates, mutations, entries }
     private var facts: (generation: Int, answers: [Fact: [String: Bool]]) = (0, [:])
 
     /// Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
@@ -86,6 +86,15 @@ final class Store: Resolver, @unchecked Sendable {
 
     /// Whether a schema has mutations that always apply, which a handle outside a view describes it with.
     func alwaysChanges(_ key: String) -> Bool { fact(.always, key, Views.alwaysChanges) }
+
+    /// Whether a schema has mutations that read the context alone, which a handle outside a view applies.
+    func contextMutates(_ key: String) -> Bool { fact(.contextMutates, key, Views.contextMutates) }
+
+    /// Whether a schema has `issues` entries, which a view's field judges on the whole input.
+    func holdsEntries(_ key: String) -> Bool { fact(.entries, key, Views.holdsEntries) }
+
+    /// Whether a schema has mutations, so its form data is read again under what it read.
+    func holdsMutations(_ key: String) -> Bool { fact(.mutations, key, Views.holdsMutations) }
 
     /// Whether what a schema says or accepts follows the context, through what its rules read.
     func followsContext(_ key: String) -> Bool { fact(.context, key, Views.followsContext) }
@@ -179,11 +188,27 @@ final class Store: Resolver, @unchecked Sendable {
         return node["hash"] ?? .string("\u{0}\(generation)")
     }
 
-    /// The same, and with the context for a schema whose rules read it, for what renders with the schema.
-    func contextualVersion(_ key: String) -> AnyValue? {
+    /// The same, and for a schema whose rules read the context, a digest of what they read, in a context
+    /// merged over the instance's, so a change to an attribute nothing reads changes nothing, and no
+    /// context is held in clear. A schema that also reads a segment, a feature or a variable follows every
+    /// change of the context and the sticky values.
+    func contextualVersion(_ key: String, context: Context? = nil) -> AnyValue? {
         guard let version = version(key) else { return nil }
         guard case .string(let text) = version, followsContext(key) else { return version }
-        return .string("\(text) \(contextVersion())")
+        let merged = f.getContext(context)
+        let reads = Views.outsideReads(entry(key).map { .object($0) }, self)
+        var held: [String: AnyValue] = [:]
+        for name in reads.names { held[name] = merged[name] }
+        var digest = JSON.canonicalText(.object(held))
+        if !reads.complete { digest += "\u{0}\(contextVersion())\u{0}" + JSON.canonicalText(.object(merged)) }
+        return .string("\(text) \(Store.digest(digest))")
+    }
+
+    /// A short digest of text, FNV-1a in base 36, so a version holds what was read without showing it.
+    private static func digest(_ text: String) -> String {
+        var hash: UInt32 = 0x811c9dc5
+        for byte in text.utf8 { hash = (hash ^ UInt32(byte)) &* 0x01000193 }
+        return String(hash, radix: 36)
     }
 
     func node(_ key: String) -> Node? {
@@ -351,14 +376,18 @@ final class Store: Resolver, @unchecked Sendable {
                 message: "Schema \(JSON.quote(schema)) fails the value closed, since its references nest more than \(max) deep in the value, or come back to it at the same value.",
                 details: ["schemaKey": .string(schema)]
             ))
-        case .keyword(let schema, let keyword, let format):
+        case .keyword(let schema, let keyword, let format, let construct):
             let what = format.map { "format \(JSON.quote($0))" } ?? "keyword \(JSON.quote(keyword))"
             var details: [String: AnyValue] = ["schemaKey": .string(schema), "keyword": .string(keyword)]
             if let format { details["format"] = .string(format) }
-            once("keyword \(schema)\u{0}\(keyword)\u{0}\(format ?? "")", FeaturevisorDiagnostic(
+            if let construct { details["construct"] = .string(construct) }
+            let message = construct.map {
+                "Schema \(JSON.quote(schema)) has conditions with \($0), which this release of the SDK does not read, so the values they apply to fail closed rather than pass a rule that would refuse them. Upgrade the SDK, or keep the conditions out of what this application's target delivers."
+            } ?? "Schema \(JSON.quote(schema)) uses \(what), which this release of FeaturevisorSchemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers."
+            once("keyword \(schema)\u{0}\(keyword)\u{0}\(format ?? "")\u{0}\(construct ?? "")", FeaturevisorDiagnostic(
                 level: .error,
                 code: "schema_keyword_unsupported",
-                message: "Schema \(JSON.quote(schema)) uses \(what), which this release of FeaturevisorSchemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers.",
+                message: message,
                 details: details
             ))
         case .read(let code, let schema, let keyword, let read):
@@ -500,7 +529,9 @@ final class Store: Resolver, @unchecked Sendable {
                 }
                 if let property = JSON.object(current["properties"]).flatMap({ JSON.entry($0, key) }) {
                     node = property
-                    excluded = excluded || JSON.object(property)?["excluded"] == .bool(true)
+                    // A view that starts at a field has no input for what is around it, so only what is inside it
+                    // can say the field does not apply, and it is judged rather than let through.
+                    excluded = excluded || (JSON.object(property)?["excluded"] == .bool(true) && (walk == nil || index >= walk!.from))
                     mpath.append(key)
                 } else if let additional = current["additionalProperties"], JSON.object(additional) != nil {
                     node = additional
